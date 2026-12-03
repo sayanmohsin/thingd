@@ -363,6 +363,10 @@ pub struct ClusterConfig {
 pub struct HardeningConfig {
     #[serde(default = "default_payload_limit")]
     pub max_payload_bytes: usize,
+    #[serde(default = "default_snapshot_import_bytes")]
+    pub max_snapshot_import_bytes: u64,
+    #[serde(default = "default_snapshot_import_records")]
+    pub max_snapshot_import_records: u64,
     #[serde(default = "default_cors_origins")]
     pub cors_allowed_origins: Vec<String>,
     #[serde(default = "default_cors_max_age")]
@@ -472,6 +476,8 @@ impl Default for HardeningConfig {
     fn default() -> Self {
         Self {
             max_payload_bytes: default_payload_limit(),
+            max_snapshot_import_bytes: default_snapshot_import_bytes(),
+            max_snapshot_import_records: default_snapshot_import_records(),
             cors_allowed_origins: default_cors_origins(),
             cors_max_age_secs: default_cors_max_age(),
             rate_limit_enabled: default_rate_limit_enabled(),
@@ -482,6 +488,13 @@ impl Default for HardeningConfig {
             connector_require_tls: default_connector_require_tls(),
         }
     }
+}
+
+fn default_snapshot_import_bytes() -> u64 {
+    1024 * 1024 * 1024
+}
+fn default_snapshot_import_records() -> u64 {
+    1_000_000
 }
 
 fn default_host() -> String {
@@ -793,9 +806,25 @@ impl Config {
                     .into(),
             );
         }
-        if (self.server.host == "0.0.0.0" || self.server.host == "::") && self.auth.token.is_empty()
-        {
-            return Err("binding to 0.0.0.0 requires an auth token (set THINGD_AUTH_TOKEN)".into());
+        if matches!(self.server.host.as_str(), "0.0.0.0" | "::" | "[::]") {
+            if self.auth.allow_unauthenticated {
+                return Err(
+                    "binding to 0.0.0.0 or :: requires authentication (allow_unauthenticated must be false)"
+                        .into(),
+                );
+            }
+            let has_auth = match self.tenant.mode {
+                TenantMode::Single => !self.auth.token.is_empty(),
+                TenantMode::MultiTenant => match self.auth.mode {
+                    AuthMode::Bearer => !self.auth.tenant_tokens.is_empty(),
+                    AuthMode::TenantJwt => true,
+                },
+            };
+            if !has_auth {
+                return Err(
+                    "binding to 0.0.0.0 requires an auth token (set THINGD_AUTH_TOKEN)".into(),
+                );
+            }
         }
         if self.cluster.mode == ClusterMode::Follower && self.cluster.leader_url.is_empty() {
             return Err("cluster.leader_url is required when mode is 'follower'".into());
@@ -809,6 +838,11 @@ impl Config {
         if self.hardening.max_payload_bytes == 0 {
             return Err("hardening.max_payload_bytes must be greater than 0".into());
         }
+        if self.hardening.max_snapshot_import_bytes == 0
+            || self.hardening.max_snapshot_import_records == 0
+        {
+            return Err("snapshot import limits must be greater than 0".into());
+        }
         if self.hardening.cors_max_age_secs == 0 {
             return Err("hardening.cors_max_age_secs must be greater than 0".into());
         }
@@ -816,6 +850,11 @@ impl Config {
             return Err(
                 "auth.allow_unauthenticated must be false when server.production_mode is true"
                     .into(),
+            );
+        }
+        if self.server.production_mode && self.hardening.cors_allowed_origins.is_empty() {
+            return Err(
+                "hardening.cors_allowed_origins must not be empty in production mode".into(),
             );
         }
         if self.server.production_mode
@@ -918,6 +957,30 @@ mod tests {
     fn production_mode_rejects_unauthenticated_access_even_with_token() {
         let mut config = Config::default();
         config.server.production_mode = true;
+        config.auth.token = "a-long-enough-production-token".to_string();
+        config.auth.allow_unauthenticated = true;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn production_mode_rejects_permissive_cors() {
+        let mut config = Config::default();
+        config.server.production_mode = true;
+        config.auth.token = "a-long-enough-production-token".to_string();
+        config.hardening.cors_allowed_origins.clear();
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("cors_allowed_origins")
+        );
+    }
+
+    #[test]
+    fn wildcard_bind_rejects_allow_unauthenticated_even_with_token() {
+        let mut config = Config::default();
+        config.server.host = "0.0.0.0".to_string();
         config.auth.token = "a-long-enough-production-token".to_string();
         config.auth.allow_unauthenticated = true;
         assert!(config.validate().is_err());

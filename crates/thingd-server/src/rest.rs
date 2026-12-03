@@ -268,6 +268,11 @@ pub async fn clear_default_db(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
+    if state.tenant_config.mode == crate::config::TenantMode::MultiTenant {
+        return Err(AppError::forbidden(
+            "Clearing the default database is not permitted in multi-tenant mode",
+        ));
+    }
     ensure_source_writable(&state, &headers)?;
     state
         .pool
@@ -1379,6 +1384,7 @@ pub async fn snapshot_import(
     let mut buffer = Vec::new();
     let mut header_seen = false;
     let mut records = 0u64;
+    let mut total_bytes = 0u64;
     let mut objects = 0u64;
     let mut events = 0u64;
     let mut links = 0u64;
@@ -1387,6 +1393,12 @@ pub async fn snapshot_import(
     while let Some(chunk) = lines.next().await {
         let chunk = chunk
             .map_err(|error| AppError::bad_request(format!("Invalid snapshot body: {error}")))?;
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > state.hardening_config.max_snapshot_import_bytes {
+            return Err(AppError::bad_request(
+                "Snapshot exceeds configured byte limit",
+            ));
+        }
         buffer.extend_from_slice(&chunk);
         if buffer.len() > SNAPSHOT_MAX_LINE_BYTES && !buffer.contains(&b'\n') {
             return Err(AppError::bad_request(format!(
@@ -1421,6 +1433,12 @@ pub async fn snapshot_import(
             if record_type == "error" {
                 return Err(AppError::bad_request(
                     record["error"].as_str().unwrap_or("Source snapshot failed"),
+                ));
+            }
+
+            if records >= state.hardening_config.max_snapshot_import_records {
+                return Err(AppError::bad_request(
+                    "Snapshot exceeds configured record limit",
                 ));
             }
 
@@ -1875,6 +1893,11 @@ fn url_host_allowed(url: &str, hardening: &crate::config::HardeningConfig) -> Re
             "Remote connector sources must use HTTPS",
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::bad_request(
+            "Connector source URL must not contain credentials",
+        ));
+    }
     let host = parsed
         .host_str()
         .ok_or_else(|| AppError::bad_request("Connector source URL has no host"))?;
@@ -1888,6 +1911,36 @@ fn url_host_allowed(url: &str, hardening: &crate::config::HardeningConfig) -> Re
         ));
     }
     Ok(())
+}
+
+fn connector_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || a >= 224
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2))))
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
+                || (a == 203 && b == 0 && c == 113))
+        },
+        std::net::IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return connector_public_ip(v4.into());
+            }
+            // Restrict remote connector destinations to global unicast addresses.
+            let segments = ip.segments();
+            (segments[0] & 0xe000) == 0x2000
+                && segments[0] != 0x2002
+                && !(segments[0] == 0x2001 && (segments[1] < 0x0200 || segments[1] == 0x0db8))
+                && !(segments[0] == 0x3fff && segments[1] < 0x1000)
+        },
+    }
 }
 
 async fn prepare_remote_source(
@@ -1920,44 +1973,69 @@ async fn prepare_remote_source(
             ca_bundle.display()
         ))
     })?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .tls_certs_only(ca_certs)
-        .build()
-        .map_err(|e| {
-            AppError::internal(format!("failed to create HTTPS connector client: {e:?}"))
-        })?;
     let mut source_url = config.source.clone();
     let mut redirects = 0;
-    let response =
-        loop {
-            let response = client.get(&source_url).send().await.map_err(|e| {
+    let response = loop {
+        let parsed = reqwest::Url::parse(&source_url)
+            .map_err(|_| AppError::bad_request("Invalid connector source URL"))?;
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| AppError::bad_request("Connector source URL has no host"))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| AppError::bad_request("Connector source URL has no port"))?;
+        let addresses: Vec<_> = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| AppError::bad_request("Connector DNS lookup timed out"))?
+        .map_err(|_| AppError::bad_request("Connector DNS lookup failed"))?
+        .collect();
+        if addresses.is_empty() || addresses.iter().any(|addr| !connector_public_ip(addr.ip())) {
+            return Err(AppError::forbidden(
+                "Connector source must resolve only to public IP addresses",
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(30))
+            .tls_certs_only(ca_certs.clone())
+            .resolve_to_addrs(host, &addresses)
+            .build()
+            .map_err(|e| {
+                AppError::internal(format!("failed to create HTTPS connector client: {e:?}"))
+            })?;
+        let response =
+            client.get(&source_url).send().await.map_err(|e| {
                 AppError::bad_request(format!("failed to fetch connector source: {e}"))
             })?;
-            if !response.status().is_redirection() {
-                break response;
-            }
-            if redirects >= 5 {
-                return Err(AppError::bad_request(
-                    "connector source followed too many redirects",
-                ));
-            }
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .ok_or_else(|| AppError::bad_request("connector source redirect has no location"))?
-                .to_str()
-                .map_err(|_| {
-                    AppError::bad_request("connector source redirect has an invalid location")
-                })?;
-            let next_url = response.url().join(location).map_err(|_| {
-                AppError::bad_request("connector source redirect has an invalid URL")
+        if !response.status().is_redirection() {
+            break response;
+        }
+        if redirects >= 5 {
+            return Err(AppError::bad_request(
+                "connector source followed too many redirects",
+            ));
+        }
+        let location = response
+            .headers()
+            .get(header::LOCATION)
+            .ok_or_else(|| AppError::bad_request("connector source redirect has no location"))?
+            .to_str()
+            .map_err(|_| {
+                AppError::bad_request("connector source redirect has an invalid location")
             })?;
-            url_host_allowed(next_url.as_str(), hardening)?;
-            source_url = next_url.to_string();
-            redirects += 1;
-        };
+        let next_url = response
+            .url()
+            .join(location)
+            .map_err(|_| AppError::bad_request("connector source redirect has an invalid URL"))?;
+        url_host_allowed(next_url.as_str(), hardening)?;
+        source_url = next_url.to_string();
+        redirects += 1;
+    };
     if !response.status().is_success() {
         return Err(AppError::bad_request(format!(
             "connector source returned HTTP {}",
@@ -2052,6 +2130,13 @@ fn validate_connector_access(
                 .auth
                 .as_ref()
                 .ok_or_else(|| AppError::bad_request("Connector auth is required"))?;
+            if auth.host.is_empty()
+                || auth.host.chars().any(|c| {
+                    c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\' | '?' | '#')
+                })
+            {
+                return Err(AppError::bad_request("Connector host is invalid"));
+            }
             if !hardening
                 .connector_allowed_hosts
                 .iter()
@@ -2381,7 +2466,7 @@ pub async fn vector_search(
 
 pub async fn nlq_query(
     State(state): State<Arc<AppState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     if !state.nlq_config.enabled {
@@ -2389,6 +2474,9 @@ pub async fn nlq_query(
             "NLQ is not enabled. Set nlq.enabled=true or THINGD_NLQ_ENABLED=true.",
         ));
     }
+
+    let tenant_id = crate::auth::extract_tenant_id(&headers, &state.tenant_config)?;
+    let db_path = state.tenant_config.resolve_db_path(tenant_id.as_deref());
 
     let question = body["question"]
         .as_str()
@@ -2400,12 +2488,15 @@ pub async fn nlq_query(
         .and_then(|v| v.as_str())
         .map(String::from);
 
-    let result = tokio::runtime::Handle::current().block_on(crate::nlq::execute_nlq(
+    let result = crate::nlq::execute_nlq(
         &state.pool,
+        &db_path,
         &state.nlq_config,
         &question,
         collection.as_deref(),
-    ));
+        &[],
+    )
+    .await;
 
     match result {
         Ok(r) => ok(r),
@@ -2660,6 +2751,27 @@ mod tests {
     use tower::ServiceExt;
 
     use crate::config::Config;
+
+    #[test]
+    fn connector_public_ip_rejects_private_and_transition_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.2.1",
+            "::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+            "2002:7f00:1::1",
+            "2001:db8::1",
+        ] {
+            assert!(!connector_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(connector_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
     use crate::config::HardeningConfig;
     use crate::engine::EnginePool;
 
@@ -4215,6 +4327,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshot_import_enforces_total_byte_and_record_limits() {
+        let mut config = Config::default();
+        config.hardening.max_snapshot_import_bytes = 32;
+        let state = state_for_config(&config);
+        let app = crate::server::build_router(state, &config);
+        let body = "{\"type\":\"thingd.snapshot\",\"version\":\"2.1.0\"}\n";
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/snapshot")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let mut config = Config::default();
+        config.hardening.max_snapshot_import_records = 1;
+        let state = state_for_config(&config);
+        let app = crate::server::build_router(Arc::clone(&state), &config);
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/objects/notes/n1")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"value":1}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let mut body = bytes.to_vec();
+        let object_line = body
+            .split(|byte| *byte == b'\n')
+            .find(|line| line.starts_with(b"{\"object\""))
+            .expect("object record")
+            .to_vec();
+        body.extend_from_slice(&object_line);
+        body.push(b'\n');
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/snapshot")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn test_snapshot_export_and_import_round_trip() {
         let (source_state, source_config) = test_state_and_config();
         let source_app = crate::server::build_router(Arc::clone(&source_state), &source_config);
@@ -4830,5 +5008,122 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_ready_and_metrics_require_auth_and_avoid_unauth_db_creation() {
+        let root = std::env::temp_dir().join(format!(
+            "thingd-tenant-metrics-auth-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut config = Config::default();
+        config.tenant.mode = crate::config::TenantMode::MultiTenant;
+        config.tenant.database_prefix = format!("{}/", root.display());
+        config.auth.token.clear();
+        config.auth.tenant_tokens.insert(
+            "tenant-a".to_string(),
+            "tenant-a-token-that-is-long-enough".to_string(),
+        );
+        let state = state_for_config(&config);
+        let app = crate::server::build_router(Arc::clone(&state), &config);
+
+        for uri in ["/ready", "/metrics"] {
+            let unauth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-tenant-id", "attacker-tenant")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                unauth.status(),
+                StatusCode::UNAUTHORIZED,
+                "{uri} must require auth in multi-tenant mode"
+            );
+            assert!(
+                !root.join("attacker-tenant").exists(),
+                "unauthenticated {uri} must not create tenant directories"
+            );
+
+            let auth = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("x-tenant-id", "tenant-a")
+                        .header("authorization", "Bearer tenant-a-token-that-is-long-enough")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                auth.status(),
+                StatusCode::OK,
+                "{uri} should work when authenticated"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn multi_tenant_clear_default_db_is_forbidden() {
+        let root = std::env::temp_dir().join(format!(
+            "thingd-tenant-clear-default-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut config = Config::default();
+        config.tenant.mode = crate::config::TenantMode::MultiTenant;
+        config.tenant.database_prefix = format!("{}/", root.display());
+        config.auth.token.clear();
+        config.auth.tenant_tokens.insert(
+            "tenant-a".to_string(),
+            "tenant-a-token-that-is-long-enough".to_string(),
+        );
+        let state = state_for_config(&config);
+        let app = crate::server::build_router(Arc::clone(&state), &config);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clear-default-db")
+                    .header("x-tenant-id", "tenant-a")
+                    .header("authorization", "Bearer tenant-a-token-that-is-long-enough")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn connector_rejects_malformed_host_even_with_wildcard() {
+        let config = ConnectorConfig {
+            connector_type: "postgres".to_string(),
+            auth: Some(ConnectorAuth {
+                username: "u".to_string(),
+                password: "p".to_string(),
+                host: "evil@127.0.0.1".to_string(),
+                port: 5432,
+                database: "db".to_string(),
+                ssl_mode: SslMode::Require,
+            }),
+            ..Default::default()
+        };
+        let hardening = HardeningConfig {
+            connector_allowed_hosts: vec!["*".to_string()],
+            connector_require_tls: true,
+            ..Default::default()
+        };
+        assert!(validate_connector_access("postgres", &config, &hardening).is_err());
     }
 }
