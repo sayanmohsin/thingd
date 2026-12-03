@@ -551,10 +551,16 @@ pub async fn put_object(
     }
     let e = get_engine(&state, &headers)?;
     let mut g = e.lock();
-    let expected_version = headers
-        .get("if-match")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok());
+    let expected_version = match headers.get("if-match") {
+        Some(value) => Some(
+            value
+                .to_str()
+                .map_err(|_| AppError::bad_request("If-Match must be a non-negative version"))?
+                .parse::<u64>()
+                .map_err(|_| AppError::bad_request("If-Match must be a non-negative version"))?,
+        ),
+        None => None,
+    };
     let r = if let Some(version) = expected_version {
         let opts = thingd::PutObjectOptions {
             expected_version: Some(version),
@@ -2657,6 +2663,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
+    use std::sync::Barrier;
     use tower::ServiceExt;
 
     use crate::config::Config;
@@ -2684,6 +2691,82 @@ mod tests {
     fn test_state_and_config() -> (Arc<AppState>, Config) {
         let config = Config::default();
         (state_for_config(&config), config)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_if_match_updates_have_one_winner() {
+        let (state, _) = test_state_and_config();
+        let path = ("workout_sessions".to_string(), "session-1".to_string());
+        let _ = put_object(
+            State(Arc::clone(&state)),
+            Path(path.clone()),
+            HeaderMap::new(),
+            Json(json!({ "value": 0 })),
+        )
+        .await
+        .expect("initial session should be stored");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let write = |state: Arc<AppState>, barrier: Arc<Barrier>, value| {
+            let path = path.clone();
+            tokio::spawn(async move {
+                let mut headers = HeaderMap::new();
+                headers.insert("if-match", "1".parse().unwrap());
+                barrier.wait();
+                put_object(
+                    State(state),
+                    Path(path),
+                    headers,
+                    Json(json!({ "value": value })),
+                )
+                .await
+            })
+        };
+
+        let left = write(Arc::clone(&state), Arc::clone(&barrier), 1);
+        let right = write(state, barrier, 2);
+        let (left, right) = tokio::join!(left, right);
+        let left = left.expect("left request task should finish");
+        let right = right.expect("right request task should finish");
+
+        assert_ne!(left.is_ok(), right.is_ok());
+        let conflict = if let Err(error) = left {
+            error
+        } else {
+            right.expect_err("one conditional write must conflict")
+        };
+        assert_eq!(conflict.status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn invalid_if_match_does_not_fall_back_to_an_unconditional_write() {
+        let (state, _) = test_state_and_config();
+        let path = ("workout_sessions".to_string(), "session-1".to_string());
+        let _ = put_object(
+            State(Arc::clone(&state)),
+            Path(path.clone()),
+            HeaderMap::new(),
+            Json(json!({ "value": 0 })),
+        )
+        .await
+        .expect("initial session should be stored");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("if-match", "not-a-version".parse().unwrap());
+        let error = put_object(
+            State(Arc::clone(&state)),
+            Path(path.clone()),
+            headers,
+            Json(json!({ "value": 1 })),
+        )
+        .await
+        .expect_err("invalid If-Match should be rejected");
+
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        let object = get_object(State(state), HeaderMap::new(), Path(path))
+            .await
+            .expect("stored session should remain readable");
+        assert_eq!(object.0["data"]["body"]["value"], 0);
     }
 
     fn test_state_and_config_with_config(config: Config) -> (Arc<AppState>, Config) {
