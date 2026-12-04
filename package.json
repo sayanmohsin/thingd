@@ -4,7 +4,7 @@
   "private": true,
   "author": "Sayan Mohsin",
   "license": "Apache-2.0",
-  "packageManager": "pnpm@12.23.0",
+  "packageManager": "pnpm@12.26.0",
   "scripts": {
     "postinstall": "lefthook install 2>/dev/null || true",
     "build": "pnpm -r --if-present build",
@@ -71,7 +71,7 @@
     "test:cli:portable:built": "node --test --test-concurrency=1 packages/thingd-cli/test/cli.test.mjs packages/thingd-cli/test/dashboard.test.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.9",
+    "@biomejs/biome": "2.6.10",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@playwright/test": "1.65.2",
     "@sayanmohsin/nice-code": "0.3.3",
