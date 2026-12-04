@@ -2009,12 +2009,14 @@ async function runDashboard(context: CliContext): Promise<void> {
 }
 
 async function openBrowser(url: string): Promise<void> {
-  const { exec } = await import("node:child_process");
-  const startCommand =
-    process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
-  exec(`${startCommand} ${url}`, () => {
-    // Ignore browser spawn errors silently
-  });
+  const { execFile } = await import("node:child_process");
+  if (process.platform === "darwin") {
+    execFile("open", [url], () => {});
+  } else if (process.platform === "win32") {
+    execFile("cmd", ["/c", "start", "", url], () => {});
+  } else {
+    execFile("xdg-open", [url], () => {});
+  }
 }
 
 let isMain = false;

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { existsSync, promises as fs, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
@@ -52,19 +53,55 @@ const MIME_TYPES: Record<string, string> = {
   ".webmanifest": "application/manifest+json",
 };
 
-async function readBody(req: IncomingMessage): Promise<string> {
+const MAX_DASHBOARD_BODY_BYTES = 1024 * 1024;
+
+async function readBody(
+  req: IncomingMessage,
+  maxBytes = MAX_DASHBOARD_BODY_BYTES
+): Promise<string> {
   return new Promise((resolvePromise, rejectPromise) => {
     let body = "";
-    req.on("data", (chunk) => {
-      body += chunk;
+    let totalBytes = 0;
+    let settled = false;
+    req.on("data", (chunk: Buffer) => {
+      if (settled) {
+        return;
+      }
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        settled = true;
+        const err = new Error(`Request body exceeds ${maxBytes} bytes`);
+        req.destroy(err);
+        rejectPromise(err);
+        return;
+      }
+      body += chunk.toString("utf8");
     });
     req.on("end", () => {
-      resolvePromise(body);
+      if (!settled) {
+        settled = true;
+        resolvePromise(body);
+      }
     });
     req.on("error", (err) => {
-      rejectPromise(err);
+      if (!settled) {
+        settled = true;
+        rejectPromise(err);
+      }
     });
   });
+}
+
+function bearerTokenMatches(authHeader: string | undefined, token: string): boolean {
+  if (!authHeader) {
+    return false;
+  }
+  const expected = Buffer.from(`Bearer ${token}`, "utf8");
+  const actual = Buffer.from(authHeader, "utf8");
+  if (expected.length !== actual.length) {
+    return false;
+  }
+  return timingSafeEqual(expected, actual);
 }
 
 function sendError(res: ServerResponse, status: number, message: string): void {
@@ -145,9 +182,7 @@ export async function startDashboardServer(
       const isRestRoute = pathname.startsWith("/v1/");
 
       if ((isApiRoute || isRestRoute) && dashboardAuthToken) {
-        const authHeader = req.headers.authorization;
-        const expectedHeader = `Bearer ${dashboardAuthToken}`;
-        if (!authHeader || authHeader !== expectedHeader) {
+        if (!bearerTokenMatches(req.headers.authorization, dashboardAuthToken)) {
           res.writeHead(401, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Unauthorized. Valid auth token is required." }));
           return;

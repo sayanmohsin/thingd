@@ -291,7 +291,7 @@ Three env vars control access enforcement on both the stdio and HTTP runtimes:
 
 | Var | Default | Behaviour |
 | --- | --- | --- |
-| `THINGD_MCP_COLLECTIONS` | unset | Comma-separated allowlist. Tool calls for unlisted collections are rejected immediately. |
+| `THINGD_MCP_COLLECTIONS` | unset | Comma-separated allowlist. Tool calls for unlisted collections are rejected immediately. In the Node MCP server, `thing_nlq` is disabled when an allowlist is configured because its driver cannot enforce that restriction before execution. |
 | `THINGD_MCP_READ_ONLY` | `false` | When `true`, all write tools return an error. Read tools are unaffected. |
 | `THINGD_MCP_MAX_PAYLOAD_BYTES` | `524288` | HTTP only. Request bodies over this limit receive HTTP 413 before the MCP layer processes them. |
 

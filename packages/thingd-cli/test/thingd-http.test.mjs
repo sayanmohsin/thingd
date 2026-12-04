@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { request } from "node:http";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -380,4 +381,68 @@ test("replication endpoints do not expose parsing exception details", { timeout:
     assert.equal(response.status, 400);
     assert.deepEqual(await response.json(), { error: "replication_request_failed" });
   }
+});
+
+test("unauthenticated loopback server rejects cross-origin browser requests", { timeout: 10_000 }, async (t) => {
+  const runtime = await startThingdHttpServer({ path: ":memory:", port: 0 });
+  t.after(() => runtime.close());
+
+  const crossOrigin = await fetch(runtime.mcpUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Origin: "https://evil.example",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(crossOrigin.status, 403);
+  assert.equal(crossOrigin.headers.get("access-control-allow-origin"), null);
+
+  const reboundStatus = await new Promise((resolve, reject) => {
+    const req = request(runtime.mcpUrl, { headers: { Host: "evil.example" } }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(reboundStatus, 403);
+});
+
+test("replication snapshot POST enforces syncCollections and skips internal collections", { timeout: 10_000 }, async (t) => {
+  const runtime = await startThingdHttpServer({
+    path: ":memory:",
+    port: 0,
+    syncRole: "replica",
+    syncCollections: ["allowed"],
+  });
+  t.after(() => runtime.close());
+
+  const snapResp = await fetch(`${runtime.url}/v1/replication/snapshot`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      sourceId: "src-1",
+      snapshot: {
+        cursor: 2,
+        objects: [
+          { id: "1", collection: "allowed", body: { id: "1", ok: true } },
+          { id: "2", collection: "disallowed", body: { id: "2", nope: true } },
+          { id: "3", collection: "__thingd:internal", body: { id: "3", secret: true } },
+        ],
+        events: [],
+      },
+    }),
+  });
+  assert.equal(snapResp.status, 200);
+
+  const client = new Client({ name: "test-snap-filter", version: "0.1.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(runtime.mcpUrl));
+  await client.connect(transport);
+  const colsRes = await client.callTool({ name: "thing_list_collections", arguments: {} });
+  const cols = JSON.parse(colsRes.content[0].text);
+  assert.ok(cols.includes("allowed"));
+  assert.ok(!cols.includes("disallowed"));
+  assert.ok(!cols.includes("__thingd:internal"));
+  await client.close();
 });

@@ -70,12 +70,22 @@ export function registerThingdTools(
       },
     },
     async ({ query, collections, limit, filter }) => {
-      if (collections) {
-        for (const c of collections) {
-          assertCollectionAllowed(c);
+      let effectiveCollections = collections;
+      if (allowlist) {
+        if (allowlist.size === 0) {
+          return jsonResult([]);
+        }
+        if (collections && collections.length > 0) {
+          for (const c of collections) {
+            assertCollectionAllowed(c);
+          }
+        } else {
+          effectiveCollections = [...allowlist];
         }
       }
-      return jsonResult(await db.search(query, { collections, limit, filter }));
+      return jsonResult(
+        await db.search(query, { collections: effectiveCollections, limit, filter })
+      );
     }
   );
 
@@ -656,7 +666,12 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async () => jsonResult(await db.listCollections())
+    async () => {
+      const collections = await db.listCollections();
+      return jsonResult(
+        allowlist ? collections.filter((name) => allowlist.has(name)) : collections
+      );
+    }
   );
 
   server.registerTool(
@@ -1102,7 +1117,11 @@ export function registerThingdTools(
       if (collection) {
         assertCollectionAllowed(collection);
       }
-      return jsonResult(await db.schema(collection));
+      const schemas = await db.schema(collection);
+      if (allowlist) {
+        return jsonResult(schemas.filter((entry) => allowlist.has(entry.name)));
+      }
+      return jsonResult(schemas);
     }
   );
 
@@ -1159,6 +1178,9 @@ export function registerThingdTools(
       },
     },
     async ({ question, collection }) => {
+      if (allowlist) {
+        throw new Error("NLQ is unavailable when an MCP collection allowlist is configured.");
+      }
       return jsonResult(await db.nlq.query(question, { collection }));
     }
   );

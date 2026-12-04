@@ -43,6 +43,19 @@ pub struct ConnectorAuth {
     pub ssl_mode: SslMode,
 }
 
+fn encode_uri_component(input: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(*byte as char);
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 impl ConnectorAuth {
     /// Build a Postgres connection string.
     pub fn postgres_uri(&self) -> String {
@@ -53,7 +66,12 @@ impl ConnectorAuth {
         };
         format!(
             "postgres://{}:{}@{}:{}/{}?sslmode={}",
-            self.username, self.password, self.host, self.port, self.database, ssl_mode
+            encode_uri_component(&self.username),
+            encode_uri_component(&self.password),
+            self.host,
+            self.port,
+            encode_uri_component(&self.database),
+            ssl_mode
         )
     }
 
@@ -66,7 +84,11 @@ impl ConnectorAuth {
         };
         format!(
             "mysql://{}:{}@{}:{}/{}?ssl-mode={ssl_mode}",
-            self.username, self.password, self.host, self.port, self.database
+            encode_uri_component(&self.username),
+            encode_uri_component(&self.password),
+            self.host,
+            self.port,
+            encode_uri_component(&self.database),
         )
     }
 }
@@ -1089,16 +1111,16 @@ mod tests {
     fn connector_auth_postgres_uri_special_chars() {
         let auth = ConnectorAuth {
             username: "user@host".to_string(),
-            password: "p@ss:word!".to_string(),
+            password: "p@ss:word!?/".to_string(),
             host: "localhost".to_string(),
             port: 5432,
-            database: "mydb".to_string(),
-            ssl_mode: SslMode::Disable,
+            database: "mydb?sslmode=disable#".to_string(),
+            ssl_mode: SslMode::Require,
         };
         let uri = auth.postgres_uri();
-        assert!(uri.contains("user@host"));
-        assert!(uri.contains("mydb"));
-        assert!(uri.contains("sslmode=disable"));
+        assert!(uri.starts_with("postgres://user%40host:p%40ss%3Aword%21%3F%2F@localhost:5432/"));
+        assert!(uri.contains("/mydb%3Fsslmode%3Ddisable%23?sslmode=require"));
+        assert!(!uri.contains("sslmode=disable&"));
     }
 
     #[test]

@@ -26,6 +26,8 @@ the key; use offline re-encryption to create a new destination.
 Filesystem backups remain encrypted and require the same key. JSON snapshots
 and logical exports are decrypted plaintext artifacts and need separate access
 controls.
+Supplying an encryption key for a non-empty directory without an encryption
+manifest fails; use offline re-encryption to migrate existing plaintext data.
 
 ## Authentication
 
@@ -76,7 +78,8 @@ deployment environment or the Cloud dashboard.
 - Production mode rejects `allow_unauthenticated: true` and requires a bearer token for single-tenant deployments
 
 **Unauthenticated endpoints:**
-- `/healthz`, `/ready`, `/metrics` — health, readiness, and metrics endpoints
+- `/healthz` — public liveness endpoint (always unauthenticated)
+- `/ready`, `/metrics` — public in single-tenant mode; in `multi-tenant` mode these require authentication so tenant databases cannot be enumerated or instantiated without credentials
 - Cluster topology endpoints require authentication.
 
 **Multi-tenant mode:**
@@ -171,7 +174,7 @@ hardening:
   cors_max_age_secs: 86400
 ```
 
-- Empty list = permissive (`*`) — backward compatible
+- An empty list enables permissive CORS (`*`) outside production mode; production mode rejects it.
 - Only specified origins are allowed in the `Access-Control-Allow-Origin` header
 - Methods: `GET, POST, PUT, DELETE, OPTIONS`
 - Headers: `Authorization, Content-Type, MCP-Protocol-Version`
@@ -208,6 +211,8 @@ are capped while streaming. Postgres and MySQL imports must target an exact
 allowlisted host. With `connector_require_tls: true`, `sslMode: "require"` is
 mandatory; `prefer` is rejected because it can downgrade to cleartext. This
 requires encryption but does not configure certificate/hostname verification.
+Google Sheets URLs and redirects must resolve only to public IP addresses;
+the connector pins the resolved addresses for the request and bypasses proxies.
 
 ## Error Sanitization
 

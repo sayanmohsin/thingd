@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -145,7 +146,12 @@ async function handleRequest(
   response: ServerResponse
 ): Promise<void> {
   try {
-    setCommonHeaders(response);
+    if (isCrossOriginBrowserRequest(state, request)) {
+      writeJson(response, 403, { error: "cross_origin_forbidden" });
+      return;
+    }
+
+    setCommonHeaders(state, request, response);
 
     const path = requestPath(request);
 
@@ -385,11 +391,62 @@ function isAuthorized(state: RuntimeState, request: IncomingMessage): boolean {
     return true;
   }
 
-  return request.headers.authorization === `Bearer ${state.authToken}`;
+  const expected = `Bearer ${state.authToken}`;
+  const provided = request.headers.authorization;
+  if (!provided) {
+    return false;
+  }
+  const expectedBuf = Buffer.from(expected, "utf8");
+  const providedBuf = Buffer.from(provided, "utf8");
+  if (expectedBuf.length !== providedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(expectedBuf, providedBuf);
 }
 
-function setCommonHeaders(response: ServerResponse): void {
-  response.setHeader("Access-Control-Allow-Origin", "*");
+function isLoopbackOrigin(origin: string): boolean {
+  try {
+    const parsed = new URL(origin);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      ["localhost", "127.0.0.1", "::1", "[::1]"].includes(parsed.hostname.toLowerCase())
+    );
+  } catch {
+    return false;
+  }
+}
+
+function isCrossOriginBrowserRequest(state: RuntimeState, request: IncomingMessage): boolean {
+  if (state.authToken) {
+    return false;
+  }
+  const host = request.headers.host;
+  if (!host || !isLoopbackOrigin(`http://${host}`)) {
+    return true;
+  }
+  const fetchSite = request.headers["sec-fetch-site"];
+  if (fetchSite === "cross-site" || fetchSite === "same-site") {
+    return true;
+  }
+  const origin = request.headers.origin;
+  if (origin !== undefined && origin !== `http://${host}`) {
+    return true;
+  }
+  return false;
+}
+
+function setCommonHeaders(
+  state: RuntimeState,
+  request: IncomingMessage,
+  response: ServerResponse
+): void {
+  const origin = request.headers.origin;
+  if (state.authToken) {
+    response.setHeader("Access-Control-Allow-Origin", "*");
+  } else if (origin && isLoopbackOrigin(origin)) {
+    response.setHeader("Access-Control-Allow-Origin", origin);
+    response.setHeader("Vary", "Origin");
+  }
   response.setHeader(
     "Access-Control-Allow-Headers",
     "Authorization, Content-Type, MCP-Protocol-Version"
@@ -962,7 +1019,8 @@ async function handleReplicationApply(
   }
 
   try {
-    const body = (await readJson(request)) as {
+    const maxBytes = state.hardening?.maxPayloadBytes ?? 524_288;
+    const body = (await readJson(request, maxBytes)) as {
       sourceId?: string;
       changes?: PublicReplicationChange[];
     };
@@ -1181,7 +1239,11 @@ async function handleReplicationSnapshot(
     return;
   }
   try {
-    const body = (await readJson(request)) as {
+    const maxSnapshotBytes = Math.max(
+      state.hardening?.maxPayloadBytes ?? 524_288,
+      16 * 1024 * 1024
+    );
+    const body = (await readJson(request, maxSnapshotBytes)) as {
       sourceId?: string;
       replace?: boolean;
       snapshot?: {
@@ -1210,6 +1272,13 @@ async function handleReplicationSnapshot(
       }
     }
     for (const object of objects) {
+      if (
+        !object.collection ||
+        object.collection.startsWith("__thingd") ||
+        !syncCollectionAllowed(state, object.collection)
+      ) {
+        continue;
+      }
       const incoming =
         object.body && typeof object.body === "object" ? { ...object.body, id: object.id } : object;
       await state.originalDb.putFromReplication(object.collection, incoming);
@@ -1246,20 +1315,47 @@ async function handleReplicationSnapshot(
   }
 }
 
-function readJson(request: IncomingMessage): Promise<unknown> {
+const DEFAULT_REPLICATION_MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+function readJson(
+  request: IncomingMessage,
+  maxBytes = DEFAULT_REPLICATION_MAX_BODY_BYTES
+): Promise<unknown> {
   return new Promise((resolve, reject) => {
     let body = "";
+    let totalBytes = 0;
+    let settled = false;
     request.setEncoding("utf8");
     request.on("data", (chunk: string) => {
+      if (settled) {
+        return;
+      }
+      totalBytes += Buffer.byteLength(chunk, "utf8");
+      if (totalBytes > maxBytes) {
+        settled = true;
+        const err = new Error(`Request body exceeds ${maxBytes} bytes`);
+        request.destroy(err);
+        reject(err);
+        return;
+      }
       body += chunk;
     });
     request.on("end", () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       try {
         resolve(body ? JSON.parse(body) : {});
       } catch (error) {
         reject(error);
       }
     });
-    request.on("error", reject);
+    request.on("error", (error) => {
+      if (!settled) {
+        settled = true;
+        reject(error);
+      }
+    });
   });
 }

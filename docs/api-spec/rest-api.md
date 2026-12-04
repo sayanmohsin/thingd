@@ -268,6 +268,9 @@ stable IDs and graph metadata, and queue records retain their stored status,
 retry counters, timestamps, and stable IDs. Reimporting an identical link is
 safe; a conflicting record with the same link ID is rejected. A failed import
 may be retried safely for records already accepted.
+Imports are limited by `hardening.max_snapshot_import_bytes` (default 1 GiB)
+and `hardening.max_snapshot_import_records` (default 1,000,000). A limit error
+can occur after earlier records have been applied; imports are not transactional.
 
 Snapshots are logical exports, not filesystem-format conversion. To move an
 embedded store to a standalone server, run the CLI snapshot create against the
