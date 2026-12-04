@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { join, resolve } from "node:path";
 import { cwd } from "node:process";
 import { tmpdir } from "node:os";
-import spawn from "cross-spawn";
+import { spawnSync } from "cross-spawn";
 import { parsePackMetadata, publishPackages, validatePublishManifest } from "./publish-manifest.mjs";
 
 const rootDir = resolve(cwd());
@@ -10,7 +10,7 @@ const requiredNativePrebuilds = Number.parseInt(process.env.REQUIRED_NATIVE_PREB
 const expectedVersion = process.env.RELEASE_VERSION ?? JSON.parse(fs.readFileSync(join(rootDir, "package.json"), "utf8")).version;
 
 function pack(packageDir) {
-  const result = spawn.sync("npm", ["pack", "--json", "--ignore-scripts"], {
+  const result = spawnSync("npm", ["pack", "--json", "--ignore-scripts"], {
     cwd: join(rootDir, packageDir),
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
@@ -24,7 +24,7 @@ function pack(packageDir) {
   const metadata = parsePackMetadata(result.stdout, pkg?.name ?? packageDir);
   const tarball = join(rootDir, packageDir, metadata.filename);
   const manifest = JSON.parse(
-    spawn.sync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }).stdout,
+    spawnSync("tar", ["-xOf", tarball, "package/package.json"], { encoding: "utf8" }).stdout,
   );
   return {
     files: new Set(metadata.files.map(({ path }) => path)),
@@ -94,7 +94,7 @@ console.log(
 
 const smokeDir = fs.mkdtempSync(join(tmpdir(), "thingd-publish-smoke-"));
 try {
-  const install = spawn.sync(
+  const install = spawnSync(
     "npm",
     [
       "install",
@@ -109,7 +109,7 @@ try {
   if (install.status !== 0) {
     throw new Error("Clean package installation failed");
   }
-  const importCheck = spawn.sync("node", ["--input-type=module", "-e", "await import('@thingd/cli')"], {
+  const importCheck = spawnSync("node", ["--input-type=module", "-e", "await import('@thingd/cli')"], {
     cwd: smokeDir,
     encoding: "utf8",
     stdio: "inherit",
@@ -117,7 +117,7 @@ try {
   if (importCheck.status !== 0) {
     throw new Error("Clean @thingd/cli import failed");
   }
-  const cliCheck = spawn.sync(join(smokeDir, "node_modules", ".bin", "thingd"), ["--help"], {
+  const cliCheck = spawnSync(join(smokeDir, "node_modules", ".bin", "thingd"), ["--help"], {
     cwd: smokeDir,
     encoding: "utf8",
     stdio: "inherit",

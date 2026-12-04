@@ -268,6 +268,9 @@ stable IDs and graph metadata, and queue records retain their stored status,
 retry counters, timestamps, and stable IDs. Reimporting an identical link is
 safe; a conflicting record with the same link ID is rejected. A failed import
 may be retried safely for records already accepted.
+Imports are limited by `hardening.max_snapshot_import_bytes` (default 1 GiB)
+and `hardening.max_snapshot_import_records` (default 1,000,000). A limit error
+can occur after earlier records have been applied; imports are not transactional.
 
 Snapshots are logical exports, not filesystem-format conversion. To move an
 embedded store to a standalone server, run the CLI snapshot create against the
@@ -458,7 +461,8 @@ curl -X PUT http://localhost:8757/v1/objects/users/user-001 \
 }
 ```
 
-**Optimistic locking (CAS):** Set the `If-Match` header to the expected version:
+**Optimistic locking (CAS):** Set the `If-Match` header to the expected
+non-negative integer version (`0` means the object must not exist):
 
 ```bash
 curl -X PUT http://localhost:8757/v1/objects/users/user-001 \
@@ -467,7 +471,15 @@ curl -X PUT http://localhost:8757/v1/objects/users/user-001 \
   -d '{"name": "Alice Chen", "role": "admin"}'
 ```
 
-If the current version does not match, returns `409 Conflict` with error type `"conflict"`.
+If the current version does not match, the write returns `409 Conflict` with
+error type `"conflict"`. A malformed `If-Match` value returns `400 Bad Request`
+with error type `"bad_request"`; it is never ignored to perform an
+unconditional write. Omitting `If-Match` retains the unconditional upsert
+behavior for compatibility.
+
+The active storage adapter must implement atomic conditional writes. An adapter
+that does not support them returns a storage error instead of silently
+performing an unconditional write.
 
 ### `GET /v1/objects/:collection/:id` — Get single object
 

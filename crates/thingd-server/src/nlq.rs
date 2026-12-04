@@ -78,7 +78,7 @@ async fn call_llm(
     let url = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
     let client = reqwest::Client::new();
 
-    let mut body = json!({
+    let body = json!({
         "model": config.model,
         "messages": [
             { "role": "system", "content": system_prompt },
@@ -87,10 +87,6 @@ async fn call_llm(
         "max_tokens": config.max_tokens,
         "temperature": 0.1,
     });
-
-    if !config.api_key.is_empty() {
-        body["api_key"] = json!(config.api_key);
-    }
 
     let req = client.post(&url).json(&body);
 
@@ -137,26 +133,42 @@ fn parse_intent(text: &str) -> Result<NlqIntent, String> {
 }
 
 /// Execute an NLQ query: schema reflection → LLM call → intent → execution → result.
-#[allow(clippy::await_holding_lock)]
 pub async fn execute_nlq(
     pool: &EnginePool,
+    db_path: &str,
     config: &NlqConfig,
     question: &str,
     collection_filter: Option<&str>,
+    collection_allowlist: &[String],
 ) -> Result<NlqResult, String> {
-    let e = pool.get_reader("");
-    let g = e.lock();
+    if !collection_allowlist.is_empty()
+        && let Some(collection) = collection_filter
+        && !collection_allowlist
+            .iter()
+            .any(|allowed| allowed == collection)
+    {
+        return Err(format!("Collection '{collection}' is not in the allowlist"));
+    }
 
-    let schemas = g
-        .schema(
+    let mut schemas = {
+        let e = pool.get_reader(db_path);
+        let g = e.lock();
+        g.schema(
             collection_filter,
             &thingd::SchemaOptions {
                 sample_size: Some(config.sample_size),
             },
         )
-        .map_err(|e| format!("Schema reflection failed: {e}"))?;
+        .map_err(|e| format!("Schema reflection failed: {e}"))?
+    };
 
-    drop(g);
+    if !collection_allowlist.is_empty() {
+        schemas.retain(|schema| {
+            collection_allowlist
+                .iter()
+                .any(|allowed| allowed == &schema.name)
+        });
+    }
 
     if schemas.is_empty() {
         return Err(
@@ -172,7 +184,18 @@ pub async fn execute_nlq(
 
     let intent = parse_intent(&llm_response)?;
 
-    let e = pool.get_reader("");
+    if !collection_allowlist.is_empty()
+        && !collection_allowlist
+            .iter()
+            .any(|allowed| allowed == &intent.collection)
+    {
+        return Err(format!(
+            "Collection '{}' is not in the allowlist",
+            intent.collection
+        ));
+    }
+
+    let e = pool.get_reader(db_path);
     let g = e.lock();
 
     let data: Value = match intent.action.as_str() {

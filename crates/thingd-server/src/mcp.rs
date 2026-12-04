@@ -300,33 +300,35 @@ fn handle_thing_search(
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
+    let requested_collections = args.get("collections").and_then(|v| v.as_array()).map(|a| {
+        a.iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect::<Vec<_>>()
+    });
     // Allowlist check for thing_search's collections array
-    if !state.mcp_config.collection_allowlist.is_empty()
-        && let Some(collections) = args.get("collections").and_then(|v| v.as_array())
-    {
-        for c in collections {
-            if let Some(name) = c.as_str()
-                && !state
-                    .mcp_config
-                    .collection_allowlist
-                    .contains(&name.to_string())
-            {
-                return Err(AppError::bad_request(format!(
-                    "Collection '{name}' is not in the allowlist"
-                )));
-            }
+    let collections = if !state.mcp_config.collection_allowlist.is_empty() {
+        match requested_collections {
+            Some(cols) if !cols.is_empty() => {
+                for name in &cols {
+                    if !state.mcp_config.collection_allowlist.contains(name) {
+                        return Err(AppError::bad_request(format!(
+                            "Collection '{name}' is not in the allowlist"
+                        )));
+                    }
+                }
+                Some(cols)
+            },
+            _ => Some(state.mcp_config.collection_allowlist.clone()),
         }
-    }
+    } else {
+        requested_collections
+    };
     let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let query = arg_str(args, "query");
     let limit = arg_usize(args, "limit").map(|v| v.min(100));
     let opts = thingd::SearchOptions {
-        collections: args.get("collections").and_then(|v| v.as_array()).map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        }),
+        collections,
         limit,
         filter: args.get("filter").cloned(),
     };
@@ -898,14 +900,17 @@ fn handle_thing_count_dead_jobs(
 // ─── Discovery tools ─────────────────────────────────────────────
 
 fn handle_thing_list_collections(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
-    let collections = g.list_collections()?;
+    let mut collections = g.list_collections()?;
+    if !state.mcp_config.collection_allowlist.is_empty() {
+        collections.retain(|collection| state.mcp_config.collection_allowlist.contains(collection));
+    }
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&collections).unwrap_or_default() }] }),
     )
@@ -1098,17 +1103,38 @@ fn handle_thing_link_count(
 }
 
 fn handle_thing_schema(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
-    let g = e.lock();
     let collection = args.get("collection").and_then(|v| v.as_str());
-    let schemas = g
+    if !state.mcp_config.collection_allowlist.is_empty()
+        && let Some(name) = collection
+        && !state
+            .mcp_config
+            .collection_allowlist
+            .iter()
+            .any(|allowed| allowed == name)
+    {
+        return Err(AppError::bad_request(format!(
+            "Collection '{name}' is not in the allowlist"
+        )));
+    }
+    let e = state.pool.get_reader(db_path);
+    let g = e.lock();
+    let mut schemas = g
         .schema(collection, &thingd::SchemaOptions::default())
         .map_err(|e| AppError::internal(e.to_string()))?;
+    if !state.mcp_config.collection_allowlist.is_empty() {
+        schemas.retain(|schema| {
+            state
+                .mcp_config
+                .collection_allowlist
+                .iter()
+                .any(|allowed| allowed == &schema.name)
+        });
+    }
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&schemas).unwrap_or_default() }] }),
     )
@@ -1150,13 +1176,12 @@ fn handle_thing_migrations(
     )
 }
 
-fn handle_thing_nlq(
-    _state: &AppState,
-    _tool_name: &str,
+async fn handle_thing_nlq_async(
+    state: &AppState,
     args: &Value,
-    _db_path: &str,
+    db_path: &str,
 ) -> Result<Value, AppError> {
-    if !_state.nlq_config.enabled {
+    if !state.nlq_config.enabled {
         return Ok(json!({
             "content": [{ "type": "text", "text": "NLQ is not enabled. Set --nlq-model to enable." }],
             "isError": true
@@ -1174,12 +1199,15 @@ fn handle_thing_nlq(
 
     let collection = args.get("collection").and_then(|v| v.as_str());
 
-    let result = tokio::runtime::Handle::current().block_on(crate::nlq::execute_nlq(
-        &_state.pool,
-        &_state.nlq_config,
+    let result = crate::nlq::execute_nlq(
+        &state.pool,
+        db_path,
+        &state.nlq_config,
         question,
         collection,
-    ));
+        &state.mcp_config.collection_allowlist,
+    )
+    .await;
 
     match result {
         Ok(nlq_result) => Ok(json!({
@@ -1190,6 +1218,17 @@ fn handle_thing_nlq(
             "isError": true
         })),
     }
+}
+
+fn handle_thing_nlq(
+    _state: &AppState,
+    _tool_name: &str,
+    _args: &Value,
+    _db_path: &str,
+) -> Result<Value, AppError> {
+    Err(AppError::internal(
+        "thing_nlq must be dispatched asynchronously",
+    ))
 }
 
 fn handle_thing_aggregate(
@@ -1853,7 +1892,9 @@ pub async fn handle_mcp_request(
                 ));
             }
 
-            let result = if tool_name == "thing_search" {
+            let result = if tool_name == "thing_nlq" {
+                handle_thing_nlq_async(&state, &arguments, &db_path).await
+            } else if tool_name == "thing_search" {
                 let permit = match crate::rest::blocking_permit() {
                     Ok(permit) => permit,
                     Err(error) => {
@@ -2523,5 +2564,97 @@ mod tests {
             hits[0]["score"].as_f64().unwrap() > hits[1]["score"].as_f64().unwrap(),
             "doc1 should score higher than doc2"
         );
+    }
+
+    #[tokio::test]
+    async fn test_mcp_collection_allowlist_scopes_search_and_schema() {
+        let mut config = Config::default();
+        config.mcp.collection_allowlist = vec!["public_notes".to_string()];
+        let state = Arc::new(AppState {
+            pool: Arc::new(EnginePool::new(":memory:".to_string())),
+            tenant_config: config.tenant,
+            mcp_config: config.mcp,
+            auth_token: config.auth.token,
+            backup_token: config.auth.backup_token,
+            backup_root: config.server.backup_root,
+            tenant_tokens: config.auth.tenant_tokens,
+            auth_verifier: None,
+            allow_unauthenticated: config.auth.allow_unauthenticated,
+            cluster_config: config.cluster,
+            nlq_config: config.nlq,
+            sync_config: config.sync,
+            hardening_config: config.hardening,
+        });
+
+        {
+            let engine = state.pool.get_writer("");
+            let mut guard = engine.lock();
+            guard
+                .put_object(thingd::MemoryObject::new(
+                    "public_notes",
+                    "p1",
+                    r#"{"text":"shared-secret-token public"}"#,
+                ))
+                .unwrap();
+            guard
+                .put_object(thingd::MemoryObject::new(
+                    "private_secrets",
+                    "s1",
+                    r#"{"text":"shared-secret-token private"}"#,
+                ))
+                .unwrap();
+        }
+
+        let (_status, search_res) = call_mcp_with(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": { "name": "thing_search", "arguments": { "query": "shared-secret-token" } },
+                "id": 1
+            }),
+        )
+        .await;
+        let hits: Vec<Value> =
+            serde_json::from_str(search_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["collection"], "public_notes");
+
+        let (_status, schema_all) = call_mcp_with(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": { "name": "thing_schema", "arguments": {} },
+                "id": 2
+            }),
+        )
+        .await;
+        let schemas: Vec<Value> =
+            serde_json::from_str(schema_all["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(schemas.len(), 1);
+        assert_eq!(schemas[0]["name"], "public_notes");
+
+        let (_, listed) = call_mcp_with(
+            &state,
+            json!({"jsonrpc":"2.0", "method":"tools/call", "params":{"name":"thing_list_collections", "arguments":{}}, "id":3}),
+        ).await;
+        let names: Vec<String> =
+            serde_json::from_str(listed["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(names, vec!["public_notes"]);
+
+        let (_status, schema_denied) = call_mcp_with(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "tools/call",
+                "params": { "name": "thing_schema", "arguments": { "collection": "private_secrets" } },
+                "id": 3
+            }),
+        )
+        .await;
+        assert_eq!(schema_denied["error"]["code"], -32603);
     }
 }

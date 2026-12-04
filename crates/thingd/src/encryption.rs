@@ -10,6 +10,7 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
 use sha2::Sha256;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{ThingdError, ThingdResult};
 
@@ -31,6 +32,12 @@ pub trait KeyProvider: Send + Sync {
 #[derive(Clone)]
 pub struct StaticKeyProvider {
     key: [u8; 32],
+}
+
+impl Drop for StaticKeyProvider {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
 }
 
 impl StaticKeyProvider {
@@ -78,6 +85,13 @@ impl EncryptionConfig {
 pub(crate) struct StorageCrypto {
     data_key: [u8; 32],
     index_key: [u8; 32],
+}
+
+impl Drop for StorageCrypto {
+    fn drop(&mut self) {
+        self.data_key.zeroize();
+        self.index_key.zeroize();
+    }
 }
 
 /// Internal codec boundary shared by persistent storage adapters.
@@ -198,9 +212,9 @@ impl StorageCrypto {
                 .map_err(|e| ThingdError::Storage(e.to_string()))?
                 .is_some();
         if !exists && has_existing_data {
-            // A key supplied for an existing unencrypted database must not
-            // silently convert it or make plaintext records unreadable.
-            return Ok(None);
+            return Err(ThingdError::EncryptionMigration(
+                "encryption was requested for a non-empty directory without an encryption manifest; use offline re-encryption".to_string(),
+            ));
         }
 
         let key = config.key_provider.key()?;
@@ -236,7 +250,8 @@ impl StorageCrypto {
     }
 
     fn from_key(key: [u8; 32]) -> Self {
-        let hk = Hkdf::<Sha256>::new(None, &key);
+        let key = Zeroizing::new(key);
+        let hk = Hkdf::<Sha256>::new(None, key.as_ref());
         let mut data_key = [0; 32];
         let mut index_key = [0; 32];
         hk.expand(b"thingd/data/v1", &mut data_key)
@@ -315,6 +330,17 @@ impl StorageCrypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encryption_request_rejects_nonempty_unmarked_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data"), b"plaintext").unwrap();
+        let config = EncryptionConfig::from_key(&[1; 32]).unwrap();
+        assert!(matches!(
+            StorageCrypto::open(dir.path(), Some(&config)),
+            Err(ThingdError::EncryptionMigration(_))
+        ));
+    }
 
     #[test]
     fn round_trip_and_nonce_uniqueness() {

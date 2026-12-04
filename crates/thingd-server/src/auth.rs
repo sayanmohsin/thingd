@@ -25,12 +25,15 @@ pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
         == 0
 }
 
-/// Path prefixes that are exempt from authentication.
-/// Health, metrics, and cluster-status endpoints are safe to expose without auth.
-const PUBLIC_PATH_PREFIXES: &[&str] = &["/healthz", "/ready", "/metrics"];
-
-fn skip_auth_for_path(path: &str) -> bool {
-    PUBLIC_PATH_PREFIXES.iter().any(|p| path.starts_with(p))
+/// Exact paths exempt from authentication.
+/// In single-tenant mode `/healthz`, `/ready`, and `/metrics` are public; in
+/// multi-tenant mode `/ready` and `/metrics` require authentication so
+/// unauthenticated callers cannot enumerate or instantiate tenant databases.
+fn skip_auth_for_path(path: &str, tenant_mode: &crate::config::TenantMode) -> bool {
+    match tenant_mode {
+        crate::config::TenantMode::Single => matches!(path, "/healthz" | "/ready" | "/metrics"),
+        crate::config::TenantMode::MultiTenant => path == "/healthz",
+    }
 }
 
 #[derive(Clone)]
@@ -195,7 +198,7 @@ pub async fn auth_middleware(
     if (state.auth_token.is_empty()
         && state.tenant_config.mode != crate::config::TenantMode::MultiTenant)
         || req.method() == Method::OPTIONS
-        || skip_auth_for_path(req.uri().path())
+        || skip_auth_for_path(req.uri().path(), &state.tenant_config.mode)
     {
         return Ok(next.run(req).await);
     }

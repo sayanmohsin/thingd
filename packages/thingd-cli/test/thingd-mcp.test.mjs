@@ -99,6 +99,34 @@ test("pushes, claims, and acks queue jobs through MCP tools", async () => {
   await server.close();
 });
 
+test("collectionAllowlist scopes thing_search and thing_schema when collection is omitted", async () => {
+  const db = await ThingD.open(":memory:");
+  await db.put("public_notes", { id: "p1", text: "shared-keyword public" });
+  await db.put("private_secrets", { id: "s1", text: "shared-keyword secret" });
+
+  const server = createThingdMcpServer(db, {
+    hardening: { collectionAllowlist: new Set(["public_notes"]) },
+  });
+  const client = new Client({ name: "thingd-mcp-allowlist-test", version: "0.1.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+  const hits = await callJsonTool(client, "thing_search", { query: "shared-keyword" });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].collection, "public_notes");
+
+  const schemas = await callJsonTool(client, "thing_schema", {});
+  assert.equal(schemas.length, 1);
+  assert.equal(schemas[0].name, "public_notes");
+  assert.deepEqual(await callJsonTool(client, "thing_list_collections", {}), ["public_notes"]);
+
+  const nlq = await client.callTool({ name: "thing_nlq", arguments: { question: "count notes" } });
+  assert.equal(nlq.isError, true);
+
+  await client.close();
+  await server.close();
+});
+
 async function connectTestClient() {
   const db = await ThingD.open(":memory:");
   const server = createThingdMcpServer(db);

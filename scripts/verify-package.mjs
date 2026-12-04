@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chdir, cwd, env as processEnv } from "node:process";
 import { parseArgs } from "node:util";
-import spawn from "cross-spawn";
+import { spawnSync } from "cross-spawn";
 
 const rootDir = resolve(new URL("..", import.meta.url).pathname);
 const packageDir = join(rootDir, "packages", "thingd");
@@ -20,7 +20,7 @@ const { values } = parseArgs({
 // Use pnpm via cross-spawn for cross-platform compatibility.
 // On Windows, pnpm is a .cmd file and needs special handling.
 const run = (args, options = {}) => {
-  const result = spawn.sync("pnpm", args, {
+  const result = spawnSync("pnpm", args, {
     encoding: "utf8",
     stdio: "inherit",
     ...options,
@@ -37,7 +37,7 @@ const run = (args, options = {}) => {
 };
 
 const runJson = (args, options = {}) => {
-  const result = spawn.sync("pnpm", args, {
+  const result = spawnSync("pnpm", args, {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
     ...options,
