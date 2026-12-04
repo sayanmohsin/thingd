@@ -213,7 +213,10 @@ pub trait ObjectStore {
     /// When `options.expected_version` is `Some(v)`, the operation succeeds only
     /// if the current version equals `v` (optimistic locking / CAS). Version `0`
     /// means the object must not exist; positive versions must match an existing
-    /// object's version. Returns `ThingdError::Conflict` on mismatch.
+    /// object's version. Returns `ThingdError::Conflict` on mismatch. Adapters
+    /// must override this method to provide an atomic check-and-write; the
+    /// default implementation rejects conditional writes rather than silently
+    /// performing an unconditional write.
     ///
     /// # Errors
     ///
@@ -223,7 +226,11 @@ pub trait ObjectStore {
         object: MemoryObject,
         options: PutObjectOptions,
     ) -> ThingdResult<MemoryObject> {
-        let _ = options;
+        if options.expected_version.is_some() {
+            return Err(ThingdError::Storage(
+                "conditional object writes are not supported by this storage adapter".to_string(),
+            ));
+        }
         self.put_object(object)
     }
 
