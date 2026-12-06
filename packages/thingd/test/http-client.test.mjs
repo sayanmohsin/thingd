@@ -61,6 +61,10 @@ test("HTTP batch reads use POST and preserve the legacy GET contract", async (t)
 
 test("REST batch errors do not expose internal exception details", async (t) => {
   const db = { queue: () => ({ ackMany: async () => { throw new Error("secret stack detail"); } }) };
+  const messages = [];
+  const originalError = console.error;
+  console.error = (...args) => messages.push(args);
+  t.after(() => { console.error = originalError; });
   const server = createServer((req, res) => {
     void handleRestRequest(db, req, res, new URL(req.url, "http://localhost").pathname);
   });
@@ -74,4 +78,5 @@ test("REST batch errors do not expose internal exception details", async (t) => 
   });
   assert.equal(response.status, 409);
   assert.deepEqual(await response.json(), { error: { code: "conflict", message: "Queue batch ack failed" } });
+  assert.deepEqual(messages, [["Queue batch ack failed"]]);
 });

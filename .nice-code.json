@@ -23,6 +23,21 @@
   "severity": {},
   "exceptions": [
     {
+      "patternId": "AP-LOG-001",
+      "path": "crates/thingd-server/src/auth.rs",
+      "reason": "The authentication warning is a fixed string and does not log token values."
+    },
+    {
+      "patternId": "AP-SEC-001",
+      "path": "packages/thingd/src/__type-tests__/exports.ts",
+      "reason": "The password is a dummy literal used only to typecheck the connector interface."
+    },
+    {
+      "patternId": "AP-LOG-002",
+      "path": "packages/thingd/src/rest/server.ts",
+      "reason": "The REST server logs fixed failure messages without raw exceptions or request data."
+    },
+    {
       "patternId": "AP-LOG-002",
       "path": "crates/thingd-server/src/main.rs",
       "reason": "This binary's println/eprintln calls are intentional human-facing CLI status, usage, and error output; structured tracing is used for server diagnostics below the command boundary."

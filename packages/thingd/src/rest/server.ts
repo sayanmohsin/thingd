@@ -119,8 +119,8 @@ export async function handleRestRequest(
       try {
         const { parseSchema } = await import("../stores/native-thing-store.js");
         sendData(res, await parseSchema(source));
-      } catch (error) {
-        console.error("Schema validation failed:", error);
+      } catch {
+        console.error("Schema validation failed");
         sendError(res, 400, "schema_validation_error", "Schema validation failed");
       }
       return;
@@ -497,8 +497,8 @@ export async function handleRestRequest(
       try {
         const jobs = await db.queue(ackBatchMatch.queue).ackMany(body.jobIds);
         sendDataList(res, jobs);
-      } catch (error) {
-        console.error("Queue batch ack failed:", error);
+      } catch {
+        console.error("Queue batch ack failed");
         sendError(res, 409, "conflict", "Queue batch ack failed");
       }
       return;
