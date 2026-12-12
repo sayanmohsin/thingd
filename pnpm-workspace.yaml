@@ -4,7 +4,7 @@ packages:
   - examples/*
 
 overrides:
-  minimatch: ^11.0.1
+  minimatch: ^11.0.10
   cross-spawn@^7.0.0: ^7.1.2
 
 allowBuilds:

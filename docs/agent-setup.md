@@ -10,7 +10,7 @@ memory store with search, events, and queues.
 | Cursor | ✅ recommended | ✅ |
 | Claude Desktop | ✅ recommended | ✅ |
 | Antigravity IDE | ✅ | ✅ |
-| ChatGPT | Not directly | ✅ custom MCP app; availability depends on plan and workspace settings |
+| ChatGPT | — | Not with Thingd's current bearer-key authentication |
 
 ---
 
@@ -142,27 +142,29 @@ curl -X POST http://localhost:8757/mcp \
 
 ---
 
-## 3. ChatGPT custom MCP app
+## 3. ChatGPT custom MCP server
 
-ChatGPT connects to MCP servers through custom apps. Developer-mode access and
-write-capable MCP support depend on your ChatGPT plan, workspace settings, and
-administrator permissions. See [OpenAI's current developer-mode and MCP apps
-guide](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt)
-for availability and current setup steps.
+ChatGPT can connect to custom remote MCP servers from its Plugins experience.
+Availability and workspace controls vary; follow [OpenAI's current connection
+guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+for current setup steps.
 
-For an externally reachable server, configure its HTTPS `/mcp` URL and bearer
-authentication in a custom app, scan its tools, and test the app before
-publishing it to a workspace. Select the app in a chat when you want to use it;
-available actions depend on the app's permissions and workspace settings.
+Thingd's documented HTTP MCP endpoints authenticate with bearer credentials:
+Cloud uses a project API key, and a self-hosted server can use
+`THINGD_AUTH_TOKEN`. ChatGPT does not accept arbitrary custom API keys, so these
+authenticated endpoints cannot currently be connected directly as a ChatGPT
+custom MCP server. Do not paste a Thingd key into ChatGPT or place it in a URL.
+Use an MCP client that supports bearer headers until the endpoint provides a
+ChatGPT-compatible authentication flow.
 
 ### Local or private thingd server
 
-ChatGPT does not connect directly to a local MCP server. OpenAI documents
-[Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) for connecting private or
-developer-machine MCP servers to supported OpenAI products without exposing
-the server publicly. Check that guide for current product support and setup.
+OpenAI documents [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels)
+for reaching private or developer-machine MCP servers from supported OpenAI
+products. The tunnel provides network reachability; it does not change
+Thingd's bearer authentication into OAuth.
 
-### Configure a public HTTPS endpoint
+### Example public HTTPS endpoint for compatible MCP clients
 
 ```text
 # deploy/proxy/Caddyfile
@@ -184,10 +186,9 @@ docker run -d \
 ```
 
 Configure the reverse proxy to reach `127.0.0.1:8757` and publish only its
-HTTPS endpoint.
-Then follow OpenAI's current custom-app setup flow with
-`https://example.com/mcp` and the bearer token. Avoid placing the token in the
-URL or source control.
+HTTPS endpoint. Connect clients that support the configured bearer header to
+`https://example.com/mcp`; this endpoint is not directly compatible with
+ChatGPT's custom MCP authentication.
 
 ---
 
@@ -224,7 +225,7 @@ scheduler, multi-agent blackboard, agent handoff, inbox, and heartbeat.
 |---|---|
 | Cursor shows "MCP server not connected" | Ensure `thingd` CLI is on your `PATH` and run `thingd doctor` |
 | Docker container exits immediately | Check `docker logs thingd` — likely a port conflict or missing volume |
-| ChatGPT can't connect | The URL must be HTTPS with a valid certificate. Use Caddy or a cloud proxy |
+| ChatGPT can't connect | HTTPS alone is not enough: Thingd's bearer-key auth is not compatible with ChatGPT custom MCP authentication. See the section above. |
 | Agent writes don't persist after restart | Use `--driver native` (stdio) or ensure a volume is mounted (Docker) |
 | "Tool not found" in agent | Agent may need to refresh tool list. Restart the conversation or reconnect MCP |
 
