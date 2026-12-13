@@ -41,7 +41,7 @@ committed.
 For a reproducible RocksDB-vs-ThingDB run with structured output:
 
 ```bash
-cargo run --release -p thingd --example storage_bench --features persistent,search -- \
+cargo run --release -p thingd --example storage_bench --features persistent,search,vectors -- \
   --iterations 1000 --seed 42 --backend all --reliability \
   --output target/storage-benchmark.json
 ```
@@ -87,7 +87,7 @@ explain a result but are not themselves performance guarantees. A focused
 repeatable smoke run is:
 
 ```bash
-cargo run --release -p thingd --example storage_bench --features persistent,search -- \
+cargo run --release -p thingd --example storage_bench --features persistent,search,vectors -- \
   --iterations 100 --repetitions 5 --seed 42 --backend thingdb \
   --phase thingdb-ram-performance-smoke \
   --output target/thingdb-ram-performance.json \
@@ -144,7 +144,7 @@ docker run --rm -d --name thingd-bench-redis-aof -p 6380:6379 redis:8.10.2 \
 THINGD_BENCH_REDIS_URL=redis://127.0.0.1:6379/15 \
 THINGD_BENCH_REDIS_AOF_URL=redis://127.0.0.1:6380/14 \
 cargo run --release -p thingd --example storage_bench \
-  --features persistent,search,benchmark -- \
+  --features persistent,search,vectors,benchmark -- \
   --iterations 1000 --repetitions 1 --seed 42 --backend comparable \
   --phase comparable-kv-smoke \
   --output target/comparable-kv-smoke.json \
@@ -225,7 +225,7 @@ For a durable comparison with reliability and qualification preflight:
 
 ```bash
 cargo run --release -p thingd --example storage_bench \
-  --features persistent,search,benchmark -- \
+  --features persistent,search,vectors,benchmark -- \
   --iterations 1000 --repetitions 5 --seed 42 --backend durable \
   --reliability --qualification --phase durable-native-sync-1k \
   --output target/durable-native-sync-1k.json \
@@ -281,7 +281,7 @@ Use `--memtable-bytes <bytes>` (or `THINGD_BENCH_MEMTABLE_BYTES`) to make the
 bound explicit and reproducible. For example:
 
 ```bash
-cargo run --release -p thingd --example storage_bench --features persistent,search -- \
+cargo run --release -p thingd --example storage_bench --features persistent,search,vectors -- \
   --iterations 100000 --repetitions 5 --seed 42 --backend all \
   --memtable-bytes 8388608 --phase phase-3-bounded-memtables \
   --output target/phase-3-bounded-memtables.json \
@@ -300,7 +300,7 @@ an externally constrained process and record the platform's peak RSS:
 
 ```bash
 ulimit -v 1048576
-THINGD_BENCH_ITERS=100 cargo run --release -p thingd --example storage_bench --features persistent,search
+THINGD_BENCH_ITERS=100 cargo run --release -p thingd --example storage_bench --features persistent,search,vectors
 ```
 
 Repeat with `ulimit -v 2097152`. The limit is an operator-controlled benchmark
@@ -329,7 +329,7 @@ For a dependency-refresh qualification run, use the same release binary and
 dataset settings for every backend:
 
 ```bash
-cargo run --release -p thingd --example storage_bench --features persistent,search -- \
+cargo run --release -p thingd --example storage_bench --features persistent,search,vectors -- \
   --iterations 100000 --repetitions 5 --seed 42 --backend all \
   --reliability --qualification --phase dependency-refresh-100k \
   --output target/dependency-refresh-100k.json \
@@ -444,10 +444,13 @@ not a qualification datapoint.
 | `queue_batch` | 240,606 ops/s | 93,473 ops/s | 38.84% |
 | `search` | 91 ops/s | 7,866 ops/s | 8643.95% |
 | `search_filtered` | 126 ops/s | 17,830 ops/s | 14150.79% |
-| `vector_search_top10` | 2,666,666 ops/s | 3,424,657 ops/s | 128.42% |
 
-The run indicates that ThingDB's strongest current areas are point reads,
-full-text search, vector search, and the batched workload family. The main
+The original `vector_search_top10` figures from this run are invalid: the
+`vectors` feature was not enabled, so persistent vector search returned an
+empty result. They must not be used for performance comparisons.
+
+The run indicates that ThingDB's strongest current areas include point reads,
+full-text search, and the batched workload family. The main
 improvement targets remain synchronous isolated writes, queue claim/ack paths,
 and durable batch throughput. Compared with the previous 1,000-iteration,
 five-repetition history record, the current run improved ThingDB `object_batch`

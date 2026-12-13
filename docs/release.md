@@ -164,7 +164,7 @@ feat: initial thingd release
 3. Open GitHub -> Actions -> Release -> Run workflow -> branch `main`.
 4. The workflow builds native artifacts, prepares publish manifests, validates package tarballs, installs the packed CLI, publishes packages in dependency order, and verifies the CLI from npm.
 
-If Release Please does not create a release PR, the commits on `main` did not include a releasable conventional commit. Add a `feat:`, `fix:`, `perf:`, or breaking-change commit and push again.
+If Release Please does not create a release PR, check that the squash commit on `main` uses a release-triggering title. For this repository, use `feat:` for a minor release, `fix:` for a patch release, or a breaking-change commit for a major release. A `perf:`-only title may not trigger a release PR with the current configuration.
 
 After the first publish, configure npm Trusted Publishing for tokenless releases:
 

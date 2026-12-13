@@ -6409,7 +6409,7 @@ impl crate::store::VectorStore for PersistentEngine {
         #[cfg(feature = "vectors")]
         {
             let prefix = self.make_vector_prefix(collection);
-            let mut hits: Vec<VectorSearchHit> = Vec::new();
+            let mut candidates: Vec<(f64, String)> = Vec::new();
 
             for kv in self.vectors.prefix(&prefix) {
                 let (physical_key, value) = guard_data(kv)?;
@@ -6427,17 +6427,94 @@ impl crate::store::VectorStore for PersistentEngine {
                         vector: self.deserialize(&value)?,
                     }
                 };
-                let id = stored.id;
-                let vector = stored.vector;
 
-                if vector.len() != query_vector.len() {
+                if stored.vector.len() != query_vector.len() {
                     return Err(ThingdError::InvalidInput(format!(
                         "query vector dimension {} does not match stored vector dimension {}",
                         query_vector.len(),
-                        vector.len()
+                        stored.vector.len()
                     )));
                 }
 
+                let score = crate::cosine_similarity(query_vector, &stored.vector);
+                candidates.push((score, stored.id));
+            }
+
+            // With no filter, keep only the best existing objects in a bounded
+            // heap. Preserve scan order for equal scores. Non-finite scores use
+            // the original stable-sort path below.
+            if let Some(limit) = options.top_k
+                && options.filter.is_none()
+                && candidates.iter().all(|(score, _)| score.is_finite())
+            {
+                struct RankedHit {
+                    order: usize,
+                    hit: VectorSearchHit,
+                }
+                impl PartialEq for RankedHit {
+                    fn eq(&self, other: &Self) -> bool {
+                        self.cmp(other) == std::cmp::Ordering::Equal
+                    }
+                }
+                impl Eq for RankedHit {}
+                impl PartialOrd for RankedHit {
+                    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                        Some(self.cmp(other))
+                    }
+                }
+                impl Ord for RankedHit {
+                    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                        other
+                            .hit
+                            .score
+                            .partial_cmp(&self.hit.score)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| self.order.cmp(&other.order))
+                    }
+                }
+                let mut best = std::collections::BinaryHeap::<RankedHit>::new();
+                for (order, (score, id)) in candidates.into_iter().enumerate() {
+                    if limit == 0
+                        || best
+                            .peek()
+                            .is_some_and(|worst| best.len() == limit && score <= worst.hit.score)
+                    {
+                        continue;
+                    }
+                    let Some(value) = self.get_object(collection, &id)? else {
+                        continue;
+                    };
+                    best.push(RankedHit {
+                        order,
+                        hit: VectorSearchHit { id, score, value },
+                    });
+                    if best.len() > limit {
+                        best.pop();
+                    }
+                }
+                let mut best = best.into_vec();
+                best.sort_by(|a, b| {
+                    b.hit
+                        .score
+                        .partial_cmp(&a.hit.score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| a.order.cmp(&b.order))
+                });
+                return Ok(best.into_iter().map(|ranked| ranked.hit).collect());
+            }
+
+            candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+            let mut hits: Vec<VectorSearchHit> = Vec::with_capacity(
+                options
+                    .top_k
+                    .map_or(candidates.len(), |k| k.min(candidates.len())),
+            );
+            if options.top_k == Some(0) {
+                return Ok(hits);
+            }
+
+            for (score, id) in candidates {
                 let Some(object) = self.get_object(collection, &id)? else {
                     continue;
                 };
@@ -6448,22 +6525,15 @@ impl crate::store::VectorStore for PersistentEngine {
                     continue;
                 }
 
-                let score = crate::cosine_similarity(query_vector, &vector);
                 hits.push(VectorSearchHit {
                     id,
                     score,
                     value: object,
                 });
-            }
 
-            hits.sort_by(|a, b| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-
-            if let Some(top_k) = options.top_k {
-                hits.truncate(top_k);
+                if options.top_k.is_some_and(|top_k| hits.len() >= top_k) {
+                    break;
+                }
             }
 
             Ok(hits)
@@ -10017,6 +10087,77 @@ mod tests {
             .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].id, "a");
+    }
+
+    #[cfg(feature = "vectors")]
+    #[test]
+    fn persistent_vector_top_k_applies_filter_before_limit() {
+        let (mut engine, _dir) = setup();
+        for (id, tag, vector) in [
+            ("a", "skip", vec![1.0, 0.0]),
+            ("b", "keep", vec![0.8, 0.2]),
+            ("c", "keep", vec![0.0, 1.0]),
+            ("d", "keep", vec![1.0, 0.0]),
+        ] {
+            let body = format!(r#"{{"tag":"{tag}"}}"#);
+            engine
+                .put_object(MemoryObject::new("docs", id, body).with_vector(vector))
+                .unwrap();
+        }
+        engine
+            .put_object(MemoryObject::new("docs-other", "x", "{}").with_vector(vec![1.0, 0.0]))
+            .unwrap();
+        let results = engine
+            .vector_search(
+                "docs",
+                &[1.0, 0.0],
+                VectorSearchOptions {
+                    top_k: Some(1),
+                    filter: Some(serde_json::json!({"tag": "keep"})),
+                },
+            )
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, "d");
+        let tied = engine
+            .vector_search(
+                "docs",
+                &[1.0, 0.0],
+                VectorSearchOptions {
+                    top_k: Some(1),
+                    filter: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(tied[0].id, "a");
+        engine
+            .objects
+            .remove(engine.make_object_key("docs", "a"))
+            .unwrap();
+        let without_orphan = engine
+            .vector_search(
+                "docs",
+                &[1.0, 0.0],
+                VectorSearchOptions {
+                    top_k: Some(1),
+                    filter: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(without_orphan[0].id, "d");
+        assert_eq!(
+            engine
+                .vector_search(
+                    "docs",
+                    &[1.0, 0.0],
+                    VectorSearchOptions {
+                        top_k: Some(0),
+                        filter: None,
+                    }
+                )
+                .unwrap(),
+            Vec::new()
+        );
     }
 
     #[cfg(feature = "vectors")]

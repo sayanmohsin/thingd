@@ -1122,7 +1122,7 @@ impl crate::store::VectorStore for MemoryEngine {
             ));
         }
 
-        let mut hits: Vec<VectorSearchHit> = Vec::new();
+        let mut candidates: Vec<(f64, &String, &MemoryObject)> = Vec::new();
 
         for ((col, id), vec) in &self.vectors {
             if col != collection {
@@ -1148,24 +1148,23 @@ impl crate::store::VectorStore for MemoryEngine {
             }
 
             let score = crate::cosine_similarity(query_vector, vec);
-            hits.push(VectorSearchHit {
+            candidates.push((score, id, object));
+        }
+
+        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        if let Some(top_k) = options.top_k {
+            candidates.truncate(top_k);
+        }
+
+        Ok(candidates
+            .into_iter()
+            .map(|(score, id, object)| VectorSearchHit {
                 id: id.clone(),
                 score,
                 value: object.clone(),
-            });
-        }
-
-        hits.sort_by(|a, b| {
-            b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        if let Some(top_k) = options.top_k {
-            hits.truncate(top_k);
-        }
-
-        Ok(hits)
+            })
+            .collect())
     }
 
     fn add_vector(&mut self, collection: &str, id: &str, vector: &[f32]) -> ThingdResult<()> {

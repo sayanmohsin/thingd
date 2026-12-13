@@ -3,8 +3,7 @@ import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
 
 export type McpServerConfig =
-  | { command: string; args: string[] }
-  | { url: string; headers?: Record<string, string> };
+  { command: string; args: string[] } | { url: string; headers?: Record<string, string> };
 
 export type McpServersBlock = {
   mcpServers: Record<string, McpServerConfig>;

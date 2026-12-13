@@ -510,4 +510,4 @@ Search results are a discriminated union — each result is either an object or 
 }
 ```
 
-Vector search returns objects ranked by cosine similarity score (0.0 to 1.0). The `value` field is the full `StoredMemoryObject` including its body and metadata.
+Vector search returns objects ranked by cosine similarity score (-1.0 to 1.0). The `value` field is the full `StoredMemoryObject` including its body and metadata.

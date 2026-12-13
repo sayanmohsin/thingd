@@ -250,8 +250,7 @@ export type QueueNackOptions = {
 };
 
 export type QueueJobResult =
-  | { ok: true; job: QueueJob }
-  | { ok: false; reason: "not_found" | "not_leased" | "terminal" };
+  { ok: true; job: QueueJob } | { ok: false; reason: "not_found" | "not_leased" | "terminal" };
 
 export type MemoryQueue = {
   push(payload: QueueJobPayload, options?: QueueJobOptions): Promise<QueueJob>;
