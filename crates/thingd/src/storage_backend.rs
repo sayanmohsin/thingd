@@ -821,24 +821,36 @@ impl Keyspace {
         let entries = match self.db.as_ref() {
             #[cfg(feature = "rocksdb-backend")]
             Backend::RocksDb(db) => match db.cf_handle(&self.name) {
-                Some(cf) => db
-                    .iterator_cf(cf, rocksdb::IteratorMode::Start)
-                    .filter_map(|entry| match entry {
-                        Ok((key, value)) if prefix.as_ref().is_none_or(|p| key.starts_with(p)) => {
-                            Some(Guard {
+                Some(cf) => {
+                    let mode = match prefix.as_deref() {
+                        Some(p) => rocksdb::IteratorMode::From(p, rocksdb::Direction::Forward),
+                        None => rocksdb::IteratorMode::Start,
+                    };
+                    let mut entries = Vec::new();
+                    for entry in db.iterator_cf(cf, mode) {
+                        match entry {
+                            Ok((key, _))
+                                if prefix.as_deref().is_some_and(|p| !key.starts_with(p)) =>
+                            {
+                                break;
+                            },
+                            Ok((key, value)) => entries.push(Guard {
                                 key: key.to_vec(),
                                 value: value.to_vec(),
                                 error: None,
-                            })
-                        },
-                        Ok(_) => None,
-                        Err(error) => Some(Guard {
-                            key: Vec::new(),
-                            value: Vec::new(),
-                            error: Some(Error::from(error)),
-                        }),
-                    })
-                    .collect(),
+                            }),
+                            Err(error) => {
+                                entries.push(Guard {
+                                    key: Vec::new(),
+                                    value: Vec::new(),
+                                    error: Some(Error::from(error)),
+                                });
+                                break;
+                            },
+                        }
+                    }
+                    entries
+                },
                 None => vec![Guard {
                     key: Vec::new(),
                     value: Vec::new(),

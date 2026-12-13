@@ -1,8 +1,8 @@
 //! Local storage benchmark for thingd adapters.
 //!
 //! Usage:
-//!   cargo run --example `storage_bench` --release --features persistent,search [<iterations>]
-//!   `THINGD_BENCH_ITERS=10000` cargo run --example `storage_bench` --release --features persistent,search
+//!   cargo run --example `storage_bench` --release --features persistent,search,vectors [<iterations>]
+//!   `THINGD_BENCH_ITERS=10000` cargo run --example `storage_bench` --release --features persistent,search,vectors
 //!   Add `--reliability` to run the correctness and isolation preflight.
 //!   Add `--qualification` to run durable reopen, compaction, repack, and validation checks.
 //!   `--durability-profile native-sync` records the verified production sync profile.
@@ -3387,6 +3387,9 @@ fn time_vector_benchmarks<S>(
 where
     S: ObjectStore + VectorStore,
 {
+    if !cfg!(feature = "vectors") {
+        return Err("vector benchmarks require the vectors feature".into());
+    }
     let count = iterations.max(10);
     for index in 0..count {
         #[allow(clippy::cast_precision_loss)]
@@ -3406,6 +3409,9 @@ where
         },
     )?;
     let elapsed = started.elapsed();
+    if hits.len() != 10 || hits[0].id != "vec-0" {
+        return Err(format!("{name}: vector benchmark returned incorrect results").into());
+    }
     black_box(hits.len());
     report(name, "vector_search_top10", 1, elapsed);
     Ok(())
