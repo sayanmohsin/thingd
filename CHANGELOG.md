@@ -9,6 +9,18 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.93.9](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.8...thingd-v0.93.9) (2026-12-13)
+
+
+### Bug Fixes
+
+* optimize vector search and prefix scans ([780a30f](https://github.com/sayanmohsin/thingd/commit/780a30f21a315bc4be546e776b5273512fb8c9ea))
+
+
+### Performance Improvements
+
+* optimize vector search and refresh tooling ([6b7069c](https://github.com/sayanmohsin/thingd/commit/6b7069c8524e81b39797ba7f1bd29a1efcab150b))
+
 ## [0.93.8](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.7...thingd-v0.93.8) (2026-12-06)
 
 
