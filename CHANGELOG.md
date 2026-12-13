@@ -9,6 +9,13 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.93.8](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.7...thingd-v0.93.8) (2026-12-06)
+
+
+### Bug Fixes
+
+* avoid logging raw REST errors ([664255c](https://github.com/sayanmohsin/thingd/commit/664255cdfc0aded424648a3f24f255b69bf1a21f))
+
 ## [0.93.7](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.6...thingd-v0.93.7) (2026-12-04)
 
 
