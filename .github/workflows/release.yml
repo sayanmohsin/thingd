@@ -584,27 +584,24 @@ jobs:
         run: |
           SMOKE_DIR=$(mktemp -d)
           trap 'rm -rf "$SMOKE_DIR"' EXIT
+          npm init -y --prefix "$SMOKE_DIR" >/dev/null
           delay=2
           for attempt in $(seq 1 20); do
-            if npm view "@thingd/cli@$VERSION" version --registry=https://registry.npmjs.org --prefer-online --cache "$SMOKE_DIR/npm-cache" >"$SMOKE_DIR/version" 2>"$SMOKE_DIR/npm-error" && grep -qx "$VERSION" "$SMOKE_DIR/version"; then
+            if npm install --prefix "$SMOKE_DIR" --prefer-online --no-audit --no-fund "@thingd/cli@$VERSION"; then
               break
             fi
             if [ "$attempt" -eq 20 ]; then
-              echo "Could not verify @thingd/cli@$VERSION on npm after $attempt attempts." >&2
-              cat "$SMOKE_DIR/npm-error" >&2
-              cat "$SMOKE_DIR/version" >&2
+              echo "Could not install @thingd/cli@$VERSION and its dependencies from npm after $attempt attempts." >&2
               exit 1
             fi
-            echo "npm lookup for @thingd/cli@$VERSION did not succeed (attempt $attempt/20; retrying in ${delay}s)"
-            cat "$SMOKE_DIR/npm-error" >&2
+            echo "npm package data is still propagating (attempt $attempt/20; retrying in ${delay}s)"
+            rm -rf "$SMOKE_DIR/node_modules" "$SMOKE_DIR/package-lock.json"
             sleep "$delay"
             delay=$(( delay * 2 ))
             if [ "$delay" -gt 30 ]; then
               delay=30
             fi
           done
-          npm init -y --prefix "$SMOKE_DIR" >/dev/null
-          npm install --prefix "$SMOKE_DIR" --prefer-online --no-audit --no-fund "@thingd/cli@$VERSION"
           (cd "$SMOKE_DIR" && node --input-type=module -e "await import('@thingd/cli')")
           "$SMOKE_DIR/node_modules/.bin/thingd" --help
       - name: Verify published ThingDB Node package
@@ -984,14 +981,17 @@ jobs:
           ref: ${{ needs.release-please.outputs.tag_name }}
       - name: Create nested Go module tag if missing
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.release-please.outputs.version }}
         run: |
           MODULE_TAG="bindings/go/v${VERSION}"
           if git ls-remote --exit-code --tags origin "refs/tags/${MODULE_TAG}" >/dev/null 2>&1; then
             echo "${MODULE_TAG} already exists"
           else
-            git tag "${MODULE_TAG}" "${{ needs.release-please.outputs.tag_name }}"
-            git push origin "refs/tags/${MODULE_TAG}"
+            RELEASE_SHA=$(git rev-parse "${{ needs.release-please.outputs.tag_name }}^{commit}")
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${MODULE_TAG}" \
+              -f "sha=${RELEASE_SHA}"
           fi
 
   release-timing:
