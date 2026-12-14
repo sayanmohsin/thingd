@@ -183,13 +183,26 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
+          BREW_PREFIX="$(brew --prefix)"
+          LLVM_ALIAS="$BREW_PREFIX/opt/llvm"
           if [[ ! -x "$LLVM_PREFIX/bin/llvm-config" || ! -f "$LLVM_PREFIX/lib/libclang.dylib" ]]; then
             echo "Expected runner-provided LLVM 18 with libclang at $LLVM_PREFIX" >&2
             exit 1
           fi
-          echo "LIBCLANG_PATH=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
-          echo "LLVM_CONFIG_PATH=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
-          "$LLVM_PREFIX/bin/llvm-config" --version
+          if [[ -L "$LLVM_ALIAS" ]]; then
+            rm "$LLVM_ALIAS"
+          elif [[ -e "$LLVM_ALIAS" ]]; then
+            echo "Cannot safely set the LLVM compatibility path at $LLVM_ALIAS" >&2
+            exit 1
+          fi
+          ln -s "$LLVM_PREFIX" "$LLVM_ALIAS"
+          if [[ ! -f "$LLVM_ALIAS/lib/libclang.dylib" ]]; then
+            echo "LLVM compatibility path does not expose libclang: $LLVM_ALIAS/lib" >&2
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$LLVM_ALIAS/lib" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG_PATH=$LLVM_ALIAS/bin/llvm-config" >> "$GITHUB_ENV"
+          "$LLVM_ALIAS/bin/llvm-config" --version
       - name: Install RocksDB bindgen dependencies (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
