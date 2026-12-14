@@ -9,6 +9,14 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.93.10](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.9...thingd-v0.93.10) (2026-12-14)
+
+
+### Bug Fixes
+
+* **cli:** preserve executable mapping on npm 12 ([1b8a5fa](https://github.com/sayanmohsin/thingd/commit/1b8a5fafcb1c5ca904c46a5142df09ef0af6b6e6))
+* wait for npm release propagation ([cbfc1d4](https://github.com/sayanmohsin/thingd/commit/cbfc1d4d17480f0195a5bd9f94ad749fc27c1b0d))
+
 ## [0.93.9](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.8...thingd-v0.93.9) (2026-12-13)
 
 
