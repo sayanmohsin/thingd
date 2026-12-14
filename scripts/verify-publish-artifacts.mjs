@@ -62,8 +62,8 @@ assertFiles("@thingd/sdk", sdkFiles, [
 
 const cliPackage = packed.get("@thingd/cli");
 assertFiles("@thingd/cli", cliPackage.files, ["dist/index.js"]);
-if (cliPackage.manifest.bin?.thingd?.replace(/^\.\//, "") !== "dist/index.js") {
-  throw new Error("@thingd/cli tarball is missing the thingd executable mapping");
+if (cliPackage.manifest.bin?.thingd !== "dist/index.js") {
+  throw new Error("@thingd/cli tarball must map thingd to dist/index.js without a leading ./");
 }
 
 const nativeFiles = packed.get("@thingd/native").files;
