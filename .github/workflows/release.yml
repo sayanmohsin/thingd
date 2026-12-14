@@ -179,11 +179,17 @@ jobs:
       - name: Install RocksDB bindgen dependencies (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev
-      - name: Install RocksDB bindgen dependencies (macOS)
+      - name: Configure preinstalled LLVM for RocksDB bindgen (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install llvm
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          LLVM_PREFIX="$(brew --prefix llvm@18)"
+          if [[ ! -x "$LLVM_PREFIX/bin/llvm-config" || ! -f "$LLVM_PREFIX/lib/libclang.dylib" ]]; then
+            echo "Expected runner-provided LLVM 18 with libclang at $LLVM_PREFIX" >&2
+            exit 1
+          fi
+          echo "LIBCLANG_PATH=$LLVM_PREFIX/lib" >> "$GITHUB_ENV"
+          echo "LLVM_CONFIG_PATH=$LLVM_PREFIX/bin/llvm-config" >> "$GITHUB_ENV"
+          "$LLVM_PREFIX/bin/llvm-config" --version
       - name: Install RocksDB bindgen dependencies (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
