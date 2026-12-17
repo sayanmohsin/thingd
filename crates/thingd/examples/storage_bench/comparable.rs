@@ -78,7 +78,7 @@ enum Backend {
     },
     Redis {
         client: RedisClient,
-        connection: Mutex<RedisConnection>,
+        connection: Box<Mutex<RedisConnection>>,
         namespace: String,
         mode: Mode,
         server_version: String,
@@ -248,7 +248,7 @@ impl RawStore {
                     directory: None,
                     backend: Backend::Redis {
                         client,
-                        connection: Mutex::new(connection),
+                        connection: Box::new(Mutex::new(connection)),
                         namespace: namespace.to_string(),
                         mode,
                         server_version: settings.version,

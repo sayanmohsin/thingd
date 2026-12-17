@@ -4,7 +4,7 @@
   "private": true,
   "author": "Sayan Mohsin",
   "license": "Apache-2.0",
-  "packageManager": "pnpm@12.26.0",
+  "packageManager": "pnpm@12.29.0",
   "scripts": {
     "postinstall": "lefthook install 2>/dev/null || true",
     "build": "pnpm -r --if-present build",
@@ -78,7 +78,7 @@
     "@thingd/native": "file:packages/thingd-native",
     "@types/node": "26.6.12",
     "cross-spawn": "^8.0.0",
-    "lefthook": "^2.3.2",
+    "lefthook": "^2.3.3",
     "typescript": "7.0.2"
   },
   "description": "[![npm downloads (SDK)](https://img.shields.io/npm/dm/@thingd/sdk?label=SDK&logo=npm&color=ff6a00)](https://www.npmjs.com/package/@thingd/sdk) [![npm downloads (CLI)](https://img.shields.io/npm/dm/@thingd/cli?label=CLI&logo=npm&color=ff6a00)](https://www.npmjs.com/package/@thingd/cli) [![Crates.io](https://img.shields.io/crates/v/thingd?label=engine&logo=rust&color=ff6a00)](https://crates.io/crates/thingd) [![ThingDB](https://img.shields.io/crates/v/thingdb?label=ThingDB&logo=rust&color=ff6a00)](https://crates.io/crates/thingdb) [![Docker pulls](https://img.shields.io/docker/pulls/sayanmohsin/thingd?label=Docker&logo=docker&color=ff6a00)](https://hub.docker.com/r/sayanmohsin/thingd) [![GitHub stars](https://img.shields.io/github/stars/sayanmohsin/thingd?label=Stars&logo=github&color=ff6a00)](https://github.com/sayanmohsin/thingd)",
