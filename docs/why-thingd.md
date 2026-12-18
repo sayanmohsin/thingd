@@ -12,7 +12,9 @@ Most teams end up running:
 Postgres (data) + Redis (queues) + Elasticsearch (search) + Kafka (events)
 ```
 
-thingd replaces this stack with a single binary.
+thingd brings these building blocks together in one engine. It is a useful fit
+when its object-oriented API and deployment model meet your needs; it does not
+provide every feature or scaling property of those individual systems.
 
 ---
 
@@ -68,25 +70,26 @@ Link objects, events, and references. Query incoming and outgoing neighbors.
 
 ```ts
 await db.links.create("doc-1", "references", "doc-2");
-const neighbors = await db.links.neighbors("doc-1", "outgoing");
+const neighbors = await db.links.neighbors("doc-1", "Outgoing");
 ```
 
 ### MCP — tool access for AI agents
 
-The Node SDK exposes 51 MCP tools; the Rust sidecar exposes 41 engine tools.
-so AI agents can search, read, write, and manage data without custom
-integrations. MCP is one access layer — not the product.
+The Node MCP server and Rust sidecar let AI agents search, read, write, and
+manage data without custom integrations. See the [MCP reference](./api-spec/mcp-tools.md)
+for the tools available in each server. MCP is one access layer into the engine.
 
 ---
 
 ## Local-first by design
 
-thingd runs everywhere with the same API:
+thingd offers several ways to run, with capabilities depending on the runtime
+and storage driver:
 
 | Mode | What you get |
 |---|---|
 | **In-memory** | Zero setup, fast tests, REPL-style exploration, WASM target |
-| **PersistentEngine** | Durable local persistence for objects, events, queues, search, and vectors |
+| **PersistentEngine** | Durable local persistence for objects, events, queues, and vectors, with a derived search index |
 | **Docker** | Sidecar server in a self-contained image |
 | **Embedded** | In-process with your Node.js app, zero network calls |
 
@@ -98,7 +101,7 @@ No cluster to configure. No cloud to sign up for. Just `npm install` and go.
 
 - **Small to medium apps** — one runtime instead of 3-5 infrastructure dependencies
 - **Devtools and internal tools** — ship with embedded data, no Postgres required
-- **Edge and single-node deployments** — persistent is the default durable Rust backend
+- **Single-node deployments** — run with durable local storage without a separate database service
 - **AI agent memory** — persistent, structured, tool-addressable state
 - **Prototypes and MVPs** — start with memory, graduate to native persistent or Docker
 

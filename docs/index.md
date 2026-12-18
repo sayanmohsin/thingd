@@ -1,111 +1,61 @@
 ---
 layout: home
-title: thingd — The Open-Source Engine for Managing Your Things
-description: Thingd is the open-source engine for managing your things — an object-first Rust data engine for applications and AI agents, with storage, queues, events, search, links, and MCP access in one binary.
-# MCP tool count: update docs/.vitepress/config.ts (mcpToolCount) and packages/thingd/src/constants.ts
-
+title: thingd — Data for applications and agents
+description: Build with objects, search, queues, events, and agent tools in one open-source data engine.
 hero:
   name: thingd
-  text: The open-source engine for managing your things
-  tagline: Object-shaped storage, durable queues, event streams, full-text search, vector search, graph links, and MCP-native tools — all in one static binary for applications and AI agents.
-  # MCP tool count: update docs/.vitepress/config.ts (mcpToolCount) and packages/thingd/src/constants.ts
+  text: Give your software a place to remember.
+  tagline: An open-source data engine for applications and AI agents. Store objects, find what matters, and keep work moving — from a local process to a self-hosted sidecar.
   actions:
     - theme: brand
-      text: Get started →
+      text: Start building →
       link: /quickstart
+    - theme: alt
+      text: Explore the API
+      link: /api-spec/
     - theme: alt
       text: GitHub
       link: https://github.com/sayanmohsin/thingd
-    - theme: alt
-      text: Docker
-      link: https://hub.docker.com/r/sayanmohsin/thingd
-
 features:
-  - icon: 🗄️
-    title: Object Store
-    details: Versioned JSON records in named collections. No schema. Put, get, delete, list. Auto-versioning.
-  - icon: 📋
-    title: Durable Queues
-    details: At-least-once with leases, retries, delays, idempotency keys, and dead-letter queue.
-  - icon: 📡
-    title: Event Streams
-    details: Append-only timelines with auto-incrementing sequences. Built for audit and replication.
-  - icon: 🔍
-    title: Full-text Search
-    details: Tantivy (pure Rust) full-text indexing with metadata filters and stemming; ranking hardening is ongoing.
-  - icon: 🧠
-    title: Vector Search
-    details: Semantic search via persisted vectors and cosine similarity. HNSW/ANN and hybrid ranking are future scale work.
-  - icon: 🤖
-    title: MCP-native
-    details: 51 Node MCP tools. The Rust sidecar exposes 41 engine tools; scheduler tools are SDK-level.
-    # MCP tool count: update docs/.vitepress/config.ts (mcpToolCount) and packages/thingd/src/constants.ts
-  - icon: ⚡
-    title: Multi-mode
-    details: Embedded, sidecar, or cluster. In-memory or durable local engine, with RocksDB by default and experimental ThingDB opt-in. Same API everywhere.
-  - icon: 🔁
-    title: Provider-neutral replication
-    details: Synchronize an explicit Thingd source to a protected replica with cursors, tombstones, snapshots, provenance, and conflict quarantine.
-  - icon: 🌐
-    title: WASM-ready
-    details: Compiles to wasm32 for browser agents and edge workers. Same API, in-memory backend.
-
+  - title: Store useful things
+    details: Organize JSON objects in collections, connect related records, and keep versioned state close to your application.
+  - title: Find the right context
+    details: Search text and vectors alongside your data, with tools that let agents discover and work with it.
+  - title: Keep work moving
+    details: Record events and run background jobs with queues, leases, retries, and dead-letter handling.
 ---
 
-## ThingDB: embedded Rust key-value database
+<div class="home-content">
+  <section class="home-section" aria-labelledby="build-title">
+    <p class="home-eyebrow">ONE ENGINE · MANY POSSIBILITIES</p>
+    <h2 id="build-title">Build on a useful set of primitives.</h2>
+    <p class="home-lede">A record is only the beginning. Give your application a searchable knowledge base, an event history, and a reliable way to hand off work.</p>
+    <div class="home-grid">
+      <article class="home-card"><span>01 / APPLICATIONS</span><h3>Keep context together</h3><p>Store notes, tasks, or customer records as objects, link related information, and search when you need it.</p><a href="/why-thingd.html">See what’s included →</a></article>
+      <article class="home-card"><span>02 / BACKGROUND WORK</span><h3>Turn intent into action</h3><p>Queue jobs for workers and use events to record what happened along the way.</p><a href="/guides/queues.html">Explore queues →</a></article>
+      <article class="home-card"><span>03 / AI AGENTS</span><h3>Make data usable by agents</h3><p>Give an MCP client tools to find context, manage objects, and work with queues.</p><a href="/agent-setup.html">Connect an agent →</a></article>
+    </div>
+  </section>
 
-ThingDB is an experimental embedded key-value database written in Rust. The
-standalone crate offers ordered byte-key keyspaces, atomic batches, snapshots,
-and prefix/range scans. It has process-local RAM storage and a separate
-experimental WAL-backed durable format. It is a database engine, not a SQL
-server or a semantic object/event/queue API.
+  <section class="home-section home-paths" aria-labelledby="paths-title">
+    <div><p class="home-eyebrow">START WHERE YOU ARE</p><h2 id="paths-title">Choose your way in.</h2><p class="home-lede">Try the portable in-memory SDK first, embed a durable local store, or run a server beside your application.</p></div>
+    <div class="home-path-list">
+      <a href="/quickstart.html"><strong>Embed in Node.js</strong><span>Write your first object and explore the SDK</span><b aria-hidden="true">↗</b></a>
+      <a href="/docker-runtime.html"><strong>Run a sidecar</strong><span>Use the self-hosted REST and MCP server</span><b aria-hidden="true">↗</b></a>
+      <a href="/agent-setup.html"><strong>Connect your agent</strong><span>Set up an MCP client and discover tools</span><b aria-hidden="true">↗</b></a>
+    </div>
+  </section>
 
-<section class="thingdb-lab" aria-labelledby="thingdb-lab-title">
-  <div class="thingdb-lab__eyebrow"><span class="thingdb-lab__pulse"></span> EMBEDDED RUST DATABASE · EXPERIMENTAL</div>
-  <h2 id="thingdb-lab-title">Meet ThingDB</h2>
-  <p class="thingdb-lab__intro">An ordered key-value database for Rust applications: organize byte keys into keyspaces, commit related changes atomically, and read them through deterministic scans or consistent snapshots. Use RAM for disposable state; evaluate the separate durable format with care.</p>
-  <div class="thingdb-lab__modes">
-    <article class="thingdb-lab__mode thingdb-lab__mode--ram">
-      <div class="thingdb-lab__mode-label">01 / VOLATILE</div>
-      <h3>RAM database</h3>
-      <p>In-process ordered storage with keyspaces, batches, scans, and snapshots. No database files; all data is lost when the process exits.</p>
-      <span class="thingdb-lab__status">PROCESS-LOCAL · NON-DURABLE</span>
-    </article>
-    <article class="thingdb-lab__mode thingdb-lab__mode--durable">
-      <div class="thingdb-lab__mode-label">02 / PERSISTENT</div>
-      <h3>Durable database</h3>
-      <p>Experimental WAL-backed storage with sync-before-ack writes, recovery, and ordered tables. Its format is independent of RocksDB.</p>
-      <span class="thingdb-lab__status">EXPERIMENTAL · NOT A ROCKSDB FORMAT</span>
-    </article>
-  </div>
-  <div class="thingdb-lab__foot">
-    <span><strong>Standalone:</strong> use the <code>thingdb</code> crate without Thingd.</span>
-    <span><strong>Stability:</strong> no durable format stability promise before 1.0.</span>
-  </div>
-  <div class="thingdb-lab__links">
-    <a href="https://crates.io/crates/thingdb">Get the crate →</a>
-    <a href="/api-spec/thingdb">Read the database API →</a>
-    <a href="/benchmarks">Explore benchmark methodology →</a>
-  </div>
-</section>
+  <section class="home-section home-storage" aria-labelledby="storage-title">
+    <p class="home-eyebrow">UNDER THE HOOD</p>
+    <h2 id="storage-title">Start local. Choose your storage.</h2>
+    <p>Use disposable memory for experiments or the native engine for durable local data. RocksDB is the default durable backend; ThingDB is an experimental opt-in.</p>
+    <div class="home-storage-links"><a href="/storage-backends.html">Compare storage modes →</a><a href="/api-spec/thingdb.html">Explore standalone ThingDB →</a></div>
+    <p class="home-note">ThingDB is also available as an embedded Rust key-value database. Its durable format is experimental and has no pre-1.0 stability promise.</p>
+  </section>
 
-### ThingDB in Thingd
-
-Thingd uses ThingDB RAM for disposable native/server `:memory:`
-operation. For durable Thingd storage, RocksDB remains the default; durable
-ThingDB is opt-in and experimental. Thingd layers its object, event, queue,
-vector, and search semantics above storage engines. The standalone crate's
-`MemoryCache` is a separate bounded TTL/LRU cache, not Thingd's full
-RAM database.
-
-The [storage backend guide](/storage-backends) explains Thingd runtime modes
-and logical repack. The [benchmark guide](/benchmarks) separates raw
-key/value comparisons from Thingd semantic workloads. Comparable cross-database
-results are pending; current benchmark data is development evidence, not a
-portable performance claim.
-
-### ☁️ Need managed hosting?
-
-[**thingd Cloud**](https://thingd.cloud) runs thingd for you — hosted MCP endpoints, API key management, team dashboard, tenant isolation, and backups.
-
----
+  <section class="home-section home-cloud" aria-labelledby="cloud-title">
+    <div><p class="home-eyebrow">PREFER MANAGED HOSTING?</p><h2 id="cloud-title">Meet thingd Cloud.</h2><p>Explore hosted access, MCP endpoints, and managed backups for your Thingd projects.</p></div>
+    <a class="home-cloud-link" href="https://thingd.cloud">Explore thingd Cloud →</a>
+  </section>
+</div>

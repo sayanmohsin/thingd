@@ -27,8 +27,11 @@ export default defineConfig({
       },
     ],
     ["meta", { name: "twitter:card", content: "summary_large_image" }],
-    ["link", { rel: "canonical", href: "https://engine.thingd.cloud/" }],
   ],
+  transformHead({ pageData }) {
+    const path = pageData.relativePath.replace(/(^|\/)index\.md$/, "$1").replace(/\.md$/, ".html");
+    return [["link", { rel: "canonical", href: `https://engine.thingd.cloud/${path}` }]];
+  },
 
   themeConfig: {
     mcpToolCount,
@@ -41,10 +44,10 @@ export default defineConfig({
     },
 
     nav: [
-      { text: "Getting Started", link: "/quickstart" },
+      { text: "Get Started", link: "/quickstart" },
       { text: "API Reference", link: "/api-spec/" },
       {
-        text: "More",
+        text: "Explore",
         items: [
           { text: "CLI Reference", link: "/cli-reference" },
           { text: "Docker Setup", link: "/docker-hub" },
@@ -92,7 +95,7 @@ export default defineConfig({
           { text: "Schema Files", link: "/schema" },
           { text: "Why thingd?", link: "/why-thingd" },
           { text: "FAQ", link: "/faq" },
-          { text: "Release Notes", link: "/release" },
+          { text: "Release Process", link: "/release" },
         ],
       },
       {
@@ -124,23 +127,15 @@ export default defineConfig({
         ],
       },
       {
-        text: "CLI",
+        text: "Tools & Integrations",
         items: [
           { text: "CLI Reference", link: "/cli-reference" },
           { text: "Schema Files", link: "/schema" },
           { text: "Nice Rep / Expo Setup", link: "/nice-rep" },
-        ],
-      },
-      {
-        text: "Docker",
-        items: [
-          { text: "Docker Hub", link: "/docker-hub" },
           { text: "Docker Runtime", link: "/docker-runtime" },
+          { text: "Docker Hub", link: "/docker-hub" },
+          { text: "MCP Server Setup", link: "/mcp-server" },
         ],
-      },
-      {
-        text: "MCP Server",
-        items: [{ text: "MCP Server Setup", link: "/mcp-server" }],
       },
       {
         text: "Agent Guides",
