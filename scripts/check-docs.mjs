@@ -36,6 +36,18 @@ if (metadata.sdkToolCount !== unique(tsTools).length || metadata.sidecarToolCoun
 if (!docs.mcp.includes("51 SDK tools") || !docs.mcp.includes("41 core tools")) {
   errors.push("MCP API reference is missing the SDK/sidecar tool-count distinction.");
 }
+if (docs.apiIndex.includes("GET /v1/health` | Health check + counts")) {
+  errors.push("API overview incorrectly claims /v1/health returns counts.");
+}
+if (!docs.apiIndex.includes("GET /v1/counts/objects") || !docs.apiIndex.includes("GET /v1/counts/events")) {
+  errors.push("API overview is missing the separate object/event count endpoints.");
+}
+if (!docs.apiIndex.includes('"type": "not_found"') || !docs.apiIndex.includes('"code": "not_found"')) {
+  errors.push("API overview must show both Rust and TypeScript REST error envelopes.");
+}
+if (!docs.apiIndex.includes("thing_queue_claim_batch") || !docs.apiIndex.includes("thing_queue_ack_batch")) {
+  errors.push("API overview is missing MCP queue batch tools.");
+}
 if (docs.release.includes('version = "0.41"')) {
   errors.push("Release documentation contains the stale 0.41 crate example.");
 }
