@@ -1,6 +1,6 @@
 # Architecture
 
-thingd is a **polymorphic data engine** — one binary that adapts its storage backend to the deployment context. The same MCP protocol, SDK, and REST API work whether you're running in-memory on a laptop, persisted on a server, or embedded in a browser WASM context.
+thingd is a **polymorphic data engine** — one engine with runtime-specific adapters and storage backends. Node.js and Rust expose overlapping SDK, REST, and MCP surfaces; browser WASM uses the portable in-memory engine and does not provide the server's REST or MCP endpoints.
 
 ## Core principle: everything behind the trait
 
@@ -125,7 +125,7 @@ Vector search is additive — it doesn't replace keyword FTS. Search queries can
 
 ## WASM/browser target
 
-thingd compiles to `wasm32-unknown-unknown` with the **MemoryEngine** backend. No file I/O is available in WASM — all data lives in memory for the session duration.
+The Rust core compiles to `wasm32-unknown-unknown` with the **MemoryEngine** backend. No file I/O is available in WASM — all data lives in memory for the session duration. This target does not include the Node SDK bindings or the sidecar's REST and MCP servers; browser and edge integrations use the separately published HTTP client when connecting to a server.
 
 ```
 Target:       wasm32-unknown-unknown

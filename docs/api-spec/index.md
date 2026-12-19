@@ -74,7 +74,8 @@ routes, not a separate registry.
 
 ## Response Format
 
-All REST API responses follow a consistent format:
+Successful responses use a `data` envelope. List responses may also include a
+`total` field when the endpoint supports totals:
 
 **Success:**
 ```json
@@ -86,9 +87,15 @@ All REST API responses follow a consistent format:
 { "data": [<items>], "total": <number> }
 ```
 
-**Error:**
+The Rust sidecar and TypeScript REST adapter use different error envelopes.
+The Rust sidecar returns:
 ```json
-{ "error": { "code": "<error_code>", "message": "<description>" } }
+{ "error": { "type": "not_found", "title": "Not Found", "status": 404, "detail": "Object was not found" } }
+```
+
+The TypeScript adapter returns:
+```json
+{ "error": { "code": "not_found", "message": "Object was not found" } }
 ```
 
 The hosted app routes documented in [App Backend](../app-backend.md) also
@@ -110,7 +117,10 @@ MCP server endpoints use the same Bearer token scheme.
 
 | Protocol | Endpoint | Purpose |
 |----------|----------|---------|
-| REST | `GET /v1/health` | Health check + counts |
+| REST | `GET /v1/health` | Basic health status |
+| REST | `GET /v1/counts/objects` | Count objects |
+| REST | `GET /v1/counts/events` | Count events |
+| REST | `GET /v1/counts/links` | Count links |
 | REST | `GET /v1/objects/:collection/:id` | Read object |
 | REST | `PUT /v1/objects/:collection/:id` | Create/replace object |
 | REST | `DELETE /v1/objects/:collection/:id` | Delete object |
@@ -142,7 +152,9 @@ MCP server endpoints use the same Bearer token scheme.
 | MCP | `thing_events_list` | List events |
 | MCP | `thing_queue_push` | Push job |
 | MCP | `thing_queue_claim` | Claim job |
+| MCP | `thing_queue_claim_batch` | Claim multiple jobs |
 | MCP | `thing_queue_ack` | Ack job |
+| MCP | `thing_queue_ack_batch` | Acknowledge multiple jobs |
 | MCP | `thing_queue_nack` | Nack job |
 | MCP | `thing_queue_list` | List jobs |
 | MCP | `thing_queue_dead` | Dead-letter jobs |
