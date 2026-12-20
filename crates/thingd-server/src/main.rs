@@ -371,7 +371,7 @@ async fn main() {
             }),
         )
         .unwrap_or_else(|e| {
-            eprintln!("Encryption configuration error: {e}");
+            eprintln!("Storage configuration error: {e}");
             std::process::exit(1);
         }),
     );

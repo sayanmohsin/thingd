@@ -34,3 +34,6 @@ jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
+
+[lints]
+workspace = true

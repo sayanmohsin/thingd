@@ -53,6 +53,7 @@ struct BatchJobInput {
 
 #[napi(object)]
 pub struct NativeShadowConfig {
+    pub provider: String,
     pub connection_string: String,
     pub instance_id: String,
     pub poll_interval_ms: Option<u32>,
@@ -60,24 +61,31 @@ pub struct NativeShadowConfig {
 }
 
 /// Wraps a MutexGuard on `Option<PersistentEngine>`.
-/// Derefs to `PersistentEngine` — panics on access after `close()`.
+/// `lock_store()` guarantees the inner `Option` is `Some` before constructing `EngineGuard`.
 struct EngineGuard<'a>(MutexGuard<'a, Option<PersistentEngine>>);
 
 impl<'a> Deref for EngineGuard<'a> {
     type Target = PersistentEngine;
     fn deref(&self) -> &PersistentEngine {
-        self.0
-            .as_ref()
-            .expect("cannot access PersistentEngine after close()")
+        match self.0.as_ref() {
+            Some(engine) => engine,
+            None => unreachable!("EngineGuard is only constructed when store is open"),
+        }
     }
 }
 
 impl<'a> DerefMut for EngineGuard<'a> {
     fn deref_mut(&mut self) -> &mut PersistentEngine {
-        self.0
-            .as_mut()
-            .expect("cannot access PersistentEngine after close()")
+        match self.0.as_mut() {
+            Some(engine) => engine,
+            None => unreachable!("EngineGuard is only constructed when store is open"),
+        }
     }
+}
+
+fn nonnegative_u64(value: i64, field: &str) -> Result<u64> {
+    u64::try_from(value)
+        .map_err(|_| Error::from_reason(format!("{field} must be a non-negative integer")))
 }
 
 #[napi]
@@ -128,6 +136,7 @@ fn enforce_native_batch_limit(count: usize, label: &str) -> Result<()> {
 impl NativeThingStore {
     #[napi(js_name = "restoreShadow")]
     pub fn restore_shadow(
+        provider: String,
         connection_string: String,
         instance_id: String,
         destination: String,
@@ -149,7 +158,8 @@ impl NativeThingStore {
             .map_err(napi_error)?;
         #[cfg(feature = "shadow-postgres")]
         {
-            return PersistentEngine::restore_shadow_from_postgres(
+            return PersistentEngine::restore_shadow_from_provider(
+                &provider,
                 &connection_string,
                 &instance_id,
                 destination,
@@ -162,6 +172,7 @@ impl NativeThingStore {
         #[cfg(not(feature = "shadow-postgres"))]
         {
             let _ = (
+                provider,
                 connection_string,
                 instance_id,
                 destination,
@@ -245,16 +256,23 @@ impl NativeThingStore {
             .map_err(napi_error)?;
         let has_encryption = encryption.is_some();
         #[cfg(feature = "shadow-postgres")]
-        let shadow = shadow.map(|shadow| {
-            let mut config = ShadowConfig::postgres(shadow.connection_string, shadow.instance_id);
-            if let Some(interval) = shadow.poll_interval_ms {
-                config = config.with_poll_interval_ms(u64::from(interval));
-            }
-            if let Some(max_backlog_bytes) = shadow.max_backlog_bytes {
-                config = config.with_max_backlog_bytes(u64::from(max_backlog_bytes));
-            }
-            config
-        });
+        let shadow = shadow
+            .map(|shadow| -> Result<ShadowConfig> {
+                let mut config = ShadowConfig::from_provider(
+                    &shadow.provider,
+                    shadow.connection_string,
+                    shadow.instance_id,
+                )
+                .map_err(napi_error)?;
+                if let Some(interval) = shadow.poll_interval_ms {
+                    config = config.with_poll_interval_ms(u64::from(interval));
+                }
+                if let Some(max_backlog_bytes) = shadow.max_backlog_bytes {
+                    config = config.with_max_backlog_bytes(u64::from(max_backlog_bytes));
+                }
+                Ok(config)
+            })
+            .transpose()?;
         #[cfg(not(feature = "shadow-postgres"))]
         if shadow.is_some() {
             return Err(Error::from_reason(
@@ -313,7 +331,7 @@ impl NativeThingStore {
         }
         let object = if let Some(version) = expected_version {
             let opts = PutObjectOptions {
-                expected_version: Some(version as u64),
+                expected_version: Some(nonnegative_u64(version, "expectedVersion")?),
                 ..Default::default()
             };
             store
@@ -438,8 +456,10 @@ impl NativeThingStore {
             .list_events(
                 stream.as_deref(),
                 ListEventsOptions {
-                    from_sequence: from_sequence.map(|v| v as u64),
-                    limit: limit.map(|v| v as u64),
+                    from_sequence: from_sequence
+                        .map(|v| nonnegative_u64(v, "fromSequence"))
+                        .transpose()?,
+                    limit: limit.map(|v| nonnegative_u64(v, "limit")).transpose()?,
                     since,
                 },
             )
@@ -465,7 +485,7 @@ impl NativeThingStore {
                 &stream,
                 ListEventsPageOptions {
                     cursor,
-                    limit: limit.map(|value| value as u64),
+                    limit: limit.map(|v| nonnegative_u64(v, "limit")).transpose()?,
                     since,
                 },
             )
@@ -495,7 +515,7 @@ impl NativeThingStore {
         enforce_native_payload_limit(&body, "queue job")?;
         let mut job = QueueJob::new(queue, id, body, max_attempts);
         if delay_ms > 0 {
-            job = job.delay_by_ms(delay_ms as u64);
+            job = job.delay_by_ms(nonnegative_u64(delay_ms, "delayMs")?);
         }
         if let Some(p) = priority {
             job = job.with_priority(p);
@@ -1187,8 +1207,14 @@ impl Task for ListObjectsTask {
         let options = ListObjectsOptions {
             filter: filter_pairs,
             sort_by,
-            limit: self.limit.map(|v| v as u64),
-            offset: self.offset.map(|v| v as u64),
+            limit: self
+                .limit
+                .map(|v| nonnegative_u64(v, "limit"))
+                .transpose()?,
+            offset: self
+                .offset
+                .map(|v| nonnegative_u64(v, "offset"))
+                .transpose()?,
         };
 
         let guard = self
@@ -1446,6 +1472,11 @@ impl NativeThingStore {
             .store
             .lock()
             .map_err(|_| Error::from_reason("native memory store lock was poisoned"))?;
+        if guard.is_none() {
+            return Err(Error::from_reason(
+                "cannot access PersistentEngine after close()",
+            ));
+        }
         Ok(EngineGuard(guard))
     }
 }

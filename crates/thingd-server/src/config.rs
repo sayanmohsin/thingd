@@ -159,7 +159,9 @@ fn default_storage_backend() -> String {
 }
 
 fn default_shadow_postgres_url() -> Option<String> {
-    std::env::var("THINGD_SHADOW_POSTGRES_URL").ok()
+    std::env::var("THINGD_SHADOW_POSTGRES_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
 }
 
 fn default_shadow_instance_id() -> String {
@@ -647,7 +649,7 @@ impl Config {
             self.server.storage_backend = v;
         }
         if let Ok(v) = std::env::var("THINGD_SHADOW_POSTGRES_URL") {
-            self.server.shadow_postgres_url = Some(v);
+            self.server.shadow_postgres_url = (!v.trim().is_empty()).then_some(v);
         }
         if let Ok(v) = std::env::var("THINGD_SHADOW_INSTANCE_ID") {
             self.server.shadow_instance_id = v;
@@ -961,6 +963,20 @@ impl Config {
         }
         if self.hardening.max_connector_file_bytes == 0 {
             return Err("hardening.max_connector_file_bytes must be greater than 0".into());
+        }
+        if let Some(url) = self.server.shadow_postgres_url.as_deref() {
+            if url.trim().is_empty() {
+                return Err("server.shadow_postgres_url must not be empty".into());
+            }
+            if self.server.database == ":memory:" || self.server.database.trim().is_empty() {
+                return Err("shadow mode requires a durable server.database path".into());
+            }
+            if self.server.shadow_poll_interval_ms == 0 {
+                return Err("server.shadow_poll_interval_ms must be greater than 0".into());
+            }
+            if self.server.shadow_max_backlog_bytes == 0 {
+                return Err("server.shadow_max_backlog_bytes must be greater than 0".into());
+            }
         }
         Ok(())
     }
