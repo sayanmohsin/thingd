@@ -106,6 +106,8 @@ Create or replace an object. Object must have an `id` field. Emits audit event `
 
 **Optimistic locking (CAS):** Set `expectedVersion` to the expected current version. Returns error code `-32603` with detail containing `"Conflict"` if the version does not match.
 
+**Returns:** `StoredMemoryObject` with its fields, collection, version, and timestamps.
+
 ---
 
 ### `thing_delete`
@@ -116,7 +118,9 @@ Delete an object. Emits audit event `objects.delete`.
 { "collection": "users", "id": "user-001", "actor": "optional", "source": "optional" }
 ```
 
-**Returns:** `{ deleted: boolean }`---
+**Returns:** `{ deleted: boolean }`
+
+---
 
 ### `thing_objects_list`
 
@@ -194,6 +198,8 @@ Append an event to a named stream. Events are append-only with auto-incremented 
   "source": "optional"
 }
 ```
+
+**Returns:** `StoredMemoryEvent` with its event fields, stream, sequence, and timestamp.
 
 ---
 

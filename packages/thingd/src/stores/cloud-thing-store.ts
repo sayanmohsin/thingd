@@ -125,6 +125,9 @@ export class CloudThingStore implements ThingStore {
     if (options?.filter) {
       params.filter = options.filter;
     }
+    if (options?.sortBy) {
+      params.sortBy = options.sortBy;
+    }
     if (options?.limit) {
       params.limit = options.limit;
     }

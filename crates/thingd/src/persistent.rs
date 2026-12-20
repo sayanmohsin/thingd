@@ -837,6 +837,9 @@ struct StoredVector {
     vector: Vec<f32>,
 }
 
+#[cfg(feature = "vectors")]
+const VECTOR_RECORD_V1: &[u8] = b"TDVEC1\0";
+
 fn value_to_vec(v: Option<Slice>) -> Option<Vec<u8>> {
     v.map(Slice::into_vec)
 }
@@ -2079,24 +2082,13 @@ impl PersistentEngine {
             #[cfg(feature = "vectors")]
             for entry in source.vectors.iter() {
                 let (physical_key, value) = guard_data(entry)?;
-                let vector = if let Ok(vector) = source.deserialize::<StoredVector>(&value) {
-                    vector
-                } else {
-                    let Some(separator) = physical_key.iter().rposition(|byte| *byte == 0) else {
-                        return Err(ThingdError::Storage(
-                            "legacy vector record has no collection/id separator".to_string(),
-                        ));
-                    };
-                    let collection = String::from_utf8_lossy(&physical_key[..separator]);
-                    let id = String::from_utf8_lossy(&physical_key[separator + 1..]);
-                    StoredVector {
-                        collection: collection.into_owned(),
-                        id: id.into_owned(),
-                        vector: source.deserialize(&value)?,
-                    }
-                };
+                let vector = source.decode_vector_record(&value, &physical_key, "")?;
                 let key = destination.make_vector_key(&vector.collection, &vector.id);
-                let data = destination.serialize(&vector)?;
+                let data = destination.encode_vector_record(
+                    &vector.collection,
+                    &vector.id,
+                    &vector.vector,
+                )?;
                 destination.vectors.insert(&key, &data)?;
             }
 
@@ -2374,6 +2366,115 @@ impl PersistentEngine {
     fn deserialize<T: for<'a> serde::Deserialize<'a>>(&self, bytes: &[u8]) -> ThingdResult<T> {
         let data = self.codec.decode_value("record", bytes)?;
         serde_json::from_slice(&data).map_err(|e| ThingdError::Storage(e.to_string()))
+    }
+
+    #[cfg(feature = "vectors")]
+    fn encode_vector_record(
+        &self,
+        collection: &str,
+        id: &str,
+        vector: &[f32],
+    ) -> ThingdResult<Vec<u8>> {
+        let collection_len = u32::try_from(collection.len())
+            .map_err(|error| ThingdError::InvalidInput(error.to_string()))?;
+        let id_len = u32::try_from(id.len())
+            .map_err(|error| ThingdError::InvalidInput(error.to_string()))?;
+        let vector_len = u32::try_from(vector.len())
+            .map_err(|error| ThingdError::InvalidInput(error.to_string()))?;
+        let mut bytes = Vec::with_capacity(
+            VECTOR_RECORD_V1.len() + 12 + collection.len() + id.len() + vector.len() * 4,
+        );
+        bytes.extend_from_slice(VECTOR_RECORD_V1);
+        bytes.extend_from_slice(&collection_len.to_le_bytes());
+        bytes.extend_from_slice(&id_len.to_le_bytes());
+        bytes.extend_from_slice(&vector_len.to_le_bytes());
+        bytes.extend_from_slice(collection.as_bytes());
+        bytes.extend_from_slice(id.as_bytes());
+        for value in vector {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.codec.encode_value_owned("record", bytes)
+    }
+
+    #[cfg(feature = "vectors")]
+    fn decode_vector_record(
+        &self,
+        bytes: &[u8],
+        physical_key: &[u8],
+        default_collection: &str,
+    ) -> ThingdResult<StoredVector> {
+        let data = self.codec.decode_value("record", bytes)?;
+        if let Some(raw) = data.strip_prefix(VECTOR_RECORD_V1) {
+            let read_u32 = |offset: usize| -> ThingdResult<usize> {
+                let raw = raw
+                    .get(offset..offset + 4)
+                    .ok_or_else(|| ThingdError::Storage("truncated vector record header".into()))?;
+                Ok(u32::from_le_bytes(
+                    raw.try_into()
+                        .map_err(|_| ThingdError::Storage("invalid vector record header".into()))?,
+                ) as usize)
+            };
+            let collection_len = read_u32(0)?;
+            let id_len = read_u32(4)?;
+            let vector_len = read_u32(8)?;
+            let collection_end = 12usize
+                .checked_add(collection_len)
+                .ok_or_else(|| ThingdError::Storage("vector record length overflow".into()))?;
+            let id_end = collection_end
+                .checked_add(id_len)
+                .ok_or_else(|| ThingdError::Storage("vector record length overflow".into()))?;
+            let collection = std::str::from_utf8(
+                raw.get(12..collection_end)
+                    .ok_or_else(|| ThingdError::Storage("truncated vector collection".into()))?,
+            )
+            .map_err(|error| ThingdError::Storage(error.to_string()))?
+            .to_owned();
+            let id = std::str::from_utf8(
+                raw.get(collection_end..id_end)
+                    .ok_or_else(|| ThingdError::Storage("truncated vector id".into()))?,
+            )
+            .map_err(|error| ThingdError::Storage(error.to_string()))?
+            .to_owned();
+            let values = raw
+                .get(id_end..)
+                .ok_or_else(|| ThingdError::Storage("truncated vector values".into()))?;
+            if values.len() != vector_len.saturating_mul(4) {
+                return Err(ThingdError::Storage(
+                    "stored vector length does not match its payload".into(),
+                ));
+            }
+            let vector = values
+                .chunks_exact(4)
+                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .collect();
+            return Ok(StoredVector {
+                collection,
+                id,
+                vector,
+            });
+        }
+        if let Ok(stored) = serde_json::from_slice::<StoredVector>(&data) {
+            return Ok(stored);
+        }
+        let vector = serde_json::from_slice(&data)
+            .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        let separator = physical_key
+            .iter()
+            .rposition(|byte| *byte == 0)
+            .ok_or_else(|| {
+                ThingdError::Storage("legacy vector record has no collection/id separator".into())
+            })?;
+        let key_collection = String::from_utf8_lossy(&physical_key[..separator]).into_owned();
+        let collection = if key_collection.is_empty() {
+            default_collection.to_owned()
+        } else {
+            key_collection
+        };
+        Ok(StoredVector {
+            collection,
+            id: String::from_utf8_lossy(&physical_key[separator + 1..]).into_owned(),
+            vector,
+        })
     }
 
     fn encode_queue_id(&self, id: &str) -> ThingdResult<Vec<u8>> {
@@ -3061,11 +3162,8 @@ impl ObjectStore for PersistentEngine {
         {
             let vkey = self.make_vector_key(&object.key.collection, &object.key.id);
             if let Some(ref vector) = object.vector {
-                let vdata = self.serialize(&StoredVector {
-                    collection: object.key.collection.clone(),
-                    id: object.key.id.clone(),
-                    vector: vector.clone(),
-                })?;
+                let vdata =
+                    self.encode_vector_record(&object.key.collection, &object.key.id, vector)?;
                 batch.insert_owned(&self.vectors, vkey, vdata);
             } else {
                 batch.remove_owned(&self.vectors, vkey);
@@ -3202,11 +3300,8 @@ impl ObjectStore for PersistentEngine {
             {
                 let vkey = self.make_vector_key(&object.key.collection, &object.key.id);
                 if let Some(ref vector) = object.vector {
-                    let vdata = self.serialize(&StoredVector {
-                        collection: object.key.collection.clone(),
-                        id: object.key.id.clone(),
-                        vector: vector.clone(),
-                    })?;
+                    let vdata =
+                        self.encode_vector_record(&object.key.collection, &object.key.id, vector)?;
                     batch.insert_owned(&self.vectors, vkey, vdata);
                 } else if previous
                     .as_ref()
@@ -6413,20 +6508,7 @@ impl crate::store::VectorStore for PersistentEngine {
 
             for kv in self.vectors.prefix(&prefix) {
                 let (physical_key, value) = guard_data(kv)?;
-                let stored = if let Ok(stored) = self.deserialize::<StoredVector>(&value) {
-                    stored
-                } else {
-                    let Some(separator) = physical_key.iter().rposition(|byte| *byte == 0) else {
-                        return Err(ThingdError::Storage(
-                            "legacy vector record has no collection/id separator".to_string(),
-                        ));
-                    };
-                    StoredVector {
-                        collection: collection.to_string(),
-                        id: String::from_utf8_lossy(&physical_key[separator + 1..]).into_owned(),
-                        vector: self.deserialize(&value)?,
-                    }
-                };
+                let stored = self.decode_vector_record(&value, &physical_key, collection)?;
 
                 if stored.vector.len() != query_vector.len() {
                     return Err(ThingdError::InvalidInput(format!(
@@ -6549,11 +6631,7 @@ impl crate::store::VectorStore for PersistentEngine {
         #[cfg(feature = "vectors")]
         {
             let vkey = self.make_vector_key(collection, id);
-            let vdata = self.serialize(&StoredVector {
-                collection: collection.to_string(),
-                id: id.to_string(),
-                vector: vector.to_vec(),
-            })?;
+            let vdata = self.encode_vector_record(collection, id, vector)?;
             self.vectors.insert(&vkey, &vdata)?;
         }
 
@@ -10019,6 +10097,49 @@ mod tests {
 
     #[cfg(feature = "vectors")]
     #[test]
+    fn persistent_vector_search_reads_versioned_and_legacy_vector_records() {
+        let (mut engine, _dir) = setup();
+        for id in ["new", "json", "legacy"] {
+            engine
+                .put_object(MemoryObject::new("docs", id, "{}"))
+                .unwrap();
+        }
+        engine
+            .vectors
+            .insert(
+                &engine.make_vector_key("docs", "json"),
+                &engine
+                    .serialize(&StoredVector {
+                        collection: "docs".into(),
+                        id: "json".into(),
+                        vector: vec![0.8, 0.2],
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        engine
+            .vectors
+            .insert(
+                &engine.make_vector_key("docs", "legacy"),
+                &engine.serialize(&vec![0.6, 0.4]).unwrap(),
+            )
+            .unwrap();
+        engine.add_vector("docs", "new", &[1.0, 0.0]).unwrap();
+
+        let results = engine
+            .vector_search("docs", &[1.0, 0.0], VectorSearchOptions::default())
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "json", "legacy"]
+        );
+    }
+
+    #[cfg(feature = "vectors")]
+    #[test]
     fn persistent_vector_search_respects_filter() {
         let (mut engine, _dir) = setup();
         engine
@@ -10230,6 +10351,54 @@ mod tests {
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].id, "a");
         }
+    }
+
+    #[cfg(feature = "vectors")]
+    #[test]
+    fn encrypted_vector_records_survive_backup_and_keep_json_read_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source");
+        let backup_path = dir.path().join("backup");
+        let options = PersistentOpenOptions {
+            encryption: Some(EncryptionConfig::from_key(&[0x7a_u8; 32]).unwrap()),
+            ..PersistentOpenOptions::default()
+        };
+        {
+            let mut engine =
+                PersistentEngine::open_with_options(&source_path, options.clone()).unwrap();
+            for id in ["new", "json"] {
+                engine
+                    .put_object(MemoryObject::new("docs", id, "{}"))
+                    .unwrap();
+            }
+            engine
+                .vectors
+                .insert(
+                    &engine.make_vector_key("docs", "json"),
+                    &engine
+                        .serialize(&StoredVector {
+                            collection: "docs".into(),
+                            id: "json".into(),
+                            vector: vec![0.8, 0.2],
+                        })
+                        .unwrap(),
+                )
+                .unwrap();
+            engine.add_vector("docs", "new", &[1.0, 0.0]).unwrap();
+            engine.backup_to(&backup_path).unwrap();
+        }
+
+        let backup = PersistentEngine::open_with_options(&backup_path, options).unwrap();
+        let results = backup
+            .vector_search("docs", &[1.0, 0.0], VectorSearchOptions::default())
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "json"]
+        );
     }
 
     // ── Reopen tests ─────────────────────────────────────────────────────────

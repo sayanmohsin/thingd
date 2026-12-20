@@ -28,6 +28,15 @@ const SNAPSHOT_PAGE_SIZE: u64 = 250;
 const SNAPSHOT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONNECTOR_RETURN_OBJECTS: usize = 1_000;
 const BACKUP_TOKEN_HEADER: &str = "x-thingd-backup-token";
+
+fn query_u64(params: &Value, key: &str) -> Option<u64> {
+    params.get(key).and_then(|value| {
+        value
+            .as_u64()
+            .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+    })
+}
+
 static BLOCKING_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static BLOCKING_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static BLOCKING_REJECTED: AtomicU64 = AtomicU64::new(0);
@@ -512,8 +521,8 @@ pub async fn list_objects(
     let opts = ListObjectsOptions {
         filter,
         sort_by,
-        limit: params.get("limit").and_then(|v| v.as_u64()),
-        offset: params.get("offset").and_then(|v| v.as_u64()),
+        limit: query_u64(&params, "limit"),
+        offset: query_u64(&params, "offset"),
     };
 
     let e = get_engine(&state, &headers)?;
@@ -881,8 +890,8 @@ pub async fn list_events(
 ) -> Result<Json<Value>, AppError> {
     let stream = params.get("stream").and_then(|v| v.as_str());
     let opts = ListEventsOptions {
-        from_sequence: params.get("fromSequence").and_then(|v| v.as_u64()),
-        limit: params.get("limit").and_then(|v| v.as_u64()),
+        from_sequence: query_u64(&params, "fromSequence"),
+        limit: query_u64(&params, "limit"),
         since: params
             .get("since")
             .and_then(|v| v.as_str())
@@ -902,12 +911,8 @@ pub async fn replication_events(
     headers: HeaderMap,
     Query(params): Query<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
-    let limit = params
-        .get("limit")
-        .and_then(Value::as_u64)
-        .unwrap_or(500)
-        .clamp(1, 1000);
+    let after = query_u64(&params, "after").unwrap_or(0);
+    let limit = query_u64(&params, "limit").unwrap_or(500).clamp(1, 1000);
     let e = get_engine(&state, &headers)?;
     let mut g = e.lock();
     let config = ReplicationConfig {
@@ -3382,16 +3387,37 @@ mod tests {
         let (state, config) = test_state_and_config();
         let app = crate::server::build_router(state, &config);
 
+        for id in ["list-1", "list-2", "list-3"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/v1/objects/test/{id}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(r#"{{"id":"{id}"}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri("/v1/objects?collection=test")
+                    .uri("/v1/objects?collection=test&limit=1&offset=1")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let data = json["data"].as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0]["id"], "list-2");
     }
 
     #[tokio::test]
@@ -4000,6 +4026,72 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_event_and_replication_query_cursors() {
+        let (state, config) = test_state_and_config();
+        let app = crate::server::build_router(state, &config);
+        for index in 0..3 {
+            for (method, uri, body) in [
+                (
+                    "POST",
+                    "/v1/events/cursor-test".to_string(),
+                    format!(r#"{{"type":"event-{index}"}}"#),
+                ),
+                (
+                    "PUT",
+                    format!("/v1/objects/cursor-test/{index}"),
+                    format!(r#"{{"id":"{index}"}}"#),
+                ),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+            }
+        }
+        async fn get(app: axum::Router, uri: &str) -> Value {
+            let response = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap()
+        }
+        let events = get(app.clone(), "/v1/events?stream=cursor-test").await;
+        let rows = events["data"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        let from = rows[1]["sequence"].as_u64().unwrap();
+        let page = get(
+            app.clone(),
+            &format!("/v1/events?stream=cursor-test&fromSequence={from}&limit=1"),
+        )
+        .await;
+        assert_eq!(page["data"].as_array().unwrap(), &[rows[2].clone()]);
+        let feed = get(app.clone(), "/v1/replication/events?after=0").await;
+        let changes = feed["data"]["changes"].as_array().unwrap();
+        assert!(changes.len() >= 3);
+        let after = changes[0]["cursor"].as_u64().unwrap();
+        let page = get(
+            app,
+            &format!("/v1/replication/events?after={after}&limit=1"),
+        )
+        .await;
+        assert_eq!(
+            page["data"]["changes"].as_array().unwrap(),
+            &[changes[1].clone()]
+        );
     }
 
     #[tokio::test]

@@ -3390,30 +3390,78 @@ where
     if !cfg!(feature = "vectors") {
         return Err("vector benchmarks require the vectors feature".into());
     }
-    let count = iterations.max(10);
-    for index in 0..count {
-        #[allow(clippy::cast_precision_loss)]
-        let ratio = index as f32 / count as f32;
-        let vector = vec![ratio.sin(), ratio.cos(), 0.5, 0.25];
-        store.put_object(
-            MemoryObject::new("bench_vectors", format!("vec-{index}"), "{}").with_vector(vector),
-        )?;
+    let samples = env::var("THINGD_VECTOR_BENCH_SAMPLES")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| *count > 0)
+        .unwrap_or(30);
+    let count = iterations.max(20);
+    for dimensions in [4, 128] {
+        let collection = format!("bench_vectors_{dimensions}");
+        for index in 0..count {
+            #[allow(clippy::cast_precision_loss)]
+            let ratio = (index as f32 / 100.0).min(1.5);
+            let mut vector = vec![0.0; dimensions];
+            vector[0] = ratio.sin();
+            vector[1] = ratio.cos();
+            store.put_object(
+                MemoryObject::new(
+                    &collection,
+                    format!("vec-{index}"),
+                    if index % 2 == 0 {
+                        r#"{"group":"even"}"#
+                    } else {
+                        r#"{"group":"odd"}"#
+                    },
+                )
+                .with_vector(vector),
+            )?;
+        }
+        let mut query = vec![0.0; dimensions];
+        query[1] = 1.0;
+        for filtered in [false, true] {
+            let opts = || VectorSearchOptions {
+                top_k: Some(10),
+                filter: filtered.then(|| serde_json::json!({"group": "even"})),
+            };
+            let operation = match (dimensions, filtered) {
+                (4, false) => "vector_search_top10",
+                (4, true) => "vector_search_top10_filtered",
+                (128, false) => "vector_search_128_top10",
+                _ => "vector_search_128_top10_filtered",
+            };
+            let started = Instant::now();
+            let first = store.vector_search(&collection, &query, opts())?;
+            let elapsed = started.elapsed();
+            let expected_ids = (0..10)
+                .map(|index| format!("vec-{}", if filtered { index * 2 } else { index }))
+                .collect::<Vec<_>>();
+            if first.len() != 10
+                || first.iter().map(|hit| &hit.id).ne(expected_ids.iter())
+                || first.windows(2).any(|pair| pair[0].score < pair[1].score)
+                || (filtered && first.iter().any(|hit| !hit.value.body.contains("\"even\"")))
+            {
+                return Err(format!("{name}: {operation} returned incorrect results").into());
+            }
+            report(name, &format!("{operation}_first"), 1, elapsed);
+            let started = Instant::now();
+            for _ in 0..samples {
+                let sample = Instant::now();
+                let hits = store.vector_search(&collection, &query, opts())?;
+                record_pending_latency_sample(sample.elapsed());
+                if hits.len() != 10
+                    || hits
+                        .iter()
+                        .map(|hit| &hit.id)
+                        .ne(first.iter().map(|hit| &hit.id))
+                {
+                    return Err(format!("{name}: {operation} returned inconsistent results").into());
+                }
+                black_box(hits);
+            }
+            report(name, operation, samples, started.elapsed());
+        }
     }
-    let started = Instant::now();
-    let hits = store.vector_search(
-        "bench_vectors",
-        &[0.0, 1.0, 0.5, 0.25],
-        VectorSearchOptions {
-            top_k: Some(10),
-            filter: None,
-        },
-    )?;
-    let elapsed = started.elapsed();
-    if hits.len() != 10 || hits[0].id != "vec-0" {
-        return Err(format!("{name}: vector benchmark returned incorrect results").into());
-    }
-    black_box(hits.len());
-    report(name, "vector_search_top10", 1, elapsed);
     Ok(())
 }
 

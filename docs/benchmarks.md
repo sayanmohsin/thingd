@@ -11,6 +11,53 @@ The Thingd storage benchmark compares its in-memory adapter, the default
 RocksDB-backed persistent adapter, and the experimental ThingDB adapter; it
 does not benchmark REST, MCP, or sidecar throughput.
 
+`bench:api` measures the Node SDK's REST adapter and MCP protocol calls against
+a local Thingd sidecar. It reports per-call p50/p95/p99/max latency and
+throughput for object, search, event, and queue workloads. MCP uses the
+official MCP SDK transport directly, so the result excludes `CloudThingStore`
+response decoding. This is
+sidecar/API-path evidence; it excludes Cloud gateway, tenant routing, internet,
+and production traffic. Keep the server build, storage mode, host, dataset,
+iterations, repetitions, and concurrency identical when comparing runs.
+REST and MCP listing both return object data, but their response envelopes and
+object shapes differ, so their list timings are not strictly payload-equivalent. Write
+timings include REST replication or MCP audit bookkeeping enabled by the
+sidecar configuration.
+
+An exploratory local run on 2026-12-20 used a debug sidecar on an Apple M1 Max,
+RocksDB, persistent search, a 1,000-object seed per adapter, and a 256-byte
+payload. Rate limiting was disabled and the journal ceiling was 1 GiB. Three
+repetitions used only 10 measured calls each after 10 warmups. At concurrency
+1, REST search p50 ranged from 126.1 to 127.1 ms and MCP search from 169.2 to
+170.0 ms. At concurrency 8, REST search p50 ranged from 1,142 to 1,155 ms and
+MCP search from 376 to 1,263 ms. These are per-repetition ranges, not pooled
+statistics or Cloud gateway measurements. The second run reused the database
+from the first, so the concurrency runs do not have identical starting state.
+The response formats and side effects also differ, the sidecar was a debug
+build, and a short process sample overlapped the first run. Ten samples per
+repetition cannot establish reliable tail percentiles. A mixed-workload sample
+included indexing work but did not isolate search contention; profile a single
+search workload with a fresh database before proposing an optimization.
+
+A release-sidecar follow-up on the same Apple Silicon host used a fresh RocksDB
+directory for each adapter and concurrency, 1,000 seeded objects per adapter,
+persistent search, a 256-byte payload, and five repetitions of 100 measured
+calls after 25 warmups. Search ran separately from batch writes. Across the
+five per-run throughput figures, REST search ranged from 165 to 181 ops/s at
+concurrency 1 and 192 to 215 ops/s at concurrency 8. MCP search ranged from 91
+to 167 ops/s at concurrency 1 and 191 to 227 ops/s at concurrency 8. Per-call
+median latency increased at concurrency 8 for both paths. These are local
+call-path measurements, not a Cloud gateway comparison.
+
+REST `object_put_batch_50` completed 100 calls per repetition at both
+concurrency levels, with per-run throughput ranging from 47 to 145 ops/s at
+concurrency 1 and 68 to 248 ops/s at concurrency 8. MCP completed the same
+operation with 10 calls per repetition; a 100-call run reached the sidecar's
+`compacting` maintenance state and returned an error. The MCP batch figures
+therefore have a smaller sample and are not comparable to the REST batch
+figures. The mixed-workload API run was not repeated. The API harness skips
+queue seeding when the selected workload does not use queues.
+
 The `--backend comparable` track added to the same executable compares raw
 key/value operations only. It keeps the Thingd semantic suite separate: SQLite,
 Fjall, and Redis are not being compared as implementations of Thingd objects,
@@ -24,6 +71,43 @@ pnpm bench:rust
 pnpm bench:rust:smoke
 pnpm bench:rust:structured
 ```
+
+For the local sidecar API benchmark, start an isolated Thingd server with
+synthetic credentials and a fresh data directory, then run:
+
+```bash
+cat >/tmp/thingd-api-benchmark.yaml <<'YAML'
+hardening:
+  rate_limit_enabled: false
+YAML
+
+THINGD_CONFIG=/tmp/thingd-api-benchmark.yaml \
+THINGD_HOST=127.0.0.1 THINGD_PORT=17777 \
+THINGD_PATH=/tmp/thingd-api-benchmark \
+THINGD_AUTH_TOKEN=local-benchmark-token \
+THINGD_JOURNAL_MAX_BYTES=1073741824 \
+THINGD_SEARCH_MODE=persistent target/debug/thingd-server
+
+THINGD_BENCH_URL=http://127.0.0.1:17777 \
+THINGD_BENCH_TOKEN=local-benchmark-token \
+THINGD_BENCH_OBJECTS=1000 THINGD_BENCH_ITERS=300 \
+THINGD_BENCH_REPETITIONS=3 THINGD_BENCH_CONCURRENCY=1 pnpm bench:api
+```
+
+Run the server and benchmark on the same host. Use the same fresh server
+storage for each adapter within one run; the harness gives REST and MCP
+separate synthetic namespaces. Its JSON report is printed to stdout and should
+be retained outside source control with host, binary, storage, and environment
+details. The larger journal ceiling avoids the default 32 MiB recovery
+backpressure limit truncating the write workload. Repeat at concurrency 1,
+then 8 and 32 to show latency/throughput curves. Do not compare these numbers
+with the embedded Rust storage benchmark or interpret them as Cloud hosted
+latency.
+
+The isolated benchmark config disables the default per-IP rate limit so it
+does not cap throughput. Never use that config for a shared or exposed server;
+for production-like guardrail tests, keep rate limiting enabled and report its
+configured request budget.
 
 The default is 5,000 iterations. Override it with either
 `THINGD_BENCH_ITERS=20000 pnpm bench:rust` or by passing the count directly to
@@ -54,6 +138,18 @@ mark latency as unsampled rather than presenting a synthetic percentile. Each
 durable backend gets a fresh temporary directory, and correctness/reopen checks
 run before the command succeeds. A correctness or recovery error is a failed
 run, not a performance datapoint.
+
+Vector measurements require the `vectors` feature and use separate collections
+of at least 20 objects with 4- and 128-dimensional vectors. Each collection has
+one vector per candidate; half the objects match the filter. The benchmark checks
+the expected top 10 IDs and descending scores for filtered and unfiltered
+search, then records 30 warm samples per case by default. Set
+`THINGD_VECTOR_BENCH_SAMPLES` to increase the sample count when profiling. The
+`_first` result is the first
+query after writing the dataset, not a verified cold-cache measurement. Repeat
+the run with different `--iterations` values to compare collection sizes. A
+clean cold-cache experiment requires a separately controlled restart and cache
+state and must be reported as such.
 
 Every run is also appended automatically to
 `target/storage-benchmark-history.jsonl`. Set `--history` or
@@ -449,7 +545,72 @@ The original `vector_search_top10` figures from this run are invalid: the
 `vectors` feature was not enabled, so persistent vector search returned an
 empty result. They must not be used for performance comparisons.
 
-The run indicates that ThingDB's strongest current areas include point reads,
+### Feature-enabled vector baseline
+
+On 2026-12-20, an Apple M1 Max macOS development worktree with uncommitted
+changes ran the release
+benchmark with `persistent,search,vectors`, seed 42, RocksDB, 1,000 objects per
+vector collection, and three repetitions. Each repetition checked the expected
+top 10 IDs and recorded 30 warm queries per case. The filtered cases matched 500
+objects. The following ranges are the lowest and highest per-repetition
+percentiles; they are not pooled percentiles.
+
+| Dimensions | Filter | p50 range | p95 range |
+| ---: | --- | ---: | ---: |
+| 4 | none | 0.529–0.716 ms | 0.778–1.648 ms |
+| 4 | even group | 0.524–0.707 ms | 0.789–1.735 ms |
+| 128 | none | 2.372–2.490 ms | 2.875–6.113 ms |
+| 128 | even group | 2.239–2.503 ms | 2.337–7.024 ms |
+
+A separate single-repetition run with 100 candidates produced warm p50/p95 of
+0.102/0.135 ms for unfiltered 4-dimensional search and 0.340/0.382 ms for
+unfiltered 128-dimensional search. It used 30 measured queries per case.
+
+These are exploratory local results, not a capacity claim. Both runs used
+reduced unrelated queue workloads; RSS and CPU-time sampling were unavailable.
+The first-query measurements do not establish cold-cache behavior.
+
+### Compact vector-record follow-up
+
+The persistent vector value now uses a versioned compact binary record. The
+reader continues to accept the earlier `StoredVector` JSON values, and keeps
+legacy bare-vector JSON support for plaintext key layouts. New and earlier
+structured records still pass through the storage codec, so encrypted stores
+remain encrypted. Compatibility tests search a mix of all three plaintext
+forms and reopen a backup containing both encrypted formats. On 2026-12-20,
+the release benchmark ran on the same Apple-Silicon development worktree with
+100 warm samples per case and five repetitions. Values below are the median of
+the five per-repetition percentiles and are shown beside the earlier baseline's
+median; the baseline used 30 warm samples and only one repetition at 100
+objects or three at 1,000 objects.
+
+| Candidates | Dimensions | Filter | p50 baseline → follow-up | p95 baseline → follow-up |
+| ---: | ---: | --- | ---: | ---: |
+| 100 | 4 | none | 0.102 → 0.082 ms | 0.135 → 0.090 ms |
+| 100 | 4 | even group | 0.096 → 0.079 ms | 0.097 → 0.090 ms |
+| 100 | 128 | none | 0.340 → 0.141 ms | 0.382 → 0.159 ms |
+| 100 | 128 | even group | 0.315 → 0.135 ms | 0.332 → 0.143 ms |
+| 1,000 | 4 | none | 0.531 → 0.502 ms | 1.039 → 0.797 ms |
+| 1,000 | 4 | even group | 0.534 → 0.394 ms | 1.515 → 0.449 ms |
+| 1,000 | 128 | none | 2.442 → 0.847 ms | 3.609 → 1.371 ms |
+| 1,000 | 128 | even group | 2.307 → 0.762 ms | 2.370 → 0.875 ms |
+
+These results support the decode-cost hypothesis, especially for 128-dimensional
+vectors. The 1,000-candidate p95 baseline varied substantially, and its sample
+count differs from the follow-up; treat the reductions as directional evidence
+until an identical-count baseline is collected. Ordering, filtering, deletion,
+reopen, encryption, and snapshot compatibility remain correctness requirements.
+
+A separate five-second macOS `sample` capture targeted repeated unfiltered
+128-dimensional searches in a release build with 1,000 vectors. Many main
+thread samples were in JSON deserialization of stored vectors. The process
+footprint at sampling was reported as 55.5 MB, including the benchmark and
+database. This points to decoding as a candidate for further investigation; it
+does not establish its share across other dimensions, filters, or hosts. Any
+optimization needs a new before/after benchmark and ordering, filter, and tie
+regressions.
+
+The earlier structured run indicates that ThingDB's strongest current areas include point reads,
 full-text search, and the batched workload family. The main
 improvement targets remain synchronous isolated writes, queue claim/ack paths,
 and durable batch throughput. Compared with the previous 1,000-iteration,

@@ -361,6 +361,19 @@ fn handle_thing_get(
     }
 }
 
+fn stored_object_value(obj: &thingd::MemoryObject) -> Value {
+    let mut body = serde_json::from_str::<Value>(&obj.body)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    body.insert("id".into(), json!(obj.key.id));
+    body.insert("collection".into(), json!(obj.key.collection));
+    body.insert("version".into(), json!(obj.version));
+    body.insert("createdAt".into(), json!(obj.created_at));
+    body.insert("updatedAt".into(), json!(obj.updated_at));
+    Value::Object(body)
+}
+
 fn handle_thing_put(
     _state: &AppState,
     _tool_name: &str,
@@ -393,9 +406,7 @@ fn handle_thing_put(
         g.put_object(memory_obj)?
     };
     emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    Ok(
-        json!({ "content": [{ "type": "text", "text": format!("Created/updated: {}/{}", r.key.collection, r.key.id) }] }),
-    )
+    Ok(json!({ "content": [{ "type": "text", "text": stored_object_value(&r).to_string() }] }))
 }
 
 fn handle_thing_delete(
@@ -410,7 +421,9 @@ fn handle_thing_delete(
     let id = arg_str(args, "id");
     let deleted = g.delete_object(&collection, &id)?;
     emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    Ok(json!({ "content": [{ "type": "text", "text": format!("Deleted: {deleted}") }] }))
+    Ok(
+        json!({ "content": [{ "type": "text", "text": json!({ "deleted": deleted }).to_string() }] }),
+    )
 }
 
 fn handle_thing_objects_list(
@@ -443,10 +456,7 @@ fn handle_thing_objects_list(
         offset: arg_u64(args, "offset"),
     };
     let objects = g.list_objects(Some(&[collection]), &opts)?;
-    let items: Vec<Value> = objects
-        .iter()
-        .map(|obj| json!({ "id": obj.key.id, "collection": obj.key.collection }))
-        .collect();
+    let items: Vec<Value> = objects.iter().map(stored_object_value).collect();
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&items).unwrap_or_default() }] }),
     )
@@ -576,9 +586,19 @@ fn handle_thing_events_append(
     }
     let r = g.append_event(memory_event)?;
     emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    Ok(
-        json!({ "content": [{ "type": "text", "text": format!("Event appended: {} seq={}", r.event_type, r.sequence) }] }),
-    )
+    let mut stored = serde_json::from_str::<Value>(&r.body)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    stored.insert("id".into(), json!(r.sequence.to_string()));
+    stored.insert("stream".into(), json!(r.stream));
+    stored.insert("type".into(), json!(r.event_type));
+    stored.insert("sequence".into(), json!(r.sequence));
+    stored.insert("createdAt".into(), json!(r.created_at));
+    if !r.idempotency_key.is_empty() {
+        stored.insert("idempotencyKey".into(), json!(r.idempotency_key));
+    }
+    Ok(json!({ "content": [{ "type": "text", "text": Value::Object(stored).to_string() }] }))
 }
 
 fn handle_thing_events_list(
@@ -668,7 +688,7 @@ fn handle_thing_queue_claim(
                 json!({ "content": [{ "type": "text", "text": serde_json::to_string(&job).unwrap_or_default() }] }),
             )
         },
-        None => Ok(json!({ "content": [{ "type": "text", "text": "No job available" }] })),
+        None => Ok(json!({ "content": [{ "type": "text", "text": "null" }] })),
     }
 }
 
@@ -2027,6 +2047,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sdk_result_contracts() {
+        let state = test_state();
+        async fn call(state: &Arc<AppState>, name: &str, arguments: Value) -> Value {
+            let (status, response) = call_mcp_with(
+                state,
+                json!({
+                    "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        }
+
+        let put = call(
+            &state,
+            "thing_put",
+            json!({"collection":"notes", "object":{"id":"one", "text":"hello"}}),
+        )
+        .await;
+        assert_eq!(put["id"], "one");
+        assert_eq!(put["collection"], "notes");
+        assert_eq!(put["text"], "hello");
+        assert!(put["version"].is_number());
+        assert!(put["createdAt"].is_string());
+        let list = call(&state, "thing_objects_list", json!({"collection":"notes"})).await;
+        assert_eq!(list[0], put);
+        let event = call(
+            &state,
+            "thing_events_append",
+            json!({"stream":"activity", "event":{"type":"created", "text":"hello"}}),
+        )
+        .await;
+        assert_eq!(event["stream"], "activity");
+        assert_eq!(event["type"], "created");
+        assert_eq!(event["text"], "hello");
+        assert!(event["sequence"].is_number());
+        assert!(
+            call(&state, "thing_queue_claim", json!({"queue":"empty"}))
+                .await
+                .is_null()
+        );
+        assert_eq!(
+            call(
+                &state,
+                "thing_delete",
+                json!({"collection":"notes", "id":"one"})
+            )
+            .await,
+            json!({"deleted":true})
+        );
+        assert_eq!(
+            call(
+                &state,
+                "thing_delete",
+                json!({"collection":"notes", "id":"one"})
+            )
+            .await,
+            json!({"deleted":false})
+        );
+    }
+
+    #[tokio::test]
     async fn test_mcp_tools_list() {
         let state = test_state();
         let (_status, result) = call_mcp_with(
@@ -2104,12 +2190,9 @@ mod tests {
             &state,
             json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "thing_put", "arguments": { "collection": "test", "object": { "id": "mcp1", "val": 42 } } }, "id": 1 }),
         ).await;
-        assert!(
-            result["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Created/updated")
-        );
+        let stored: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stored["id"], "mcp1");
 
         let (_status, result) = call_mcp_with(
             &state,
@@ -2203,12 +2286,9 @@ mod tests {
         let state = test_state();
         call_mcp_with(&state, json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "thing_put", "arguments": { "collection": "test", "object": { "id": "delete_me" } } }, "id": 1 })).await;
         let (_status, result) = call_mcp_with(&state, json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "thing_delete", "arguments": { "collection": "test", "id": "delete_me" } }, "id": 2 })).await;
-        assert!(
-            result["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Deleted")
-        );
+        let deleted: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(deleted, json!({"deleted": true}));
     }
 
     #[tokio::test]
