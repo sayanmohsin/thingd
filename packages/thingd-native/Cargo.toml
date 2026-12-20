@@ -9,12 +9,13 @@ keywords = ["ai", "memory", "napi", "nodejs", "persistent-storage"]
 categories = ["api-bindings", "database-implementations"]
 
 [features]
-default = ["rocksdb-backend", "thingdb-backend", "search", "vectors"]
+default = ["rocksdb-backend", "thingdb-backend", "search", "vectors", "shadow-postgres"]
 # The shared engine still requires ThingDB for its RAM implementation.
 rocksdb-backend = ["thingd/rocksdb-backend", "thingdb-backend"]
 thingdb-backend = ["thingd/thingdb-backend"]
 search = ["thingd/search"]
 vectors = ["thingd/vectors"]
+shadow-postgres = ["thingd/shadow-postgres"]
 
 [lib]
 crate-type = ["cdylib"]

@@ -97,6 +97,18 @@ pub struct ServerConfig {
     /// Durable backend: `rocksdb` (default) or experimental `thingdb`.
     #[serde(default = "default_storage_backend")]
     pub storage_backend: String,
+    /// Optional PostgreSQL destination for a background shadow. Treat as a secret.
+    #[serde(default = "default_shadow_postgres_url")]
+    pub shadow_postgres_url: Option<String>,
+    /// Stable destination key for this Thingd database.
+    #[serde(default = "default_shadow_instance_id")]
+    pub shadow_instance_id: String,
+    /// Poll interval after the shadow worker catches up.
+    #[serde(default = "default_shadow_poll_interval_ms")]
+    pub shadow_poll_interval_ms: u64,
+    /// Maximum local bytes retained for unsynced shadow changes.
+    #[serde(default = "default_shadow_max_backlog_bytes")]
+    pub shadow_max_backlog_bytes: u64,
     #[serde(default = "default_request_timeout")]
     pub request_timeout_secs: u64,
     #[serde(default)]
@@ -144,6 +156,28 @@ fn default_journal_max_bytes() -> u64 {
 
 fn default_storage_backend() -> String {
     std::env::var("THINGD_STORAGE_BACKEND").unwrap_or_else(|_| "rocksdb".to_string())
+}
+
+fn default_shadow_postgres_url() -> Option<String> {
+    std::env::var("THINGD_SHADOW_POSTGRES_URL").ok()
+}
+
+fn default_shadow_instance_id() -> String {
+    std::env::var("THINGD_SHADOW_INSTANCE_ID").unwrap_or_else(|_| "thingd-default".to_string())
+}
+
+fn default_shadow_poll_interval_ms() -> u64 {
+    std::env::var("THINGD_SHADOW_POLL_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200)
+}
+
+fn default_shadow_max_backlog_bytes() -> u64 {
+    std::env::var("THINGD_SHADOW_MAX_BACKLOG_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64 * 1024 * 1024)
 }
 
 fn default_recovery_batch_size() -> usize {
@@ -393,6 +427,10 @@ impl Default for ServerConfig {
             database: default_db(),
             backup_root: String::new(),
             storage_backend: default_storage_backend(),
+            shadow_postgres_url: default_shadow_postgres_url(),
+            shadow_instance_id: default_shadow_instance_id(),
+            shadow_poll_interval_ms: default_shadow_poll_interval_ms(),
+            shadow_max_backlog_bytes: default_shadow_max_backlog_bytes(),
             request_timeout_secs: default_request_timeout(),
             max_connections: default_max_connections(),
             production_mode: false,
@@ -607,6 +645,22 @@ impl Config {
         }
         if let Ok(v) = std::env::var("THINGD_STORAGE_BACKEND") {
             self.server.storage_backend = v;
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_POSTGRES_URL") {
+            self.server.shadow_postgres_url = Some(v);
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_INSTANCE_ID") {
+            self.server.shadow_instance_id = v;
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_POLL_INTERVAL_MS")
+            && let Ok(n) = v.parse()
+        {
+            self.server.shadow_poll_interval_ms = n;
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_MAX_BACKLOG_BYTES")
+            && let Ok(n) = v.parse()
+        {
+            self.server.shadow_max_backlog_bytes = n;
         }
         if let Ok(v) = std::env::var("THINGD_ENCRYPTION_KEY") {
             self.server.encryption_key = Some(v);

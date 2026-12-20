@@ -3,6 +3,7 @@ import type {
   SchemaDocument,
   StoredSchema,
 } from "../stores/native-thing-store.js";
+import type { ThingDShadowStatus } from "../thingd.js";
 import type {
   AggregateOptions,
   AggregateResult,
@@ -68,6 +69,14 @@ export class HttpThingStore implements ThingStore {
   }
 
   constructor(private readonly options: HttpThingStoreOptions) {}
+
+  async shadowStatus(): Promise<ThingDShadowStatus | null> {
+    const diagnostics = await this.request<{ shadow?: ThingDShadowStatus | null }>(
+      "GET",
+      "/diagnostics"
+    );
+    return diagnostics.shadow ?? null;
+  }
 
   private get base(): string {
     const base = trimTrailingSlashes(this.options.url);

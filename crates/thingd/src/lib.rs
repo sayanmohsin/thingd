@@ -21,6 +21,8 @@
 //! | `rocksdb-backend` | No | Enables the `RocksDB` durable backend |
 //! | `thingdb-backend` | No | Enables the `ThingDB` durable backend without `RocksDB` |
 //! | `connectors` | No | Enables CSV/JSON file connectors for data import |
+//! | `shadow-journal` | No | Internal change capture groundwork; not a recovery contract |
+//! | `shadow-postgres` | No | Internal PostgreSQL shadow store groundwork; no public worker yet |
 //!
 //! # Example (in-memory)
 //!
@@ -68,6 +70,8 @@ mod model;
 #[cfg(feature = "persistent-engine")]
 mod persistent;
 pub mod replication;
+#[cfg(feature = "shadow-postgres")]
+pub(crate) mod shadow_postgres;
 #[cfg(feature = "persistent-engine")]
 mod storage_backend;
 mod store;
@@ -98,6 +102,8 @@ pub use persistent::{
     PersistentBackend, PersistentEngine, PersistentOpenOptions, PersistentSearchMode,
     QueueDiagnostics, SearchRebuildStatus, StorageValidationReport,
 };
+#[cfg(feature = "shadow-postgres")]
+pub use persistent::{ShadowConfig, ShadowState, ShadowStatus};
 pub use replication::{
     REPLICATION_PROVENANCE_COLLECTION, REPLICATION_QUARANTINE_COLLECTION,
     REPLICATION_STATE_COLLECTION, REPLICATION_STREAM, REPLICATION_TOMBSTONE_COLLECTION,

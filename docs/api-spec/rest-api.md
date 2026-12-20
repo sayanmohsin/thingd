@@ -104,6 +104,10 @@ curl http://localhost:8757/v1/health
 Returns bounded storage counts for objects, events, links, queues, active jobs,
 and dead-letter jobs without returning stored records. It also reports
 `storage.journalBytes`, `storage.journalCount`, and the `maintenance` state.
+When PostgreSQL Shadow Mode is configured, `shadow` reports the effective
+instance ID, worker state, last PostgreSQL committed cursor, whether the
+unsynchronized tail is at risk, and a sanitized error. It is `null` when the
+feature is disabled.
 Maintenance also reports `phase`, `generation`, `processed`, `total`,
 `retryCount`, and the last `error`. Asynchronous search telemetry includes
 `searchQueueDepth`, `searchQueueCapacity`, `searchMutationsQueued`,

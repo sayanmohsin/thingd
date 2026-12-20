@@ -520,6 +520,7 @@ export interface LocalThingDConnection extends ThingDConnection {
 }
 
 export interface ThingStore {
+  shadowStatus?(): Promise<import("./thingd.js").ThingDShadowStatus | null>;
   put(collection: string, object: MemoryObject, options?: PutOptions): Promise<StoredMemoryObject>;
   get<T = StoredMemoryObject>(collection: string, id: string): Promise<T | null>;
   delete(collection: string, id: string): Promise<ThingDeleteResult>;

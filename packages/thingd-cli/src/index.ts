@@ -191,6 +191,7 @@ Usage:
   thingd db integrity [--path <path>]
   thingd db backup --out <archive.tar> [--path <path>]
   thingd db restore --in <archive.tar> --destination <path> [--replace]
+  thingd db restore-shadow --instance <effective-instanceId> --destination <path> [--backend <rocksdb|thingdb>]
   thingd db reencrypt --source <path> --destination <path> [--allow-plaintext-output]
 
 Options:
@@ -489,12 +490,16 @@ async function runCommand(context: CliContext): Promise<void> {
       await runDbNativeRestore(context);
       return;
     }
+    if (sub === "restore-shadow") {
+      await runDbShadowRestore(context);
+      return;
+    }
     if (sub === "reencrypt") {
       await runDbReencrypt(context);
       return;
     }
     throw new Error(
-      `Unknown db subcommand: ${sub}. Expected: checkpoint, compact, repack, integrity, backup, restore, reencrypt`
+      `Unknown db subcommand: ${sub}. Expected: checkpoint, compact, repack, integrity, backup, restore, restore-shadow, reencrypt`
     );
   }
 
@@ -703,6 +708,45 @@ async function runDbNativeRestore(context: CliContext): Promise<void> {
   writeJson(
     context.stdout,
     { ok: true, destination: resolve(destination), format: "thingd-native-tar" },
+    context.pretty
+  );
+}
+
+async function runDbShadowRestore(context: CliContext): Promise<void> {
+  const destination = stringFlag(context.parsed, "destination");
+  const connectionString = context.env.THINGD_SHADOW_POSTGRES_URL;
+  const instanceId =
+    stringFlag(context.parsed, "instance") ?? context.env.THINGD_SHADOW_RESTORE_INSTANCE_ID;
+  const backend = stringFlag(context.parsed, "backend") ?? "rocksdb";
+  if (!destination) {
+    throw new Error("db restore-shadow requires --destination <new-local-path>");
+  }
+  if (!connectionString) {
+    throw new Error("Set THINGD_SHADOW_POSTGRES_URL in the environment before restoring");
+  }
+  if (!instanceId) {
+    throw new Error(
+      "Pass --instance with the exact shadow instanceId from ThingD.shadowStatus() or GET /v1/diagnostics, or set THINGD_SHADOW_RESTORE_INSTANCE_ID"
+    );
+  }
+  if (backend !== "rocksdb" && backend !== "thingdb") {
+    throw new Error("--backend must be rocksdb or thingdb");
+  }
+  const restored = await ThingD.restoreShadow({
+    connectionString,
+    instanceId,
+    destination: resolve(destination),
+    backend,
+    encryptionKey: context.env.THINGD_ENCRYPTION_KEY,
+  });
+  writeJson(
+    context.stdout,
+    {
+      ok: true,
+      destination: resolve(destination),
+      cursor: restored.restoredCursor,
+      unsyncedTailAtRisk: restored.unsyncedTailAtRisk,
+    },
     context.pretty
   );
 }

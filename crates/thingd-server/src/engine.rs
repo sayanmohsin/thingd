@@ -117,6 +117,12 @@ pub fn create_engine(
     options: &PersistentOpenOptions,
 ) -> Result<Box<dyn ThingStore + Send>, Box<dyn std::error::Error>> {
     if db_path == ":memory:" || db_path.is_empty() {
+        if options.shadow.is_some() {
+            return Err(std::io::Error::other(
+                "PostgreSQL Shadow Mode requires durable Thingd storage",
+            )
+            .into());
+        }
         return Ok(Box::new(PersistentEngine::open_in_memory_with_backend(
             PersistentBackend::ThingDb,
         )?));
@@ -128,10 +134,28 @@ pub fn create_engine(
         std::fs::create_dir_all(parent)?;
     }
 
-    match PersistentEngine::open_with_options(db_path, options.clone()) {
+    let mut open_options = options.clone();
+    if let Some(shadow) = open_options.shadow.as_mut() {
+        shadow.instance_id = shadow_instance_for_path(&shadow.instance_id, db_path);
+    }
+    match PersistentEngine::open_with_options(db_path, open_options) {
         Ok(engine) => Ok(Box::new(engine)),
         Err(e) => Err(Box::new(e)),
     }
+}
+
+fn shadow_instance_for_path(base: &str, path: &str) -> String {
+    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let mut prefix = String::new();
+    for character in base.chars() {
+        if prefix.len() + character.len_utf8() > 100 {
+            break;
+        }
+        prefix.push(character);
+    }
+    format!("{prefix}-{hash:016x}")
 }
 
 pub struct EnginePool {
@@ -230,6 +254,39 @@ impl EnginePool {
         search_queue_max_keys: usize,
         backend: PersistentBackend,
     ) -> Result<Self, String> {
+        Self::new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_backend_and_shadow(
+            default_path,
+            key,
+            search_mode,
+            max_journal_bytes,
+            recovery_batch_size,
+            recovery_pause_ms,
+            recovery_max_retries,
+            recovery_memory_limit_bytes,
+            search_commit_interval_ms,
+            search_commit_batch_size,
+            search_queue_max_keys,
+            backend,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_backend_and_shadow(
+        default_path: String,
+        key: Option<&str>,
+        search_mode: PersistentSearchMode,
+        max_journal_bytes: u64,
+        recovery_batch_size: usize,
+        recovery_pause_ms: u64,
+        recovery_max_retries: u64,
+        recovery_memory_limit_bytes: Option<u64>,
+        search_commit_interval_ms: u64,
+        search_commit_batch_size: usize,
+        search_queue_max_keys: usize,
+        backend: PersistentBackend,
+        shadow: Option<thingd::ShadowConfig>,
+    ) -> Result<Self, String> {
         let encryption = key
             .map(parse_hex_key)
             .transpose()?
@@ -249,6 +306,7 @@ impl EnginePool {
             search_commit_interval_ms,
             search_commit_batch_size,
             search_queue_max_keys,
+            shadow,
             ..PersistentOpenOptions::default()
         };
         // Validate and open the configured default database during startup. This
@@ -495,6 +553,21 @@ mod tests {
 
     fn setup_pool() -> EnginePool {
         EnginePool::new(":memory:".to_string())
+    }
+
+    #[test]
+    fn shadow_ids_are_stable_and_distinct_per_database_path() {
+        let first = shadow_instance_for_path("orders", "/data/tenant-a/thingd.db");
+        assert_eq!(
+            first,
+            shadow_instance_for_path("orders", "/data/tenant-a/thingd.db")
+        );
+        assert_ne!(
+            first,
+            shadow_instance_for_path("orders", "/data/tenant-b/thingd.db")
+        );
+        assert!(first.starts_with("orders-"));
+        assert!(first.len() <= 117);
     }
 
     #[tokio::test]

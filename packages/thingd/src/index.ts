@@ -43,6 +43,10 @@ export type {
   ThingDEncryptionOptions,
   ThingDOpenConfig,
   ThingDOpenOptions,
+  ThingDShadowOptions,
+  ThingDShadowRestoreOptions,
+  ThingDShadowRestoreResult,
+  ThingDShadowStatus,
 } from "./thingd.js";
 export { ThingD } from "./thingd.js";
 export type {

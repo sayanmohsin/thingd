@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type {
+  ThingDShadowOptions,
+  ThingDShadowRestoreOptions,
+  ThingDShadowRestoreResult,
+  ThingDShadowStatus,
+} from "../thingd.js";
+import type {
   AggregateOptions,
   AggregateResult,
   CollectionSchema,
@@ -31,6 +37,7 @@ import type {
 
 type NativeThingStoreBinding = {
   close(): void;
+  shadowStatusJson?(): string | null;
   backupTo?(path: string): void;
   checkpoint?(): void;
   compact?(): void;
@@ -129,7 +136,23 @@ type NativeThingStoreBinding = {
 };
 
 type NativeThingStoreConstructor = {
-  open(path: string, encryptionKey?: string): NativeThingStoreBinding;
+  open(
+    path: string,
+    encryptionKey?: string,
+    shadow?: {
+      connectionString: string;
+      instanceId: string;
+      pollIntervalMs?: number;
+      maxBacklogBytes?: number;
+    }
+  ): NativeThingStoreBinding;
+  restoreShadow(
+    connectionString: string,
+    instanceId: string,
+    destination: string,
+    backend: "rocksdb" | "thingdb",
+    encryptionKey?: string
+  ): string;
 };
 
 type NativeThingStoreModule = {
@@ -252,14 +275,45 @@ const DEFAULT_LEASE_MS = 30_000;
 const NATIVE_PACKAGE_NAME = "@thingd/native";
 
 export class NativeThingStore implements ThingStore {
+  static async restoreShadow(
+    options: ThingDShadowRestoreOptions
+  ): Promise<ThingDShadowRestoreResult> {
+    const native = await loadNativeModule();
+    const restoredCursor = native.NativeThingStore.restoreShadow(
+      options.connectionString,
+      options.instanceId,
+      options.destination,
+      options.backend,
+      options.encryptionKey
+    );
+    return { restoredCursor, unsyncedTailAtRisk: true };
+  }
+
   static async parseSchema(source: string): Promise<SchemaDocument> {
     const native = await loadNativeModule();
     return parseJson<SchemaDocument>(native.parseSchema(source));
   }
 
-  static async open(path: string, encryptionKey?: string): Promise<NativeThingStore> {
+  static async open(
+    path: string,
+    encryptionKey?: string,
+    shadow?: ThingDShadowOptions
+  ): Promise<NativeThingStore> {
     const native = await loadNativeModule();
-    return new NativeThingStore(native.NativeThingStore.open(path, encryptionKey));
+    return new NativeThingStore(
+      native.NativeThingStore.open(
+        path,
+        encryptionKey,
+        shadow
+          ? {
+              connectionString: shadow.connectionString,
+              instanceId: shadow.instanceId,
+              pollIntervalMs: shadow.pollIntervalMs,
+              maxBacklogBytes: shadow.maxBacklogBytes,
+            }
+          : undefined
+      )
+    );
   }
 
   static async isAvailable(): Promise<boolean> {
@@ -304,6 +358,11 @@ export class NativeThingStore implements ThingStore {
 
   async close(): Promise<void> {
     this.binding.close();
+  }
+
+  async shadowStatus(): Promise<ThingDShadowStatus | null> {
+    const json = this.binding.shadowStatusJson?.();
+    return json ? parseJson<ThingDShadowStatus>(json) : null;
   }
 
   backupTo(path: string): void {

@@ -71,6 +71,7 @@ type QueueReadyCursor = Option<(Vec<u8>, Vec<u8>)>;
 pub struct PersistentEngine {
     #[allow(dead_code)]
     db: Database,
+    backend: PersistentBackend,
     path: PathBuf,
     objects: Keyspace,
     events: Keyspace,
@@ -127,6 +128,12 @@ pub struct PersistentEngine {
     recovery_max_retries: u64,
     recovery_memory_limit_bytes: Option<u64>,
     max_journal_bytes: u64,
+    #[cfg(feature = "shadow-postgres")]
+    shadow_status: Arc<Mutex<ShadowStatus>>,
+    #[cfg(feature = "shadow-postgres")]
+    shadow_worker_stop: Arc<AtomicBool>,
+    #[cfg(feature = "shadow-postgres")]
+    shadow_worker: Option<thread::JoinHandle<()>>,
     #[cfg(feature = "vectors")]
     vectors: Keyspace,
     codec: Box<dyn StorageCodec>,
@@ -134,6 +141,15 @@ pub struct PersistentEngine {
 
 impl Drop for PersistentEngine {
     fn drop(&mut self) {
+        #[cfg(feature = "shadow-postgres")]
+        {
+            self.shadow_worker_stop.store(true, Ordering::Relaxed);
+            if let Some(worker) = self.shadow_worker.take()
+                && worker.is_finished()
+            {
+                let _ = worker.join();
+            }
+        }
         #[cfg(feature = "search")]
         {
             let search_queue = self.search_queue.clone();
@@ -808,6 +824,116 @@ pub struct PersistentOpenOptions {
     pub search_commit_batch_size: usize,
     /// Maximum distinct document keys retained by the asynchronous search queue.
     pub search_queue_max_keys: usize,
+    /// Optional PostgreSQL shadow in background mode.
+    #[cfg(feature = "shadow-postgres")]
+    pub shadow: Option<ShadowConfig>,
+}
+
+/// PostgreSQL settings for Thingd's background shadow worker.
+///
+/// The connection string contains credentials. Keep it in a secret store and
+/// never print or serialize this value.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone)]
+pub struct ShadowConfig {
+    pub(crate) connection_string: String,
+    /// Stable identifier for this Thingd database in the PostgreSQL shadow.
+    pub instance_id: String,
+    /// Delay between worker polls when the journal is caught up.
+    pub poll_interval_ms: u64,
+    /// Maximum local bytes retained for unacknowledged shadow changes.
+    pub max_backlog_bytes: u64,
+}
+
+#[cfg(feature = "shadow-postgres")]
+impl ShadowConfig {
+    /// Configure a PostgreSQL shadow for a persistent Thingd database.
+    pub fn postgres(connection_string: impl Into<String>, instance_id: impl Into<String>) -> Self {
+        Self {
+            connection_string: connection_string.into(),
+            instance_id: instance_id.into(),
+            poll_interval_ms: 200,
+            max_backlog_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Set the delay between polls when there are no pending journal entries.
+    #[must_use]
+    pub fn with_poll_interval_ms(mut self, poll_interval_ms: u64) -> Self {
+        self.poll_interval_ms = poll_interval_ms.max(10);
+        self
+    }
+
+    /// Set the maximum local backlog retained while PostgreSQL is unavailable.
+    #[must_use]
+    pub fn with_max_backlog_bytes(mut self, max_backlog_bytes: u64) -> Self {
+        self.max_backlog_bytes = max_backlog_bytes.max(1);
+        self
+    }
+}
+
+/// Current lifecycle state for the optional background shadow worker.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowState {
+    /// No shadow was configured.
+    Disabled,
+    /// The worker is starting or connecting to PostgreSQL.
+    Starting,
+    /// The worker is transferring a checkpoint or catching up its journal.
+    Syncing,
+    /// PostgreSQL has committed the latest local journal cursor observed.
+    Ready,
+    /// PostgreSQL is unavailable or a retryable operation failed.
+    Degraded,
+    /// Local journal capacity was exceeded and a fresh generation is needed.
+    RebuildRequired,
+    /// A non-retryable local/provider state error stopped synchronization.
+    Failed,
+}
+
+/// Observable status for the optional background shadow worker.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowStatus {
+    /// PostgreSQL identity used by this local database.
+    pub instance_id: Option<String>,
+    /// Current worker state.
+    pub state: ShadowState,
+    /// Last cursor the worker knows PostgreSQL committed.
+    #[serde(serialize_with = "serialize_shadow_cursor")]
+    pub committed_cursor: Option<u64>,
+    /// True when the local journal is ahead of PostgreSQL or the worker is not ready.
+    pub unsynced_tail_at_risk: bool,
+    /// A sanitized error summary. It never contains the connection string.
+    pub last_error: Option<String>,
+}
+
+#[cfg(feature = "shadow-postgres")]
+#[allow(clippy::ref_option)]
+fn serialize_shadow_cursor<S>(cursor: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match cursor {
+        Some(cursor) => serializer.serialize_some(&cursor.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[cfg(feature = "shadow-postgres")]
+impl Default for ShadowStatus {
+    fn default() -> Self {
+        Self {
+            instance_id: None,
+            state: ShadowState::Disabled,
+            committed_cursor: None,
+            unsynced_tail_at_risk: false,
+            last_error: None,
+        }
+    }
 }
 
 impl Default for PersistentOpenOptions {
@@ -825,6 +951,8 @@ impl Default for PersistentOpenOptions {
             search_commit_interval_ms: DEFAULT_SEARCH_COMMIT_INTERVAL_MS,
             search_commit_batch_size: DEFAULT_SEARCH_COMMIT_BATCH_SIZE,
             search_queue_max_keys: DEFAULT_SEARCH_QUEUE_MAX_KEYS,
+            #[cfg(feature = "shadow-postgres")]
+            shadow: None,
         }
     }
 }
@@ -847,6 +975,77 @@ fn value_to_vec(v: Option<Slice>) -> Option<Vec<u8>> {
 const RAW_QUEUE_ID_PREFIX: &[u8] = b"TDBQID1\0";
 
 impl PersistentEngine {
+    #[cfg(all(test, feature = "shadow-journal"))]
+    pub(crate) fn enable_shadow_journal_for_test(&self) -> ThingdResult<()> {
+        self.db.enable_shadow_journal().map_err(Into::into)
+    }
+
+    #[cfg(all(test, feature = "shadow-journal"))]
+    pub(crate) fn shadow_checkpoint_for_test(&self, path: &Path) -> ThingdResult<u64> {
+        self.shadow_checkpoint_to(path)
+    }
+
+    #[cfg(all(test, feature = "shadow-journal"))]
+    pub(crate) fn shadow_entries_for_test(
+        &self,
+        after: u64,
+    ) -> ThingdResult<Vec<crate::storage_backend::ShadowJournalEntry>> {
+        self.db.shadow_entries_for_test(after).map_err(Into::into)
+    }
+
+    /// Return the latest observable state of the background PostgreSQL shadow.
+    #[cfg(feature = "shadow-postgres")]
+    pub fn shadow_status(&self) -> ShadowStatus {
+        let mut status = self.shadow_status.lock().map_or_else(
+            |_| ShadowStatus {
+                instance_id: None,
+                state: ShadowState::Failed,
+                committed_cursor: None,
+                unsynced_tail_at_risk: true,
+                last_error: Some("shadow status lock is unavailable".to_string()),
+            },
+            |status| status.clone(),
+        );
+        if status.state != ShadowState::Disabled {
+            let local_cursor = self.db.shadow_journal_sequence().ok();
+            let is_behind = local_cursor.is_none_or(|local_cursor| {
+                status
+                    .committed_cursor
+                    .is_none_or(|cursor| local_cursor > cursor)
+            });
+            status.unsynced_tail_at_risk = status.state != ShadowState::Ready || is_behind;
+            if status.state == ShadowState::Ready && is_behind {
+                status.state = ShadowState::Syncing;
+            }
+        }
+        status
+    }
+
+    #[cfg(feature = "shadow-postgres")]
+    fn start_shadow_worker(&mut self, config: ShadowConfig) -> ThingdResult<()> {
+        if self.db.is_in_memory() {
+            return Err(ThingdError::Storage(
+                "PostgreSQL shadow requires durable Thingd storage".to_string(),
+            ));
+        }
+        if config.instance_id.is_empty() || config.instance_id.len() > 128 {
+            return Err(ThingdError::Storage(
+                "shadow instance ID must be 1 to 128 bytes".to_string(),
+            ));
+        }
+        self.db
+            .enable_shadow_journal_with_limit(config.max_backlog_bytes)?;
+        self.shadow_worker = Some(crate::shadow_postgres::spawn_background_worker(
+            self.db.clone(),
+            self.path.clone(),
+            self.backend,
+            config,
+            Arc::clone(&self.shadow_status),
+            Arc::clone(&self.shadow_worker_stop),
+        ));
+        Ok(())
+    }
+
     #[cfg(feature = "search")]
     const fn should_run_async_search_worker(&self) -> bool {
         self.search_index.is_some()
@@ -1064,6 +1263,56 @@ impl PersistentEngine {
         Self::open_from_database(path, options, db, codec, encrypted, existing)
     }
 
+    /// Restore an active PostgreSQL shadow into a new local directory and
+    /// verify that the recovered store can be opened by this engine.
+    #[cfg(feature = "shadow-postgres")]
+    pub fn restore_shadow_from_postgres(
+        connection_string: &str,
+        instance_id: &str,
+        destination: impl AsRef<Path>,
+        backend: PersistentBackend,
+        encryption: Option<EncryptionConfig>,
+    ) -> ThingdResult<u64> {
+        let destination = destination.as_ref();
+        if destination.exists() {
+            return Err(ThingdError::Storage(
+                "restore destination already exists".to_string(),
+            ));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| ThingdError::Storage("failed to start shadow restore".to_string()))?;
+        let restored_cursor = runtime.block_on(async {
+            let store =
+                crate::shadow_postgres::PgShadowStore::connect(connection_string, instance_id)
+                    .await?;
+            store.restore_active(destination, backend).await
+        });
+        let restored_cursor = match restored_cursor {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(destination);
+                return Err(error);
+            },
+        };
+        match Self::open_with_options(
+            destination,
+            PersistentOpenOptions {
+                backend,
+                encryption,
+                ..PersistentOpenOptions::default()
+            },
+        ) {
+            Ok(engine) => drop(engine),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(destination);
+                return Err(error);
+            },
+        }
+        Ok(restored_cursor)
+    }
+
     fn open_from_database(
         path: impl AsRef<Path>,
         options: PersistentOpenOptions,
@@ -1074,6 +1323,8 @@ impl PersistentEngine {
     ) -> ThingdResult<Self> {
         let path = path.as_ref();
         let in_memory = db.is_in_memory();
+        #[cfg(feature = "shadow-postgres")]
+        let shadow_config = options.shadow.clone();
 
         let objects = db.keyspace("objects", KeyspaceCreateOptions::default)?;
         let events = db.keyspace("events", KeyspaceCreateOptions::default)?;
@@ -1223,6 +1474,7 @@ impl PersistentEngine {
 
         let mut engine = Self {
             db,
+            backend: options.backend,
             path: path.to_path_buf(),
             objects,
             events,
@@ -1311,6 +1563,23 @@ impl PersistentEngine {
             recovery_max_retries: options.recovery_max_retries,
             recovery_memory_limit_bytes: options.recovery_memory_limit_bytes,
             max_journal_bytes: options.max_journal_bytes,
+            #[cfg(feature = "shadow-postgres")]
+            shadow_status: Arc::new(Mutex::new(ShadowStatus {
+                instance_id: shadow_config
+                    .as_ref()
+                    .map(|config| config.instance_id.clone()),
+                state: if shadow_config.is_some() {
+                    ShadowState::Starting
+                } else {
+                    ShadowState::Disabled
+                },
+                unsynced_tail_at_risk: shadow_config.is_some(),
+                ..ShadowStatus::default()
+            })),
+            #[cfg(feature = "shadow-postgres")]
+            shadow_worker_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "shadow-postgres")]
+            shadow_worker: None,
             #[cfg(feature = "vectors")]
             vectors,
             codec,
@@ -1337,6 +1606,10 @@ impl PersistentEngine {
                 options.search_mode,
                 PersistentSearchMode::PersistentAsync | PersistentSearchMode::PersistentRecovery
             ) {
+                #[cfg(feature = "shadow-postgres")]
+                if let Some(config) = shadow_config {
+                    engine.start_shadow_worker(config)?;
+                }
                 return Ok(engine);
             }
             for entry in engine.objects.iter() {
@@ -1359,6 +1632,11 @@ impl PersistentEngine {
 
         #[cfg(feature = "search")]
         engine.start_search_worker();
+
+        #[cfg(feature = "shadow-postgres")]
+        if let Some(config) = shadow_config {
+            engine.start_shadow_worker(config)?;
+        }
 
         Ok(engine)
     }
@@ -1888,18 +2166,30 @@ impl PersistentEngine {
             .map_err(|error| ThingdError::Storage(error.to_string()))
     }
 
-    /// Create a consistent physical snapshot of this open RocksDB store.
+    /// Create a consistent physical snapshot of this open persistent store.
     ///
-    /// The destination must not exist. The primary database is captured with
-    /// RocksDB's checkpoint API, then Thingd's storage and encryption markers
-    /// are copied alongside it. The Tantivy search index is derived state and
-    /// is intentionally omitted; it is rebuilt from the checkpointed records
-    /// when the destination is opened. ThingDB currently has no equivalent
-    /// physical checkpoint contract and returns an error.
+    /// The destination must not exist. RocksDB uses its checkpoint API.
+    /// Shadow-enabled ThingDB persists and
+    /// copies its on-disk files while engine batches are paused. Thingd's
+    /// storage and encryption markers are copied alongside them. The Tantivy
+    /// search index is derived state and is rebuilt when the destination opens.
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> ThingdResult<()> {
+        self.backup_to_inner(destination).map(|_| ())
+    }
+
+    #[cfg(feature = "shadow-journal")]
+    #[allow(dead_code)]
+    pub(crate) fn shadow_checkpoint_to(&self, destination: impl AsRef<Path>) -> ThingdResult<u64> {
+        self.db.enable_shadow_journal()?;
+        self.backup_to_inner(destination)?.ok_or_else(|| {
+            ThingdError::Storage("shadow checkpoint did not capture a journal cursor".to_string())
+        })
+    }
+
+    fn backup_to_inner(&self, destination: impl AsRef<Path>) -> ThingdResult<Option<u64>> {
         if self.db.is_in_memory() {
             return Err(ThingdError::Storage(
-                "physical backup is only supported for durable RocksDB storage".to_string(),
+                "physical backup is only supported for durable storage".to_string(),
             ));
         }
 
@@ -1936,7 +2226,8 @@ impl PersistentEngine {
         }
 
         let result = (|| {
-            self.db
+            let checkpoint_cursor = self
+                .db
                 .checkpoint_to(&destination)
                 .map_err(|error| ThingdError::Storage(error.to_string()))?;
             for marker in [
@@ -1950,7 +2241,7 @@ impl PersistentEngine {
                         .map_err(|error| ThingdError::Storage(error.to_string()))?;
                 }
             }
-            Ok(())
+            Ok(checkpoint_cursor)
         })();
 
         if result.is_err() {
@@ -6934,7 +7225,44 @@ mod tests {
 
         let error = engine.backup_to(destination).unwrap_err().to_string();
 
-        assert!(error.contains("only supported for durable RocksDB storage"));
+        assert!(error.contains("only supported for durable storage"));
+    }
+
+    #[cfg(feature = "shadow-journal")]
+    #[test]
+    fn thingdb_shadow_checkpoint_restores_a_consistent_point_in_time_copy() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("source");
+        let options = PersistentOpenOptions {
+            backend: PersistentBackend::ThingDb,
+            ..PersistentOpenOptions::default()
+        };
+        let mut source =
+            PersistentEngine::open_with_options(&source_path, options.clone()).unwrap();
+        source
+            .put_object(MemoryObject::new(
+                "customers",
+                "before",
+                r#"{"name":"Ada"}"#,
+            ))
+            .unwrap();
+        let backup_path = source_dir.path().join("backup");
+
+        let checkpoint_cursor = source.shadow_checkpoint_for_test(&backup_path).unwrap();
+
+        source
+            .put_object(MemoryObject::new(
+                "customers",
+                "after",
+                r#"{"name":"Grace"}"#,
+            ))
+            .unwrap();
+        let tail = source.shadow_entries_for_test(checkpoint_cursor).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].sequence, checkpoint_cursor + 1);
+        let backup = PersistentEngine::open_with_options(&backup_path, options).unwrap();
+        assert!(backup.get_object("customers", "before").unwrap().is_some());
+        assert!(backup.get_object("customers", "after").unwrap().is_none());
     }
 
     #[test]

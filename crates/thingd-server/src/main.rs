@@ -334,7 +334,7 @@ async fn main() {
     }
 
     let pool = Arc::new(
-        engine::EnginePool::new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_and_backend(
+        engine::EnginePool::new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_backend_and_shadow(
             config.server.database.clone(),
             config.server.encryption_key.as_deref(),
             match config.server.search_mode {
@@ -360,6 +360,14 @@ async fn main() {
             parse_storage_backend(&config.server.storage_backend).unwrap_or_else(|error| {
                 eprintln!("ERROR: {error}");
                 std::process::exit(2);
+            }),
+            config.server.shadow_postgres_url.as_deref().map(|url| {
+                thingd::ShadowConfig::postgres(
+                    url,
+                    config.server.shadow_instance_id.clone(),
+                )
+                .with_poll_interval_ms(config.server.shadow_poll_interval_ms)
+                .with_max_backlog_bytes(config.server.shadow_max_backlog_bytes)
             }),
         )
         .unwrap_or_else(|e| {

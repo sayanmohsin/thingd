@@ -57,6 +57,15 @@ Do not set `DYLD_LIBRARY_PATH` globally while invoking `rustc`; it can make
 `rustc` load a different `libLLVM` from the one it was built with. The
 diagnostic command reports this condition and mismatched LLVM prefixes.
 
+To exercise the Node SDK against a real Rust sidecar, build `thingd-server` and run:
+
+```bash
+THINGD_TEST_SIDECAR="$PWD/target/debug/thingd-server" node --test packages/thingd/test/sidecar-contract.test.mjs
+```
+
+The test starts a temporary server on loopback and removes its data afterward.
+Without the environment variable, the integration test is skipped.
+
 Linux CI installs `clang` and `libclang-dev`; release builds additionally use
 Zig and `cargo-zigbuild` for the static musl targets. Node.js users normally
 receive a prebuilt `@thingd/native` artifact and do not need these tools.

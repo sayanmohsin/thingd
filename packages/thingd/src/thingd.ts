@@ -45,6 +45,43 @@ export type ThingDEncryptionOptions = {
   key?: string;
 };
 
+export type ThingDShadowOptions = {
+  /** Shadow data in PostgreSQL. The connection string is a secret. */
+  provider: "postgres";
+  connectionString: string;
+  /** Stable identifier for this local Thingd database in PostgreSQL. */
+  instanceId: string;
+  /** Poll interval after the worker catches up. Defaults to 200 ms. */
+  pollIntervalMs?: number;
+  /** Maximum unsynced local journal bytes. Defaults to 64 MiB. */
+  maxBacklogBytes?: number;
+};
+
+export type ThingDShadowStatus = {
+  instanceId: string | null;
+  state: "disabled" | "starting" | "syncing" | "ready" | "degraded" | "rebuild_required" | "failed";
+  /** Last cursor known to be committed in PostgreSQL. */
+  committedCursor: string | null;
+  /** True when local data is ahead of PostgreSQL or the worker is degraded. */
+  unsyncedTailAtRisk: boolean;
+  lastError: string | null;
+};
+
+export type ThingDShadowRestoreOptions = {
+  connectionString: string;
+  instanceId: string;
+  destination: string;
+  backend: "rocksdb" | "thingdb";
+  encryptionKey?: string;
+};
+
+export type ThingDShadowRestoreResult = {
+  /** Last cursor confirmed in PostgreSQL and restored to the destination. */
+  restoredCursor: string;
+  /** The unsynchronized local tail may be absent from this restored copy. */
+  unsyncedTailAtRisk: true;
+};
+
 export type ThingDOpenOptions = {
   driver?: ThingDDriver;
   store?: ThingStore;
@@ -56,6 +93,8 @@ export type ThingDOpenOptions = {
   /** Reject direct writes when this embedded client represents a replica. */
   syncRole?: "source" | "replica";
   encryption?: ThingDEncryptionOptions;
+  /** Optional PostgreSQL shadow for a durable native database. */
+  shadow?: ThingDShadowOptions;
 };
 
 export type ThingDOpenConfig = ThingDOpenOptions & {
@@ -64,6 +103,12 @@ export type ThingDOpenConfig = ThingDOpenOptions & {
 };
 
 export class ThingD implements LocalThingDConnection {
+  static async restoreShadow(
+    options: ThingDShadowRestoreOptions
+  ): Promise<ThingDShadowRestoreResult> {
+    return NativeThingStore.restoreShadow(options);
+  }
+
   static async open(
     pathOrConfig?: string | ThingDOpenConfig,
     options: ThingDOpenOptions = {}
@@ -78,6 +123,11 @@ export class ThingD implements LocalThingDConnection {
   }
 
   readonly scheduler: SchedulerFacade;
+
+  /** Return the native PostgreSQL shadow health and last committed cursor. */
+  async shadowStatus(): Promise<ThingDShadowStatus | null> {
+    return this.store.shadowStatus?.() ?? null;
+  }
 
   private constructor(
     readonly path: string,
@@ -530,13 +580,16 @@ function isCloudPath(path: string): boolean {
 
 async function openStore(path: string, options: ResolvedThingDOpenOptions): Promise<ThingStore> {
   if (options.store) {
-    if (options.encryption) {
-      throw new Error("Encryption options require the native persistent driver");
+    if (options.encryption || options.shadow) {
+      throw new Error("Encryption and Shadow Mode require the native persistent driver");
     }
     return options.store;
   }
 
   if (options.driver === "cloud") {
+    if (options.shadow) {
+      throw new Error("PostgreSQL Shadow Mode is only supported by the native persistent driver");
+    }
     if (options.encryption) {
       throw new Error("Encryption options are only supported by the native persistent driver");
     }
@@ -551,6 +604,9 @@ async function openStore(path: string, options: ResolvedThingDOpenOptions): Prom
   if (isMemoryPath && options.encryption) {
     throw new Error("Encryption is not supported for non-durable memory storage");
   }
+  if (isMemoryPath && options.shadow) {
+    throw new Error("PostgreSQL Shadow Mode requires durable native storage");
+  }
 
   const hasNative = await NativeThingStore.isAvailable();
 
@@ -564,7 +620,7 @@ async function openStore(path: string, options: ResolvedThingDOpenOptions): Prom
         `The native thingd driver is not available. Install @thingd/native with "npm install @thingd/native". For monorepo development: "pnpm --filter thingd-native build".`
       );
     }
-    return NativeThingStore.open(path, options.encryption?.key);
+    return NativeThingStore.open(path, options.encryption?.key, options.shadow);
   }
 
   if (!options.driver && isMemoryPath && hasNative) {
@@ -574,11 +630,14 @@ async function openStore(path: string, options: ResolvedThingDOpenOptions): Prom
   // Auto-detect and promote file paths to native store when available, with a warning fallback to memory.
   if (!options.driver && path !== ":memory:") {
     if (hasNative) {
-      return NativeThingStore.open(path, options.encryption?.key);
+      return NativeThingStore.open(path, options.encryption?.key, options.shadow);
     }
 
     if (options.encryption) {
       throw new Error("Encryption options require the native persistent driver");
+    }
+    if (options.shadow) {
+      throw new Error("PostgreSQL Shadow Mode requires an installed native persistent driver");
     }
 
     process.emitWarning(

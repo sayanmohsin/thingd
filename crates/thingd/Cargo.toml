@@ -31,6 +31,10 @@ persistent-engine = [
 ]
 vectors = []
 connectors = ["dep:calamine", "dep:csv", "dep:futures-util", "dep:sqlx", "dep:tokio"]
+# Internal groundwork for atomic shadow change capture. This does not enable a
+# shadow provider or expose a recovery mode.
+shadow-journal = ["persistent"]
+shadow-postgres = ["connectors", "shadow-journal", "dep:sha2"]
 
 [dependencies]
 rocksdb = { version = "0.25", default-features = false, optional = true }

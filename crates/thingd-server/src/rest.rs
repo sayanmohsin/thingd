@@ -221,6 +221,7 @@ pub async fn diagnostics(
                     diagnostics,
                     g.search_rebuild_status(),
                     g.storage_maintenance_status(),
+                    g.shadow_status(),
                 )
             })
             .map_err(|error| AppError::internal(error.to_string()));
@@ -233,6 +234,7 @@ pub async fn diagnostics(
         "storage": diagnostics.0,
         "search": diagnostics.1,
         "maintenance": diagnostics.2,
+        "shadow": diagnostics.3,
         "blockingWorkers": {
             "active": BLOCKING_ACTIVE.load(Ordering::Relaxed),
             "rejected": BLOCKING_REJECTED.load(Ordering::Relaxed),

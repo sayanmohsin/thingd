@@ -952,6 +952,12 @@ pub trait ThingStore:
     + VectorStore
     + SchemaStore
 {
+    /// Return the optional background shadow state when this engine supports it.
+    #[cfg(feature = "shadow-postgres")]
+    fn shadow_status(&self) -> Option<crate::ShadowStatus> {
+        None
+    }
+
     /// Create a consistent physical checkpoint of this store when its backend supports it.
     ///
     /// The destination must not already exist. Backends that cannot create a
@@ -1054,6 +1060,12 @@ impl ThingStore for crate::MemoryEngine {}
 
 #[cfg(feature = "persistent-engine")]
 impl ThingStore for crate::PersistentEngine {
+    #[cfg(feature = "shadow-postgres")]
+    fn shadow_status(&self) -> Option<crate::ShadowStatus> {
+        let status = self.shadow_status();
+        (status.state != crate::ShadowState::Disabled).then_some(status)
+    }
+
     fn backup_to(&self, destination: &std::path::Path) -> ThingdResult<()> {
         Self::backup_to(self, destination)
     }
