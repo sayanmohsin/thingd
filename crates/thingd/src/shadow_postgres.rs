@@ -1,10 +1,10 @@
 //! PostgreSQL storage and background synchronization for Shadow Mode.
 
-use crate::persistent::{ShadowConfig, ShadowState, ShadowStatus};
+use crate::persistent::{ShadowConfig, ShadowProviderKind, ShadowState, ShadowStatus};
 use crate::storage_backend::ShadowJournalEntry;
 use crate::storage_backend::{Database, KeyspaceCreateOptions};
 use crate::{PersistentBackend, ThingdError, ThingdResult};
-use futures_util::TryStreamExt;
+use futures_util::{TryStreamExt, future::BoxFuture};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use std::fs::File;
@@ -32,10 +32,55 @@ pub(crate) struct PgShadowStore {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[allow(clippy::redundant_pub_crate)]
-pub(crate) struct PgShadowStatus {
+pub(crate) struct ShadowProviderStatus {
     pub(crate) generation_id: Option<String>,
     pub(crate) cursor: u64,
     pub(crate) status: String,
+}
+
+pub(crate) type PgShadowStatus = ShadowProviderStatus;
+
+/// Capabilities required of a durable shadow provider.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ShadowProviderCapabilities {
+    pub(crate) staged_generations: bool,
+    pub(crate) ordered_journal: bool,
+    pub(crate) checksum_verified_restore: bool,
+}
+
+/// Storage contract used by the background worker and operator restore path.
+/// Implementations must advance the generation cursor transactionally with
+/// each journal batch and leave the active generation unchanged until promotion.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) trait ShadowProvider: Send + Sync {
+    fn capabilities(&self) -> ShadowProviderCapabilities;
+
+    fn stage_checkpoint<'a>(
+        &'a self,
+        checkpoint_path: &'a Path,
+        backend: PersistentBackend,
+        checkpoint_cursor: u64,
+    ) -> BoxFuture<'a, ThingdResult<String>>;
+
+    fn apply_journal<'a>(
+        &'a self,
+        generation_id: &'a str,
+        entries: &'a [ShadowJournalEntry],
+    ) -> BoxFuture<'a, ThingdResult<u64>>;
+
+    fn promote_generation<'a>(
+        &'a self,
+        generation_id: &'a str,
+        cursor: u64,
+    ) -> BoxFuture<'a, ThingdResult<()>>;
+
+    fn restore_active<'a>(
+        &'a self,
+        target_path: &'a Path,
+        target_backend: PersistentBackend,
+    ) -> BoxFuture<'a, ThingdResult<u64>>;
+
+    fn status(&self) -> BoxFuture<'_, ThingdResult<ShadowProviderStatus>>;
 }
 
 impl PgShadowStore {
@@ -139,6 +184,20 @@ impl PgShadowStore {
 
         let result = self.upload_directory(&generation_id, checkpoint_path).await;
         if let Err(error) = result {
+            let _ = sqlx::query(
+                "DELETE FROM thingd_shadow_chunks WHERE instance_id = $1 AND generation_id = $2",
+            )
+            .bind(&self.instance_id)
+            .bind(&generation_id)
+            .execute(&self.pool)
+            .await;
+            let _ = sqlx::query(
+                "DELETE FROM thingd_shadow_files WHERE instance_id = $1 AND generation_id = $2",
+            )
+            .bind(&self.instance_id)
+            .bind(&generation_id)
+            .execute(&self.pool)
+            .await;
             let _ = sqlx::query("UPDATE thingd_shadow_generations SET state = 'failed' WHERE instance_id = $1 AND generation_id = $2")
                 .bind(&self.instance_id)
                 .bind(&generation_id)
@@ -156,35 +215,51 @@ impl PgShadowStore {
     }
 
     async fn upload_directory(&self, generation_id: &str, root: &Path) -> ThingdResult<()> {
-        if !root.is_dir() {
-            return Err(ThingdError::Storage(
-                "shadow checkpoint must be a directory".to_string(),
-            ));
-        }
-        let mut paths = Vec::new();
-        collect_files(root, root, &mut paths)?;
+        let root_buf = root.to_path_buf();
+        let paths = tokio::task::spawn_blocking(move || -> ThingdResult<Vec<(String, PathBuf)>> {
+            if !root_buf.is_dir() {
+                return Err(ThingdError::Storage(
+                    "shadow checkpoint must be a directory".to_string(),
+                ));
+            }
+            let mut paths = Vec::new();
+            collect_files(&root_buf, &root_buf, &mut paths)?;
+            Ok(paths)
+        })
+        .await
+        .map_err(storage_error)??;
         for (relative, absolute) in paths {
-            let mut file = File::open(&absolute).map_err(storage_error)?;
+            let mut file =
+                tokio::task::spawn_blocking(move || File::open(&absolute).map_err(storage_error))
+                    .await
+                    .map_err(storage_error)??;
             let mut hasher = Sha256::new();
-            let mut buffer = vec![0_u8; CHECKPOINT_CHUNK_BYTES];
             let mut total = 0_u64;
             let mut chunk_index = 0_i32;
             loop {
-                let count = file.read(&mut buffer).map_err(storage_error)?;
-                if count == 0 {
+                let (returned_file, chunk) =
+                    tokio::task::spawn_blocking(move || -> ThingdResult<(File, Vec<u8>)> {
+                        let mut buffer = vec![0_u8; CHECKPOINT_CHUNK_BYTES];
+                        let count = file.read(&mut buffer).map_err(storage_error)?;
+                        buffer.truncate(count);
+                        Ok((file, buffer))
+                    })
+                    .await
+                    .map_err(storage_error)??;
+                file = returned_file;
+                if chunk.is_empty() {
                     break;
                 }
-                let chunk = &buffer[..count];
-                hasher.update(chunk);
+                hasher.update(&chunk);
                 total = total
-                    .checked_add(u64::try_from(count).unwrap_or(u64::MAX))
+                    .checked_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX))
                     .ok_or_else(|| ThingdError::Storage("checkpoint size overflow".into()))?;
                 sqlx::query("INSERT INTO thingd_shadow_chunks (instance_id, generation_id, path, chunk_index, data) VALUES ($1, $2, $3, $4, $5)")
                     .bind(&self.instance_id)
                     .bind(generation_id)
                     .bind(&relative)
                     .bind(chunk_index)
-                    .bind(chunk)
+                    .bind(&chunk)
                     .execute(&self.pool)
                     .await
                     .map_err(storage_error)?;
@@ -311,14 +386,38 @@ impl PgShadowStore {
                 "shadow generation is not caught up to the requested cursor".to_string(),
             ));
         }
-        sqlx::query("UPDATE thingd_shadow_state SET active_generation = $2, cursor = $3, status = 'ready' WHERE instance_id = $1")
+        sqlx::query(
+            "INSERT INTO thingd_shadow_state (instance_id, active_generation, cursor, status) \
+             VALUES ($1, $2, $3, 'ready') \
+             ON CONFLICT (instance_id) DO UPDATE SET \
+             active_generation = EXCLUDED.active_generation, \
+             cursor = EXCLUDED.cursor, \
+             status = 'ready'",
+        )
+        .bind(&self.instance_id)
+        .bind(generation_id)
+        .bind(expected_cursor)
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        tx.commit().await.map_err(storage_error)?;
+        // Best-effort cleanup of superseded or failed generations.
+        let _ = sqlx::query("DELETE FROM thingd_shadow_chunks WHERE instance_id = $1 AND generation_id IN (SELECT generation_id FROM thingd_shadow_generations WHERE instance_id = $1 AND generation_id <> $2 AND state IN ('ready', 'failed'))")
             .bind(&self.instance_id)
             .bind(generation_id)
-            .bind(expected_cursor)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage_error)?;
-        tx.commit().await.map_err(storage_error)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM thingd_shadow_files WHERE instance_id = $1 AND generation_id IN (SELECT generation_id FROM thingd_shadow_generations WHERE instance_id = $1 AND generation_id <> $2 AND state IN ('ready', 'failed'))")
+            .bind(&self.instance_id)
+            .bind(generation_id)
+            .execute(&self.pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM thingd_shadow_generations WHERE instance_id = $1 AND generation_id <> $2 AND state IN ('ready', 'failed')")
+            .bind(&self.instance_id)
+            .bind(generation_id)
+            .execute(&self.pool)
+            .await;
+        Ok(())
     }
 
     /// Restore the active generation and replay its committed journal into a
@@ -400,11 +499,15 @@ impl PgShadowStore {
                 ));
             }
             let path = destination.join(&relative);
-            let parent = path.parent().ok_or_else(|| {
-                ThingdError::Storage("invalid path in shadow manifest".to_string())
-            })?;
-            std::fs::create_dir_all(parent).map_err(storage_error)?;
-            let mut output = File::create(&path).map_err(storage_error)?;
+            let mut output = tokio::task::spawn_blocking(move || -> ThingdResult<File> {
+                let parent = path.parent().ok_or_else(|| {
+                    ThingdError::Storage("invalid path in shadow manifest".to_string())
+                })?;
+                std::fs::create_dir_all(parent).map_err(storage_error)?;
+                File::create(&path).map_err(storage_error)
+            })
+            .await
+            .map_err(storage_error)??;
             let mut hasher = Sha256::new();
             let mut total = 0_u64;
             let mut expected_index = 0_i32;
@@ -421,7 +524,6 @@ impl PgShadowStore {
                         "checkpoint chunks are missing or out of order".to_string(),
                     ));
                 }
-                output.write_all(&data).map_err(storage_error)?;
                 hasher.update(&data);
                 total = total
                     .checked_add(u64::try_from(data.len()).unwrap_or(u64::MAX))
@@ -429,8 +531,16 @@ impl PgShadowStore {
                 expected_index = expected_index.checked_add(1).ok_or_else(|| {
                     ThingdError::Storage("checkpoint has too many chunks".to_string())
                 })?;
+                output = tokio::task::spawn_blocking(move || -> ThingdResult<File> {
+                    output.write_all(&data).map_err(storage_error)?;
+                    Ok(output)
+                })
+                .await
+                .map_err(storage_error)??;
             }
-            output.sync_all().map_err(storage_error)?;
+            tokio::task::spawn_blocking(move || output.sync_all().map_err(storage_error))
+                .await
+                .map_err(storage_error)??;
             if expected_index != expected_chunks
                 || total != expected_size
                 || hasher.finalize().as_slice() != expected_checksum.as_slice()
@@ -451,9 +561,14 @@ impl PgShadowStore {
         checkpoint_cursor: u64,
         target_cursor: u64,
     ) -> ThingdResult<()> {
-        let database = Database::builder_with_backend(destination, backend.into())
-            .open()
-            .map_err(storage_error)?;
+        let dest = destination.to_path_buf();
+        let database = tokio::task::spawn_blocking(move || {
+            Database::builder_with_backend(&dest, backend.into())
+                .open()
+                .map_err(storage_error)
+        })
+        .await
+        .map_err(storage_error)??;
         let mut next_sequence = checkpoint_cursor.saturating_add(1);
         let mut entries = sqlx::query("SELECT sequence, payload FROM thingd_shadow_journal WHERE instance_id = $1 AND generation_id = $2 AND sequence > $3 AND sequence <= $4 ORDER BY sequence")
             .bind(&self.instance_id)
@@ -475,17 +590,22 @@ impl PgShadowStore {
                     "shadow journal sequence does not match its row".to_string(),
                 ));
             }
-            let mut batch = database.batch();
-            for operation in entry.operations {
-                let keyspace = database
-                    .keyspace(&operation.keyspace, KeyspaceCreateOptions::default)
-                    .map_err(storage_error)?;
-                match operation.value {
-                    Some(value) => batch.insert_owned(&keyspace, operation.key, value),
-                    None => batch.remove_owned(&keyspace, operation.key),
+            let db = database.clone();
+            tokio::task::spawn_blocking(move || -> ThingdResult<()> {
+                let mut batch = db.batch();
+                for operation in entry.operations {
+                    let keyspace = db
+                        .keyspace(&operation.keyspace, KeyspaceCreateOptions::default)
+                        .map_err(storage_error)?;
+                    match operation.value {
+                        Some(value) => batch.insert_owned(&keyspace, operation.key, value),
+                        None => batch.remove_owned(&keyspace, operation.key),
+                    }
                 }
-            }
-            batch.commit().map_err(storage_error)?;
+                batch.commit().map_err(storage_error)
+            })
+            .await
+            .map_err(storage_error)??;
             next_sequence = next_sequence.saturating_add(1);
         }
         if next_sequence != target_cursor.saturating_add(1) {
@@ -494,10 +614,13 @@ impl PgShadowStore {
                 next_sequence.saturating_sub(1)
             )));
         }
-        database
-            .acknowledge_shadow_journal(target_cursor)
-            .map_err(storage_error)?;
-        drop(database);
+        tokio::task::spawn_blocking(move || {
+            database
+                .acknowledge_shadow_journal(target_cursor)
+                .map_err(storage_error)
+        })
+        .await
+        .map_err(storage_error)??;
         Ok(())
     }
 
@@ -514,6 +637,92 @@ impl PgShadowStore {
             status: row.get("status"),
         })
     }
+}
+
+impl ShadowProvider for PgShadowStore {
+    fn capabilities(&self) -> ShadowProviderCapabilities {
+        ShadowProviderCapabilities {
+            staged_generations: true,
+            ordered_journal: true,
+            checksum_verified_restore: true,
+        }
+    }
+
+    fn stage_checkpoint<'a>(
+        &'a self,
+        checkpoint_path: &'a Path,
+        backend: PersistentBackend,
+        checkpoint_cursor: u64,
+    ) -> BoxFuture<'a, ThingdResult<String>> {
+        Box::pin(PgShadowStore::stage_checkpoint(
+            self,
+            checkpoint_path,
+            backend,
+            checkpoint_cursor,
+        ))
+    }
+
+    fn apply_journal<'a>(
+        &'a self,
+        generation_id: &'a str,
+        entries: &'a [ShadowJournalEntry],
+    ) -> BoxFuture<'a, ThingdResult<u64>> {
+        Box::pin(PgShadowStore::apply_journal(self, generation_id, entries))
+    }
+
+    fn promote_generation<'a>(
+        &'a self,
+        generation_id: &'a str,
+        cursor: u64,
+    ) -> BoxFuture<'a, ThingdResult<()>> {
+        Box::pin(PgShadowStore::promote_generation(
+            self,
+            generation_id,
+            cursor,
+        ))
+    }
+
+    fn restore_active<'a>(
+        &'a self,
+        target_path: &'a Path,
+        target_backend: PersistentBackend,
+    ) -> BoxFuture<'a, ThingdResult<u64>> {
+        Box::pin(PgShadowStore::restore_active(
+            self,
+            target_path,
+            target_backend,
+        ))
+    }
+
+    fn status(&self) -> BoxFuture<'_, ThingdResult<ShadowProviderStatus>> {
+        Box::pin(PgShadowStore::status(self))
+    }
+}
+
+pub(crate) async fn connect_shadow_provider(
+    config: &ShadowConfig,
+) -> ThingdResult<Box<dyn ShadowProvider>> {
+    let provider: Box<dyn ShadowProvider> = match config.provider {
+        ShadowProviderKind::Postgres => {
+            Box::new(PgShadowStore::connect(&config.connection_string, &config.instance_id).await?)
+        },
+    };
+    validate_shadow_provider_capabilities(provider.capabilities())?;
+    Ok(provider)
+}
+
+fn validate_shadow_provider_capabilities(
+    capabilities: ShadowProviderCapabilities,
+) -> ThingdResult<()> {
+    if !capabilities.staged_generations
+        || !capabilities.ordered_journal
+        || !capabilities.checksum_verified_restore
+    {
+        return Err(ThingdError::Storage(
+            "shadow provider does not meet the recovery contract".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 const JOURNAL_PAGE_ENTRIES: usize = 256;
@@ -541,28 +750,28 @@ pub(crate) fn spawn_background_worker(
             );
             return;
         };
-        let mut store = None;
+        let mut store: Option<Box<dyn ShadowProvider>> = None;
         let poll_interval_ms = config.poll_interval_ms.max(10);
         let mut retry_delay_ms = poll_interval_ms;
+        let mut rebuild_requested = false;
         while !stop.load(Ordering::Acquire) {
             let result = match store.as_ref() {
                 Some(store) => runtime.block_on(sync_once_with_store(
                     &database,
                     &source_path,
                     backend,
-                    store,
+                    store.as_ref(),
+                    rebuild_requested,
                 )),
-                None => match runtime.block_on(PgShadowStore::connect(
-                    &config.connection_string,
-                    &config.instance_id,
-                )) {
+                None => match runtime.block_on(connect_shadow_provider(&config)) {
                     Ok(connected) => {
                         set_worker_status(&status, ShadowState::Syncing, None, None);
                         let result = runtime.block_on(sync_once_with_store(
                             &database,
                             &source_path,
                             backend,
-                            &connected,
+                            connected.as_ref(),
+                            rebuild_requested,
                         ));
                         store = Some(connected);
                         result
@@ -572,11 +781,13 @@ pub(crate) fn spawn_background_worker(
             };
             let retrying = match result {
                 Ok(cursor) => {
+                    rebuild_requested = false;
                     retry_delay_ms = poll_interval_ms;
                     set_worker_status(&status, ShadowState::Ready, Some(cursor), None);
                     false
                 },
                 Err(WorkerError::RebuildRequired) => {
+                    rebuild_requested = true;
                     set_worker_status(
                         &status,
                         ShadowState::RebuildRequired,
@@ -633,41 +844,80 @@ async fn sync_once_with_store(
     database: &Database,
     source_path: &Path,
     backend: PersistentBackend,
-    store: &PgShadowStore,
+    store: &dyn ShadowProvider,
+    force_bootstrap: bool,
 ) -> Result<u64, WorkerError> {
     let remote = store.status().await.map_err(|_| WorkerError::Retryable)?;
     let mut generation_id = remote.generation_id;
     let mut cursor = remote.cursor;
-    let is_bootstrap = generation_id.is_none()
+    let is_bootstrap = force_bootstrap
+        || generation_id.is_none()
         || database
             .shadow_generation_required()
-            .map_err(|_| WorkerError::Fatal)?;
+            .map_err(|_| WorkerError::Retryable)?;
     if is_bootstrap {
         let checkpoint_path = checkpoint_path(source_path);
-        if checkpoint_path.exists() {
-            std::fs::remove_dir_all(&checkpoint_path).map_err(|_| WorkerError::Fatal)?;
-        }
-        let checkpoint_cursor = create_shadow_checkpoint(database, source_path, &checkpoint_path)
-            .map_err(|_| WorkerError::Fatal)?;
+        let db = database.clone();
+        let src = source_path.to_path_buf();
+        let cp_path = checkpoint_path.clone();
+        let checkpoint_cursor = tokio::task::spawn_blocking(move || {
+            if cp_path.exists() {
+                std::fs::remove_dir_all(&cp_path)
+                    .map_err(|error| crate::ThingdError::Storage(error.to_string()))?;
+            }
+            create_shadow_checkpoint(&db, &src, &cp_path)
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error, "shadow checkpoint task failed");
+            WorkerError::Retryable
+        })?
+        .map_err(|error| {
+            tracing::warn!(error = %error, "shadow checkpoint creation failed");
+            WorkerError::Retryable
+        })?;
         let staged = store
             .stage_checkpoint(&checkpoint_path, backend, checkpoint_cursor)
             .await;
-        let _ = std::fs::remove_dir_all(&checkpoint_path);
+        let cp_cleanup = checkpoint_path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&cp_cleanup)).await;
         let staged = staged.map_err(|_| WorkerError::Retryable)?;
         generation_id = Some(staged);
         cursor = checkpoint_cursor;
     }
     let generation_id = generation_id.ok_or(WorkerError::Fatal)?;
     loop {
-        let page = database
-            .read_shadow_journal(cursor, JOURNAL_PAGE_ENTRIES, JOURNAL_PAGE_BYTES)
-            .map_err(|error| {
-                if error.to_string().contains("fresh snapshot") {
+        let page = match database.read_shadow_journal(
+            cursor,
+            JOURNAL_PAGE_ENTRIES,
+            JOURNAL_PAGE_BYTES,
+        ) {
+            Ok(page) => page,
+            Err(error) if error.to_string().contains("exceeds page byte limit") => database
+                .read_shadow_journal(cursor, 1, usize::MAX)
+                .map_err(|retry_error| {
+                    let message = retry_error.to_string();
+                    tracing::warn!(error = %message, "failed to read oversized shadow journal entry");
+                    if message.contains("fresh snapshot")
+                        || message.contains("older than the acknowledged position")
+                    {
+                        WorkerError::RebuildRequired
+                    } else {
+                        WorkerError::Fatal
+                    }
+                })?,
+            Err(error) => {
+                let message = error.to_string();
+                tracing::warn!(error = %message, "failed to read shadow journal");
+                return Err(if message.contains("fresh snapshot")
+                    || message.contains("older than the acknowledged position")
+                {
                     WorkerError::RebuildRequired
                 } else {
                     WorkerError::Fatal
-                }
-            })?;
+                });
+            },
+        };
         if page.entries.is_empty() {
             break;
         }
@@ -796,7 +1046,8 @@ fn validate_relative_path(relative: &str) -> ThingdResult<()> {
     Ok(())
 }
 
-fn storage_error<E>(_: E) -> ThingdError {
+fn storage_error<E: std::fmt::Display>(error: E) -> ThingdError {
+    tracing::warn!(error = %error, "shadow PostgreSQL operation failed");
     ThingdError::Storage("Shadow PostgreSQL operation failed".to_string())
 }
 
@@ -806,8 +1057,12 @@ fn nonnegative_cursor(value: i64) -> ThingdResult<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PgShadowStore, sync_once_with_store};
+    use super::{
+        PgShadowStore, ShadowProvider, ShadowProviderCapabilities, sync_once_with_store,
+        validate_shadow_provider_capabilities,
+    };
     use crate::PersistentBackend;
+    use crate::persistent::{ShadowConfig, ShadowProviderKind};
     use crate::storage_backend::{
         Database, KeyspaceCreateOptions, ShadowJournalEntry, ShadowJournalOperation, StorageBackend,
     };
@@ -826,6 +1081,41 @@ mod tests {
             .port(port)
             .username(&user)
             .database(&db_name)
+    }
+
+    #[test]
+    fn shadow_provider_conformance_requires_recovery_capabilities() {
+        let complete = ShadowProviderCapabilities {
+            staged_generations: true,
+            ordered_journal: true,
+            checksum_verified_restore: true,
+        };
+        assert!(validate_shadow_provider_capabilities(complete).is_ok());
+
+        for incomplete in [
+            ShadowProviderCapabilities {
+                staged_generations: false,
+                ..complete
+            },
+            ShadowProviderCapabilities {
+                ordered_journal: false,
+                ..complete
+            },
+            ShadowProviderCapabilities {
+                checksum_verified_restore: false,
+                ..complete
+            },
+        ] {
+            assert!(validate_shadow_provider_capabilities(incomplete).is_err());
+        }
+    }
+
+    #[test]
+    fn shadow_provider_factory_accepts_registered_provider_and_rejects_unknown_names() {
+        let config =
+            ShadowConfig::from_provider("postgres", "postgresql://secret", "app-a").unwrap();
+        assert_eq!(config.provider, ShadowProviderKind::Postgres);
+        assert!(ShadowConfig::from_provider("mysql", "mysql://secret", "app-a").is_err());
     }
 
     #[test]
@@ -862,6 +1152,7 @@ mod tests {
             let store = PgShadowStore::from_pool(pool.clone(), &instance_id)
                 .await
                 .unwrap();
+            assert!(validate_shadow_provider_capabilities(store.capabilities()).is_ok());
             let generation = store
                 .stage_checkpoint(&checkpoint_path, PersistentBackend::ThingDb, checkpoint_cursor)
                 .await
@@ -1028,18 +1319,30 @@ mod tests {
                 .unwrap();
             let store = PgShadowStore::from_pool(pool, &instance_id).await.unwrap();
             assert_eq!(
-                sync_once_with_store(&source, &source_path, PersistentBackend::ThingDb, &store,)
-                    .await
-                    .unwrap(),
+                sync_once_with_store(
+                    &source,
+                    &source_path,
+                    PersistentBackend::ThingDb,
+                    &store,
+                    false
+                )
+                .await
+                .unwrap(),
                 1
             );
             objects
                 .insert(b"after-bootstrap", b"journal-value")
                 .unwrap();
             assert_eq!(
-                sync_once_with_store(&source, &source_path, PersistentBackend::ThingDb, &store,)
-                    .await
-                    .unwrap(),
+                sync_once_with_store(
+                    &source,
+                    &source_path,
+                    PersistentBackend::ThingDb,
+                    &store,
+                    false
+                )
+                .await
+                .unwrap(),
                 2
             );
             assert_eq!(

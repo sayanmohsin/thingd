@@ -165,10 +165,10 @@ impl ShadowJournalEntry {
         for operation in &self.operations {
             let keyspace_len = u16::try_from(operation.keyspace.len())
                 .map_err(|_| Error("shadow keyspace name is too long".to_string()))?;
-            u32::try_from(operation.key.len())
+            let key_len = u32::try_from(operation.key.len())
                 .map_err(|_| Error("shadow key is too long".to_string()))?;
             length = length
-                .checked_add(2 + u64::from(keyspace_len) + 4 + 1)
+                .checked_add(2 + u64::from(keyspace_len) + 4 + u64::from(key_len) + 1)
                 .ok_or_else(|| Error("shadow journal size overflow".to_string()))?;
             if let Some(value) = operation.value.as_ref() {
                 let value_len = u64::try_from(value.len())
@@ -507,11 +507,11 @@ impl Database {
         if max_entries == 0 || max_entries > 1_024 || max_bytes == 0 {
             return Err(Error("invalid shadow journal page bounds".to_string()));
         }
+        let guard = self
+            .shadow
+            .lock()
+            .map_err(|_| Error("shadow journal lock poisoned".to_string()))?;
         let (head, acknowledged) = {
-            let guard = self
-                .shadow
-                .lock()
-                .map_err(|_| Error("shadow journal lock poisoned".to_string()))?;
             let state = guard
                 .as_ref()
                 .ok_or_else(|| Error("shadow journal is not enabled".to_string()))?;
@@ -523,9 +523,7 @@ impl Database {
                     "shadow journal requires a fresh snapshot".to_string(),
                 ));
             }
-            let position = (state.sequence, state.acknowledged);
-            drop(guard);
-            position
+            (state.sequence, state.acknowledged)
         };
         if after < acknowledged {
             return Err(Error(
@@ -747,7 +745,10 @@ impl Database {
                 writes.delete_cf(cf, SHADOW_GENERATION_REQUIRED_KEY);
                 let mut options = WriteOptions::default();
                 options.set_sync(true);
-                db.write_opt(writes, &options).map_err(Error::from)?;
+                if let Err(error) = db.write_opt(writes, &options) {
+                    state.faulted = true;
+                    return Err(Error::from(error));
+                }
             },
             Backend::ThingDb(db) => {
                 let thingdb = journal
@@ -835,7 +836,10 @@ impl Database {
                 writes.put_cf(cf, SHADOW_GENERATION_REQUIRED_KEY, b"1");
                 let mut options = WriteOptions::default();
                 options.set_sync(true);
-                db.write_opt(writes, &options).map_err(Error::from)?;
+                if let Err(error) = db.write_opt(writes, &options) {
+                    state.faulted = true;
+                    return Err(Error::from(error));
+                }
             },
             Backend::ThingDb(db) => {
                 let thingdb = journal
@@ -864,7 +868,10 @@ impl Database {
                         b"1".to_vec(),
                     )
                     .commit()
-                    .map_err(|error| Error(error.to_string()))?;
+                    .map_err(|error| {
+                        state.faulted = true;
+                        Error(error.to_string())
+                    })?;
             },
         }
         state.acknowledged = state.sequence;
@@ -886,15 +893,6 @@ impl Database {
         {
             if capture_guard.as_ref().is_some_and(|state| state.faulted) {
                 return Err(Error("shadow journal requires recovery".to_string()));
-            }
-            if capture_guard
-                .as_ref()
-                .is_some_and(|state| state.rebuild_required)
-            {
-                let state = capture_guard
-                    .as_mut()
-                    .ok_or_else(|| Error("shadow journal is not enabled".to_string()))?;
-                self.reset_shadow_journal_for_checkpoint(state)?;
             }
         }
 
@@ -921,6 +919,17 @@ impl Database {
                     ));
                 }
             },
+        }
+
+        #[cfg(feature = "shadow-journal")]
+        if capture_guard
+            .as_ref()
+            .is_some_and(|state| state.rebuild_required)
+        {
+            let state = capture_guard
+                .as_mut()
+                .ok_or_else(|| Error("shadow journal is not enabled".to_string()))?;
+            self.reset_shadow_journal_for_checkpoint(state)?;
         }
 
         #[cfg(feature = "shadow-journal")]
@@ -1932,7 +1941,7 @@ impl Iterator for Iter {
     }
 }
 
-#[cfg(feature = "rocksdb-backend")]
+#[cfg(feature = "shadow-journal")]
 fn copy_checkpoint_directory(source: &Path, destination: &Path) -> Result<(), Error> {
     if !source.is_dir() {
         return Err(Error(format!(
@@ -1949,7 +1958,8 @@ fn copy_checkpoint_directory(source: &Path, destination: &Path) -> Result<(), Er
     std::fs::create_dir_all(destination).map_err(|error| Error(error.to_string()))?;
     for entry in std::fs::read_dir(source).map_err(|error| Error(error.to_string()))? {
         let entry = entry.map_err(|error| Error(error.to_string()))?;
-        if entry.file_name() == "LOCK" {
+        let name = entry.file_name();
+        if name == "LOCK" || name == "lock" || name == "search" {
             continue;
         }
         let source_path = entry.path();

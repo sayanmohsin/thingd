@@ -152,10 +152,8 @@ impl Drop for PersistentEngine {
     fn drop(&mut self) {
         #[cfg(feature = "shadow-postgres")]
         {
-            self.shadow_worker_stop.store(true, Ordering::Relaxed);
-            if let Some(worker) = self.shadow_worker.take()
-                && worker.is_finished()
-            {
+            self.shadow_worker_stop.store(true, Ordering::Release);
+            if let Some(worker) = self.shadow_worker.take() {
                 let _ = worker.join();
             }
         }
@@ -833,20 +831,22 @@ pub struct PersistentOpenOptions {
     pub search_commit_batch_size: usize,
     /// Maximum distinct document keys retained by the asynchronous search queue.
     pub search_queue_max_keys: usize,
-    /// Optional PostgreSQL shadow in background mode.
+    /// Optional database shadow in background mode.
     #[cfg(feature = "shadow-postgres")]
     pub shadow: Option<ShadowConfig>,
 }
 
-/// PostgreSQL settings for Thingd's background shadow worker.
+/// Provider settings for Thingd's background shadow worker.
 ///
 /// The connection string contains credentials. Keep it in a secret store and
 /// never print or serialize this value.
 #[cfg(feature = "shadow-postgres")]
 #[derive(Clone)]
 pub struct ShadowConfig {
+    /// Provider selected by the stable shadow configuration contract.
+    pub provider: ShadowProviderKind,
     pub(crate) connection_string: String,
-    /// Stable identifier for this Thingd database in the PostgreSQL shadow.
+    /// Stable identifier for this Thingd database at the selected provider.
     pub instance_id: String,
     /// Delay between worker polls when the journal is caught up.
     pub poll_interval_ms: u64,
@@ -854,15 +854,52 @@ pub struct ShadowConfig {
     pub max_backlog_bytes: u64,
 }
 
+/// External database adapter selected for a shadow destination.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ShadowProviderKind {
+    /// PostgreSQL shadow storage.
+    Postgres,
+}
+
+#[cfg(feature = "shadow-postgres")]
+impl ShadowProviderKind {
+    /// Return the stable configuration spelling for this provider.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
 #[cfg(feature = "shadow-postgres")]
 impl ShadowConfig {
     /// Configure a PostgreSQL shadow for a persistent Thingd database.
     pub fn postgres(connection_string: impl Into<String>, instance_id: impl Into<String>) -> Self {
         Self {
+            provider: ShadowProviderKind::Postgres,
             connection_string: connection_string.into(),
             instance_id: instance_id.into(),
             poll_interval_ms: 200,
             max_backlog_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Configure a provider by its stable SDK and configuration name.
+    ///
+    /// New providers are registered here and implement the shadow provider
+    /// contract without changing the common worker or SDK options.
+    pub fn from_provider(
+        provider: &str,
+        connection_string: impl Into<String>,
+        instance_id: impl Into<String>,
+    ) -> ThingdResult<Self> {
+        match provider {
+            "postgres" => Ok(Self::postgres(connection_string, instance_id)),
+            _ => Err(ThingdError::InvalidInput(format!(
+                "unsupported shadow provider: {provider}"
+            ))),
         }
     }
 
@@ -873,7 +910,7 @@ impl ShadowConfig {
         self
     }
 
-    /// Set the maximum local backlog retained while PostgreSQL is unavailable.
+    /// Set the maximum local backlog retained while the provider is unavailable.
     #[must_use]
     pub fn with_max_backlog_bytes(mut self, max_backlog_bytes: u64) -> Self {
         self.max_backlog_bytes = max_backlog_bytes.max(1);
@@ -888,13 +925,13 @@ impl ShadowConfig {
 pub enum ShadowState {
     /// No shadow was configured.
     Disabled,
-    /// The worker is starting or connecting to PostgreSQL.
+    /// The worker is starting or connecting to the provider.
     Starting,
     /// The worker is transferring a checkpoint or catching up its journal.
     Syncing,
-    /// PostgreSQL has committed the latest local journal cursor observed.
+    /// The provider has committed the latest local journal cursor observed.
     Ready,
-    /// PostgreSQL is unavailable or a retryable operation failed.
+    /// The provider is unavailable or a retryable operation failed.
     Degraded,
     /// Local journal capacity was exceeded and a fresh generation is needed.
     RebuildRequired,
@@ -907,14 +944,14 @@ pub enum ShadowState {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShadowStatus {
-    /// PostgreSQL identity used by this local database.
+    /// Provider identity used by this local database.
     pub instance_id: Option<String>,
     /// Current worker state.
     pub state: ShadowState,
-    /// Last cursor the worker knows PostgreSQL committed.
+    /// Last cursor the worker knows the provider committed.
     #[serde(serialize_with = "serialize_shadow_cursor")]
     pub committed_cursor: Option<u64>,
-    /// True when the local journal is ahead of PostgreSQL or the worker is not ready.
+    /// True when the local journal is ahead of the provider or the worker is not ready.
     pub unsynced_tail_at_risk: bool,
     /// A sanitized error summary. It never contains the connection string.
     pub last_error: Option<String>,
@@ -1275,6 +1312,31 @@ impl PersistentEngine {
     /// Restore an active PostgreSQL shadow into a new local directory and
     /// verify that the recovered store can be opened by this engine.
     #[cfg(feature = "shadow-postgres")]
+    pub fn restore_shadow_from_provider(
+        provider: &str,
+        connection_string: &str,
+        instance_id: &str,
+        destination: impl AsRef<Path>,
+        backend: PersistentBackend,
+        encryption: Option<EncryptionConfig>,
+    ) -> ThingdResult<u64> {
+        match provider {
+            "postgres" => Self::restore_shadow_from_postgres(
+                connection_string,
+                instance_id,
+                destination,
+                backend,
+                encryption,
+            ),
+            _ => Err(ThingdError::InvalidInput(format!(
+                "unsupported shadow provider: {provider}"
+            ))),
+        }
+    }
+
+    /// Restore an active PostgreSQL shadow into a new local directory and
+    /// verify that the recovered store can be opened by this engine.
+    #[cfg(feature = "shadow-postgres")]
     pub fn restore_shadow_from_postgres(
         connection_string: &str,
         instance_id: &str,
@@ -1288,16 +1350,27 @@ impl PersistentEngine {
                 "restore destination already exists".to_string(),
             ));
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| ThingdError::Storage("failed to start shadow restore".to_string()))?;
-        let restored_cursor = runtime.block_on(async {
-            let store =
-                crate::shadow_postgres::PgShadowStore::connect(connection_string, instance_id)
-                    .await?;
-            store.restore_active(destination, backend).await
-        });
+        let run_restore = || -> ThingdResult<u64> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| ThingdError::Storage("failed to start shadow restore".to_string()))?;
+            runtime.block_on(async {
+                let config = ShadowConfig::postgres(connection_string, instance_id);
+                let store = crate::shadow_postgres::connect_shadow_provider(&config).await?;
+                store.restore_active(destination, backend).await
+            })
+        };
+        let restored_cursor = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(run_restore)
+                    .join()
+                    .map_err(|_| ThingdError::Storage("shadow restore thread panicked".to_string()))
+            })?
+        } else {
+            run_restore()
+        };
         let restored_cursor = match restored_cursor {
             Ok(cursor) => cursor,
             Err(error) => {
