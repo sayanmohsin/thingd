@@ -212,6 +212,18 @@ export type ListEventsOptions = {
   since?: string;
 };
 
+export type ListEventsPageOptions = {
+  cursor?: string;
+  limit?: number;
+  since?: string;
+};
+
+export type EventPage<T = StoredMemoryEvent> = {
+  events: T[];
+  nextCursor?: string;
+  hasMore: boolean;
+};
+
 // ── Queues ───────────────────────────────────────────
 
 export type QueueJobPayload = Record<string, unknown>;

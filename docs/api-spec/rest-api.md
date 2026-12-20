@@ -737,6 +737,30 @@ curl "http://localhost:8757/v1/events?stream=audit&limit=10"
 }
 ```
 
+### `GET /v1/events/page` — Page newest events
+
+Read one bounded newest-first page from a single stream. The first request
+captures a high-water sequence. Later appends are excluded from that traversal
+and appear when a new traversal starts. The cursor is opaque and scoped to the
+stream and optional `since` filter.
+
+| Param | Description |
+|-------|-------------|
+| `stream` | Required stream name |
+| `cursor` | Opaque continuation cursor from the previous page |
+| `limit` | Maximum page size (default 100, maximum 1,000) |
+| `since` | Optional ISO 8601 timestamp lower bound; keep unchanged while paging |
+
+```bash
+curl "http://localhost:8757/v1/events/page?stream=audit&limit=10"
+```
+
+The `data` object contains `events` in descending sequence order, `hasMore`,
+and `nextCursor` when another page is available. Exact totals are not computed.
+Persistent storage bounds sequence probes per request; if retention has left a
+large gap, a page may contain no events while `hasMore` is true. Continue with
+`nextCursor` until `hasMore` is false.
+
 ---
 
 ## Queues

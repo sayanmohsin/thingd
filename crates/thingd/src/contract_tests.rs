@@ -334,6 +334,63 @@ pub fn test_contract_event_idempotency(engine: &mut impl ThingStore) {
     assert_eq!(e5.sequence, 4);
 }
 
+/// Verify newest-first event paging remains stable when a stream is appended.
+pub fn test_contract_event_pages(engine: &mut impl ThingStore) {
+    let stream = "event-page-contract";
+    for index in 0..4 {
+        engine
+            .append_event(MemoryEvent::new(
+                stream,
+                "created",
+                format!(r#"{{"index":{index}}}"#),
+            ))
+            .unwrap();
+    }
+    let first = engine
+        .list_events_page(
+            stream,
+            crate::ListEventsPageOptions {
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        first
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        vec![4, 3]
+    );
+    assert!(first.has_more);
+    let cursor = first.next_cursor.expect("continuation cursor");
+
+    engine
+        .append_event(MemoryEvent::new(stream, "created", r#"{"index":4}"#))
+        .unwrap();
+    let second = engine
+        .list_events_page(
+            stream,
+            crate::ListEventsPageOptions {
+                cursor: Some(cursor),
+                limit: Some(2),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        second
+            .events
+            .iter()
+            .map(|event| event.sequence)
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
+    assert!(!second.has_more);
+    assert!(second.next_cursor.is_none());
+}
+
 /// Run a deterministic cross-adapter scenario and return a logical digest.
 ///
 /// Timestamps and backend-specific search scores are intentionally excluded so

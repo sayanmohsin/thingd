@@ -201,6 +201,18 @@ export type ListEventsOptions = {
   since?: string;
 };
 
+export type ListEventsPageOptions = {
+  cursor?: string;
+  limit?: number;
+  since?: string;
+};
+
+export type EventPage<T = StoredMemoryEvent> = {
+  events: T[];
+  nextCursor?: string;
+  hasMore: boolean;
+};
+
 export type SortDirection = "asc" | "desc";
 
 export type SortBy = {
@@ -432,6 +444,10 @@ export interface ThingDConnection {
   readonly events: {
     append(stream: string, event: MemoryEvent): Promise<StoredMemoryEvent>;
     list<T = StoredMemoryEvent>(stream?: string, options?: ListEventsOptions): Promise<T[]>;
+    listPage<T = StoredMemoryEvent>(
+      stream: string,
+      options?: ListEventsPageOptions
+    ): Promise<EventPage<T>>;
   };
   queue(name: string): MemoryQueue;
   close(): Promise<void>;
@@ -530,6 +546,10 @@ export interface ThingStore {
   ): Promise<T[]>;
   appendEvent(stream: string, event: MemoryEvent): Promise<StoredMemoryEvent>;
   listEvents<T = StoredMemoryEvent>(stream?: string, options?: ListEventsOptions): Promise<T[]>;
+  listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>>;
   pushJob(queue: string, payload: QueueJobPayload, options?: QueueJobOptions): Promise<QueueJob>;
   claimJob(queue: string, options?: QueueClaimOptions): Promise<QueueJob | null>;
   claimJobs(queue: string, limit: number, options?: QueueClaimOptions): Promise<QueueJob[]>;

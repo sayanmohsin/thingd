@@ -74,6 +74,7 @@ pub fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         // Events
         .route("/v1/events/{stream}", post(rest::append_event))
         .route("/v1/events", get(rest::list_events))
+        .route("/v1/events/page", get(rest::list_events_page))
         // Provider-neutral Thingd-to-Thingd synchronization
         .route("/v1/replication/events", get(rest::replication_events))
         .route("/v1/replication/apply", post(rest::replication_apply))

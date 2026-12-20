@@ -11,7 +11,9 @@ import type {
   ConnectorSchema,
   ConnectorSyncOptions,
   ConnectorSyncResult,
+  EventPage,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   LocalThingDConnection,
   MemoryEvent,
@@ -228,6 +230,10 @@ export class ThingD implements LocalThingDConnection {
     },
     list: <T = StoredMemoryEvent>(stream?: string, options?: ListEventsOptions): Promise<T[]> =>
       this.store.listEvents<T>(stream, options),
+    listPage: <T = StoredMemoryEvent>(
+      stream: string,
+      options?: ListEventsPageOptions
+    ): Promise<EventPage<T>> => this.store.listEventsPage<T>(stream, options),
   };
 
   queue(name: string): MemoryQueue {

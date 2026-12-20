@@ -44,6 +44,7 @@ export class NativeThingStore {
   deleteObject(collection: string, id: string): boolean;
   appendEventJson(stream: string, body: string): string;
   listEventsJson(stream?: string, fromSequence?: number, limit?: number, since?: string): string;
+  listEventsPageJson(stream: string, cursor?: string, limit?: number, since?: string): string;
   pushJobJson(
     queue: string,
     id: string,

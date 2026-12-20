@@ -31,10 +31,10 @@ use std::collections::BinaryHeap;
 use crate::encryption::{EncryptionConfig, StorageCodec, StorageCrypto, make_codec};
 use crate::error::ThingdResult;
 use crate::model::{
-    AggregateFunction, AggregateGroupResult, AggregateOptions, AggregateResult, IndexDefinition,
-    LinkDirection, LinkQueryOptions, ListEventsOptions, ListObjectsOptions, MigrationRecord,
-    ObjectKey, PutObjectOptions, SchemaOptions, SearchOptions, SortDirection, StoredSchema,
-    TimeBucket, TimeSeriesBucket, TimeSeriesOptions, TimeSeriesResult,
+    AggregateFunction, AggregateGroupResult, AggregateOptions, AggregateResult, EventPage,
+    IndexDefinition, LinkDirection, LinkQueryOptions, ListEventsOptions, ListEventsPageOptions,
+    ListObjectsOptions, MigrationRecord, ObjectKey, PutObjectOptions, SchemaOptions, SearchOptions,
+    SortDirection, StoredSchema, TimeBucket, TimeSeriesBucket, TimeSeriesOptions, TimeSeriesResult,
 };
 use crate::replication::{REPLICATION_STATE_COLLECTION, REPLICATION_STREAM};
 use crate::storage_backend::{
@@ -45,6 +45,7 @@ use crate::store::{
     AggregateStore, EventLog, LinkStore, MAX_QUEUE_BATCH_ITEMS, ObjectStore, QueueStore,
     RetentionOptions, RetentionReport, Searcher, StorageMaintenanceStatus,
 };
+use crate::store::{decode_event_page_cursor, encode_event_page_cursor, event_page_limit};
 use crate::{
     CollectionSchema, FieldSchema, Link, MemoryEvent, MemoryObject, QueueClaimOptions, QueueJob,
     QueueJobStatus, QueueNackOptions, SearchHit, ThingdError, VectorSearchHit, VectorSearchOptions,
@@ -58,6 +59,13 @@ enum QueueClaimMode {
 }
 
 type QueueReadyCursor = Option<(Vec<u8>, Vec<u8>)>;
+#[derive(Default)]
+struct QueryIndexValues {
+    collection_size: usize,
+    by_value: HashMap<String, Vec<ObjectKey>>,
+}
+
+type QueryIndexCache = HashMap<(String, String), QueryIndexValues>;
 
 /// Persistent storage engine implementing all 6 storage traits.
 ///
@@ -94,6 +102,7 @@ pub struct PersistentEngine {
     index_definitions: Vec<IndexDefinition>,
     unique_index_values: HashMap<(String, String, String), ObjectKey>,
     unique_index_cache_complete: bool,
+    query_index_cache: Mutex<QueryIndexCache>,
     #[cfg(feature = "search")]
     search_index: Option<tantivy::Index>,
     #[cfg(feature = "search")]
@@ -1497,6 +1506,7 @@ impl PersistentEngine {
             index_definitions: Vec::new(),
             unique_index_values,
             unique_index_cache_complete,
+            query_index_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "search")]
             search_index,
             #[cfg(feature = "search")]
@@ -2834,6 +2844,84 @@ impl PersistentEngine {
         Ok(())
     }
 
+    fn invalidate_query_index_cache(&self) -> ThingdResult<()> {
+        self.query_index_cache
+            .lock()
+            .map_err(|_| ThingdError::Storage("object query index cache lock poisoned".into()))?
+            .clear();
+        Ok(())
+    }
+
+    fn indexed_equality_candidates(
+        &self,
+        collection: &str,
+        filters: &[(String, Value)],
+    ) -> ThingdResult<Option<Vec<MemoryObject>>> {
+        let Some((field, expected)) = filters.iter().find(|(field, expected)| {
+            !matches!(expected, Value::Object(operators) if operators.keys().any(|operator| {
+                matches!(operator.as_str(), "$gt" | "$gte" | "$lt" | "$lte" | "$ne" | "$in" | "$like")
+            })) && self.index_definitions.iter().any(|index| {
+                index.collection == collection && index.field == *field
+            })
+        }) else {
+            return Ok(None);
+        };
+        let expected_key = serde_json::to_string(expected)
+            .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        let cache_key = (collection.to_string(), field.clone());
+        let mut cache = self
+            .query_index_cache
+            .lock()
+            .map_err(|_| ThingdError::Storage("object query index cache lock poisoned".into()))?;
+        if !cache.contains_key(&cache_key) {
+            let mut values = QueryIndexValues::default();
+            let prefix = self.make_object_prefix(collection);
+            for entry in self.objects.prefix(&prefix) {
+                let (_, data) = guard_data(entry)?;
+                let object: MemoryObject = self.deserialize(&data)?;
+                values.collection_size += 1;
+                let Ok(body) = serde_json::from_str::<Value>(&object.body) else {
+                    continue;
+                };
+                let Some(value) = body.get(field) else {
+                    continue;
+                };
+                let value_key = serde_json::to_string(value)
+                    .map_err(|error| ThingdError::Storage(error.to_string()))?;
+                values
+                    .by_value
+                    .entry(value_key)
+                    .or_default()
+                    .push(object.key);
+            }
+            cache.insert(cache_key.clone(), values);
+        }
+        let Some(index) = cache.get(&cache_key) else {
+            return Ok(Some(Vec::new()));
+        };
+        let keys = index
+            .by_value
+            .get(&expected_key)
+            .cloned()
+            .unwrap_or_default();
+        if keys.len().saturating_mul(2) >= index.collection_size {
+            // A broad posting set costs more to fetch than the natural prefix
+            // scan. Keep the cache warm, then let the existing bounded scan run.
+            return Ok(None);
+        }
+        drop(cache);
+
+        let mut objects = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(object) = self.get_object(&key.collection, &key.id)?
+                && matches_object_filters(&object, filters)
+            {
+                objects.push(object);
+            }
+        }
+        Ok(Some(objects))
+    }
+
     fn make_object_key(&self, collection: &str, id: &str) -> Vec<u8> {
         self.codec
             .encode_scoped_key("objects", collection.as_bytes(), id.as_bytes())
@@ -3463,6 +3551,7 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        self.invalidate_query_index_cache()?;
 
         #[cfg(feature = "search")]
         self.record_search_mutation_lazy(
@@ -3609,6 +3698,7 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        self.invalidate_query_index_cache()?;
 
         for (object, previous) in &prepared {
             #[cfg(feature = "search")]
@@ -3862,6 +3952,17 @@ impl ObjectStore for PersistentEngine {
         collections: Option<&[String]>,
         options: &ListObjectsOptions,
     ) -> ThingdResult<Vec<MemoryObject>> {
+        if options.sort_by.is_none()
+            && let Some([collection]) = collections
+            && !options.filter.is_empty()
+            && let Some(indexed) = self.indexed_equality_candidates(collection, &options.filter)?
+        {
+            let offset = usize::try_from(options.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+            let limit = options.limit.map_or(usize::MAX, |value| {
+                usize::try_from(value).unwrap_or(usize::MAX)
+            });
+            return Ok(indexed.into_iter().skip(offset).take(limit).collect());
+        }
         // Avoid materializing the whole collection when the caller requests
         // the natural key order. Sorting still requires the full candidate set.
         if options.sort_by.is_none() {
@@ -4025,6 +4126,9 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        if existed {
+            self.invalidate_query_index_cache()?;
+        }
 
         #[cfg(feature = "search")]
         self.record_search_mutation_lazy(
@@ -4068,6 +4172,7 @@ impl ObjectStore for PersistentEngine {
             batch
                 .commit()
                 .map_err(|e| ThingdError::Storage(e.to_string()))?;
+            self.invalidate_query_index_cache()?;
         }
 
         #[cfg(feature = "search")]
@@ -4152,6 +4257,7 @@ impl ObjectStore for PersistentEngine {
             self.make_index_key(&index.collection, &index.field),
             self.serialize(&index)?,
         )?;
+        self.invalidate_query_index_cache()?;
         self.refresh_unique_index_cache()?;
         Ok(())
     }
@@ -4169,6 +4275,7 @@ impl ObjectStore for PersistentEngine {
         let existed = self.indexes.get(&key)?.is_some();
         if existed {
             self.indexes.remove(key)?;
+            self.invalidate_query_index_cache()?;
             self.refresh_unique_index_cache()?;
         }
         Ok(existed)
@@ -4506,6 +4613,84 @@ impl EventLog for PersistentEngine {
         }
 
         Ok(results)
+    }
+
+    fn list_events_page(
+        &self,
+        stream: &str,
+        options: ListEventsPageOptions,
+    ) -> ThingdResult<EventPage> {
+        if stream.is_empty() {
+            return Err(ThingdError::InvalidInput(
+                "event page stream is required".to_string(),
+            ));
+        }
+        let limit = event_page_limit(options.limit);
+        let (high_water, mut sequence) = match options.cursor.as_deref() {
+            Some(cursor) => {
+                let (high_water, before_sequence) =
+                    decode_event_page_cursor(cursor, stream, options.since.as_deref())?;
+                (high_water, before_sequence.saturating_sub(1))
+            },
+            None => {
+                let high_water = self.event_seq_counters.get(stream).copied().unwrap_or(0);
+                (high_water, high_water)
+            },
+        };
+        let scan_budget = limit.saturating_mul(64).max(limit.saturating_add(1));
+        let mut scanned = 0usize;
+        let mut last_scanned = sequence;
+        let mut events = Vec::with_capacity(limit);
+        let mut has_more = false;
+
+        while sequence > 0 && scanned < scan_budget {
+            let key = self.make_event_key(stream, sequence);
+            let event = value_to_vec(self.events.get(&key)?)
+                .map(|data| self.deserialize::<MemoryEvent>(&data))
+                .transpose()?;
+            scanned += 1;
+            last_scanned = sequence;
+            sequence = sequence.saturating_sub(1);
+            let Some(event) = event else {
+                continue;
+            };
+            if options
+                .since
+                .as_ref()
+                .is_some_and(|since| event.created_at.as_str() < since.as_str())
+            {
+                continue;
+            }
+            if events.len() == limit {
+                has_more = true;
+                break;
+            }
+            events.push(event);
+        }
+        let scan_budget_hit = !has_more && sequence > 0 && scanned >= scan_budget;
+        if scan_budget_hit {
+            // Keep the walk bounded even when retention has left large sequence
+            // gaps. The cursor advances through the examined gap on the next call.
+            has_more = true;
+        }
+        let next_cursor = has_more.then(|| {
+            let before_sequence = events
+                .last()
+                .map(|event| event.sequence)
+                .unwrap_or(last_scanned);
+            encode_event_page_cursor(
+                stream,
+                options.since.as_deref(),
+                high_water,
+                before_sequence,
+            )
+        });
+        events.sort_by(|left, right| right.sequence.cmp(&left.sequence));
+        Ok(EventPage {
+            events,
+            next_cursor,
+            has_more,
+        })
     }
 
     fn delete_last_event(&mut self, stream: &str) -> ThingdResult<Option<MemoryEvent>> {
@@ -8122,6 +8307,93 @@ mod tests {
     }
 
     #[test]
+    fn persistent_declared_index_filter_cache_tracks_mutations_and_offsets() {
+        let (mut engine, _dir) = setup_thingdb();
+        engine
+            .create_index_definition(IndexDefinition {
+                collection: "indexed".into(),
+                field: "status".into(),
+                unique: false,
+            })
+            .unwrap();
+        for (id, body) in [
+            ("a", r#"{"status":"active"}"#),
+            ("b", r#"{"status":"active"}"#),
+            ("c", r#"{"status":null}"#),
+            ("d", r#"{}"#),
+        ] {
+            engine
+                .put_object(MemoryObject::new("indexed", id, body))
+                .unwrap();
+        }
+        let active = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::json!("active"))],
+            offset: Some(1),
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &active)
+                .unwrap()[0]
+                .key
+                .id,
+            "b"
+        );
+
+        engine
+            .put_object(MemoryObject::new(
+                "indexed",
+                "b",
+                r#"{"status":"inactive"}"#,
+            ))
+            .unwrap();
+        engine
+            .put_objects_batch(vec![MemoryObject::new(
+                "indexed",
+                "d",
+                r#"{"status":"active"}"#,
+            )])
+            .unwrap();
+        let active_after_update = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::json!("active"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &active_after_update)
+                .unwrap()
+                .iter()
+                .map(|object| object.key.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "d"]
+        );
+        let null_status = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::Value::Null)],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &null_status)
+                .unwrap()
+                .iter()
+                .map(|object| object.key.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        engine.delete_object("indexed", "a").unwrap();
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &active_after_update)
+                .unwrap()
+                .iter()
+                .map(|object| object.key.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d"]
+        );
+    }
+
+    #[test]
     fn thingdb_ram_object_page_only_visits_the_requested_prefix_range() {
         let mut engine = setup_thingdb_memory();
         for index in 0..1_000_u32 {
@@ -10881,6 +11153,7 @@ mod tests {
         crate::contract_tests::test_contract_schema_store(&mut engine);
         crate::contract_tests::test_contract_indexes(&mut engine);
         crate::contract_tests::test_contract_event_idempotency(&mut engine);
+        crate::contract_tests::test_contract_event_pages(&mut engine);
         crate::contract_tests::test_contract_queue_lifecycle(&mut engine);
         crate::contract_tests::test_contract_queue_batch_lifecycle(&mut engine);
         crate::contract_tests::test_contract_delayed_job(&mut engine);

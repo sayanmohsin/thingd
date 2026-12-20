@@ -1,8 +1,11 @@
+import { createEventPage } from "../stores/event-page.js";
 import type {
+  EventPage,
   Link,
   LinkDirection,
   LinkQueryOptions,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   MemoryEvent,
   MemoryObject,
@@ -163,6 +166,13 @@ export class InMemoryThingStore implements ThingStore {
     }
 
     return items as T[];
+  }
+
+  async listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>> {
+    return createEventPage(this.events.get(stream) ?? [], stream, options) as EventPage<T>;
   }
 
   async pushJob(

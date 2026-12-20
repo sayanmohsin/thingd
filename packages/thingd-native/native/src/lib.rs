@@ -17,10 +17,11 @@ use thingd::ShadowConfig;
 use thingd::{
     AggregateFunction, AggregateOptions, AggregateStore, EncryptionConfig, EventLog,
     IndexDefinition, Link, LinkDirection, LinkQueryOptions, LinkStore, ListEventsOptions,
-    ListObjectsOptions, MemoryEvent, MemoryObject, MigrationRecord, ObjectStore, PersistentBackend,
-    PersistentEngine, PersistentOpenOptions, PutObjectOptions, QueueClaimOptions, QueueJob,
-    QueueJobStatus, QueueNackOptions, QueueStore, SchemaOptions, SchemaStore, SearchOptions,
-    Searcher, StoredSchema, TimeSeriesOptions, VectorSearchOptions, VectorStore,
+    ListEventsPageOptions, ListObjectsOptions, MemoryEvent, MemoryObject, MigrationRecord,
+    ObjectStore, PersistentBackend, PersistentEngine, PersistentOpenOptions, PutObjectOptions,
+    QueueClaimOptions, QueueJob, QueueJobStatus, QueueNackOptions, QueueStore, SchemaOptions,
+    SchemaStore, SearchOptions, Searcher, StoredSchema, TimeSeriesOptions, VectorSearchOptions,
+    VectorStore,
 };
 use thingd_schema::parse as parse_schema_source;
 
@@ -448,6 +449,37 @@ impl NativeThingStore {
             .collect::<Vec<_>>();
 
         to_json(&events)
+    }
+
+    #[napi(js_name = "listEventsPageJson")]
+    pub fn list_events_page_json(
+        &self,
+        stream: String,
+        cursor: Option<String>,
+        limit: Option<i64>,
+        since: Option<String>,
+    ) -> Result<String> {
+        let store = self.lock_store()?;
+        let page = store
+            .list_events_page(
+                &stream,
+                ListEventsPageOptions {
+                    cursor,
+                    limit: limit.map(|value| value as u64),
+                    since,
+                },
+            )
+            .map_err(napi_error)?;
+        let events = page
+            .events
+            .into_iter()
+            .map(event_record)
+            .collect::<Vec<_>>();
+        to_json(&serde_json::json!({
+            "events": events,
+            "nextCursor": page.next_cursor,
+            "hasMore": page.has_more,
+        }))
     }
 
     #[napi(js_name = "pushJobJson")]

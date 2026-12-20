@@ -1,17 +1,17 @@
 # MCP Tools Reference
 
-The Node SDK/stdio MCP server exposes 51 SDK tools, including 10 SDK-level scheduler tools. The Rust sidecar exposes 41 engine tools; scheduler tools are not part of the sidecar surface.
+The Node SDK/stdio MCP server exposes 52 SDK tools, including 10 SDK-level scheduler tools. The Rust sidecar exposes 42 engine tools; scheduler tools are not part of the sidecar surface.
 
 | Runtime | Connection | MCP surface |
 | --- | --- | --- |
-| Node CLI / SDK | stdio or Streamable HTTP | 51 tools, including scheduler tools |
-| Rust sidecar | Streamable HTTP | 41 engine tools; no SDK scheduler tools |
+| Node CLI / SDK | stdio or Streamable HTTP | 52 tools, including scheduler tools |
+| Rust sidecar | Streamable HTTP | 42 engine tools; no SDK scheduler tools |
 | Thingd Cloud | Hosted MCP endpoint | See [Cloud setup](../agent-setup.md) for connection details and available access. |
 
 Choose the Node server when you need the SDK scheduler tools. For deployment
 and authentication details, see [MCP server setup](../mcp-server.md).
 
-**Tool count:** 51 Node SDK tools (36 read-only, 15 write — 4 of which are destructive); the Rust sidecar exposes 41 core tools.
+**Tool count:** 52 Node SDK tools (37 read-only, 15 write — 4 of which are destructive); the Rust sidecar exposes 42 core tools.
 
 ## Encrypted storage and MCP
 
@@ -216,6 +216,22 @@ List events from a stream, optionally filtered by stream name, starting from a s
 ```
 
 If `stream` is omitted, events from all streams are returned.
+
+### `thing_events_page`
+
+Read a stable newest-first page from one stream. The first call captures a
+high-water sequence; events appended later appear only in a new traversal.
+Pass `nextCursor` unchanged to continue.
+
+```json
+{
+  "stream": "audit",
+  "limit": 20
+}
+```
+
+The result contains `events`, `hasMore`, and `nextCursor` when another page is
+available. The cursor is scoped to the stream and `since` filter.
 
 ---
 

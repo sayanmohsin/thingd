@@ -2,7 +2,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
+  EventPage,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   MemoryEvent,
   MemoryObject,
@@ -159,6 +161,18 @@ export class CloudThingStore implements ThingStore {
       params.since = options.since;
     }
     return this.callTool("thing_events_list", params);
+  }
+
+  listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>> {
+    return this.callTool("thing_events_page", {
+      stream,
+      cursor: options?.cursor,
+      limit: options?.limit,
+      since: options?.since,
+    });
   }
 
   pushJob(

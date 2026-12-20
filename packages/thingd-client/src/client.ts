@@ -2,10 +2,12 @@ import type {
   AggregateOptions,
   AggregateResult,
   CollectionSchema,
+  EventPage,
   Link,
   LinkDirection,
   LinkQueryOptions,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   MemoryEvent,
   MemoryObject,
@@ -226,10 +228,29 @@ export class ThingdClient {
     return this.request("GET", `/events?${params}`);
   }
 
+  async listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>> {
+    const params = new URLSearchParams({ stream });
+    if (options?.cursor) {
+      params.set("cursor", options.cursor);
+    }
+    if (options?.limit) {
+      params.set("limit", String(options.limit));
+    }
+    if (options?.since) {
+      params.set("since", options.since);
+    }
+    return this.request("GET", `/events/page?${params}`);
+  }
+
   readonly events = {
     append: (stream: string, event: MemoryEvent) => this.appendEvent(stream, event),
     list: <T = StoredMemoryEvent>(stream?: string, options?: ListEventsOptions) =>
       this.listEvents<T>(stream, options),
+    listPage: <T = StoredMemoryEvent>(stream: string, options?: ListEventsPageOptions) =>
+      this.listEventsPage<T>(stream, options),
   };
 
   // ── Queues ───────────────────────────────────────────

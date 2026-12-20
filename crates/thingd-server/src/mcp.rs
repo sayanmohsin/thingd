@@ -586,19 +586,23 @@ fn handle_thing_events_append(
     }
     let r = g.append_event(memory_event)?;
     emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    let mut stored = serde_json::from_str::<Value>(&r.body)
+    Ok(json!({ "content": [{ "type": "text", "text": stored_event_json(&r).to_string() }] }))
+}
+
+fn stored_event_json(event: &thingd::MemoryEvent) -> Value {
+    let mut stored = serde_json::from_str::<Value>(&event.body)
         .ok()
         .and_then(|value| value.as_object().cloned())
         .unwrap_or_default();
-    stored.insert("id".into(), json!(r.sequence.to_string()));
-    stored.insert("stream".into(), json!(r.stream));
-    stored.insert("type".into(), json!(r.event_type));
-    stored.insert("sequence".into(), json!(r.sequence));
-    stored.insert("createdAt".into(), json!(r.created_at));
-    if !r.idempotency_key.is_empty() {
-        stored.insert("idempotencyKey".into(), json!(r.idempotency_key));
+    stored.insert("id".into(), json!(event.sequence.to_string()));
+    stored.insert("stream".into(), json!(event.stream));
+    stored.insert("type".into(), json!(event.event_type));
+    stored.insert("sequence".into(), json!(event.sequence));
+    stored.insert("createdAt".into(), json!(event.created_at));
+    if !event.idempotency_key.is_empty() {
+        stored.insert("idempotencyKey".into(), json!(event.idempotency_key));
     }
-    Ok(json!({ "content": [{ "type": "text", "text": Value::Object(stored).to_string() }] }))
+    Value::Object(stored)
 }
 
 fn handle_thing_events_list(
@@ -624,6 +628,44 @@ fn handle_thing_events_list(
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&events).unwrap_or_default() }] }),
     )
+}
+
+fn handle_thing_events_page(
+    state: &AppState,
+    _tool_name: &str,
+    args: &Value,
+    db_path: &str,
+) -> Result<Value, AppError> {
+    let stream = arg_str(args, "stream");
+    if stream.is_empty() {
+        return Err(AppError::bad_request(
+            "stream is required for event pagination",
+        ));
+    }
+    let engine = state.pool.get_reader(db_path);
+    let guard = engine.lock();
+    let page = guard.list_events_page(
+        &stream,
+        thingd::ListEventsPageOptions {
+            cursor: args
+                .get("cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            limit: arg_u64(args, "limit"),
+            since: args
+                .get("since")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        },
+    )?;
+    let payload = json!({
+        "events": page.events.iter().map(stored_event_json).collect::<Vec<_>>(),
+        "nextCursor": page.next_cursor,
+        "hasMore": page.has_more,
+    });
+    Ok(json!({
+        "content": [{ "type": "text", "text": payload.to_string() }]
+    }))
 }
 
 // ─── Queue tools ─────────────────────────────────────────────────
@@ -1486,7 +1528,7 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
             destructive: false,
             needs_collection: true,
         },
-        // Event tools (2)
+        // Event tools (3)
         ToolEntry {
             name: "thing_events_append",
             description: "Append an event to a stream",
@@ -1503,6 +1545,16 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
             properties: json!({ "stream": str_prop("Optional stream name (lists all if omitted)"), "fromSequence": int_prop("Starting sequence"), "limit": int_prop("Max results"), "since": str_prop("ISO 8601 timestamp to filter from (e.g. 2026-07-17T00:00:00.000Z)") }),
             required: &[],
             handler: handle_thing_events_list,
+            is_write: false,
+            destructive: false,
+            needs_collection: false,
+        },
+        ToolEntry {
+            name: "thing_events_page",
+            description: "Read a stable newest-first page from one event stream. Pass the returned cursor to continue the same traversal.",
+            properties: json!({ "stream": str_prop("Stream name"), "cursor": str_prop("Opaque cursor from the previous page"), "limit": int_prop("Maximum results (default 100, maximum 1000)"), "since": str_prop("ISO 8601 timestamp filter; keep unchanged while paging") }),
+            required: &["stream"],
+            handler: handle_thing_events_page,
             is_write: false,
             destructive: false,
             needs_collection: false,
@@ -2087,6 +2139,14 @@ mod tests {
         assert_eq!(event["type"], "created");
         assert_eq!(event["text"], "hello");
         assert!(event["sequence"].is_number());
+        let event_page = call(
+            &state,
+            "thing_events_page",
+            json!({"stream":"activity", "limit":1}),
+        )
+        .await;
+        assert_eq!(event_page["events"][0]["stream"], "activity");
+        assert_eq!(event_page["hasMore"], false);
         assert!(
             call(&state, "thing_queue_claim", json!({"queue":"empty"}))
                 .await
@@ -2123,8 +2183,8 @@ mod tests {
         let tools = result["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            41,
-            "expected 41 MCP tools, got {}",
+            42,
+            "expected 42 MCP tools, got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();

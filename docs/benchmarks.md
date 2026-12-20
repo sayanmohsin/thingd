@@ -625,6 +625,32 @@ run on the same machine, filesystem, dataset, and build before results can be
 used for promotion decisions. Generated structured output is ignored by Git
 and should be retained as a workflow artifact or private local evidence.
 
+## Persistent equality-filter profile
+
+The `list_filter_profile` example measures equality-filter reads against
+ThingDB persistent storage with 10,000 and 100,000 objects, 50-row pages, and
+offsets 0 and 50. Each case reports five cold samples and 15 warm samples. Its
+`records_examined` values are estimates derived from the fixture and execution
+path, rather than runtime counters.
+
+On the development Apple-Silicon macOS host on 2026-12-20, the 100,000-object,
+1%-selective declared-index case took about 221–223 ms cold and 1.9–2.0 ms warm
+at both offsets. The estimate fell from about 101,000 cold records (building
+the lazy cache and reading candidates) to 1,000 warm candidates. The same
+selective filter without a declared index took about 99–105 ms warm and
+examined an estimated 4,901 records at offset 0 or 9,901 at offset 50.
+
+At 50% selectivity, the declared index falls back to the natural scan; its
+first request also pays the cache-build cost. This is a local directional
+profile on one host and ThingDB backend, not a RocksDB comparison or a general
+performance claim. The lazy postings cache is process-local, rebuilt after
+object/index mutations and on first use after reopen. Run it with:
+
+```bash
+cargo run --release --no-default-features --features thingdb-backend \
+  --example list_filter_profile
+```
+
 ## Node.js SDK benchmark
 
 ```bash

@@ -1,7 +1,7 @@
 {
   "generatedFrom": ["packages/thingd/src/mcp/tools.ts", "crates/thingd-server/src/mcp.rs"],
-  "sdkToolCount": 51,
-  "sidecarToolCount": 41,
+  "sdkToolCount": 52,
+  "sidecarToolCount": 42,
   "schedulerToolCount": 10,
   "sdkTools": [
     "thing_aggregate",
@@ -15,6 +15,7 @@
     "thing_delete_index",
     "thing_events_append",
     "thing_events_list",
+    "thing_events_page",
     "thing_get",
     "thing_link_count",
     "thing_link_create",
@@ -68,6 +69,7 @@
     "thing_delete_index",
     "thing_events_append",
     "thing_events_list",
+    "thing_events_page",
     "thing_get",
     "thing_link_count",
     "thing_link_create",

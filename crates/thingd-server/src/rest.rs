@@ -908,6 +908,52 @@ pub async fn list_events(
     ok(items)
 }
 
+pub async fn list_events_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<Value>,
+) -> Result<Json<Value>, AppError> {
+    let stream = params
+        .get("stream")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError::bad_request("stream is required for event pagination"))?;
+    let options = ListEventsPageOptions {
+        cursor: params
+            .get("cursor")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        limit: query_u64(&params, "limit"),
+        since: params
+            .get("since")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    };
+    let engine = get_engine(&state, &headers)?;
+    let guard = engine.lock();
+    let page = guard.list_events_page(stream, options)?;
+    ok(json!({
+        "events": page.events.iter().map(stored_event_json).collect::<Vec<_>>(),
+        "nextCursor": page.next_cursor,
+        "hasMore": page.has_more,
+    }))
+}
+
+fn stored_event_json(event: &thingd::MemoryEvent) -> Value {
+    let mut stored = serde_json::from_str::<Value>(&event.body)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    stored.insert("id".into(), json!(event.sequence.to_string()));
+    stored.insert("stream".into(), json!(event.stream));
+    stored.insert("type".into(), json!(event.event_type));
+    stored.insert("sequence".into(), json!(event.sequence));
+    stored.insert("createdAt".into(), json!(event.created_at));
+    if !event.idempotency_key.is_empty() {
+        stored.insert("idempotencyKey".into(), json!(event.idempotency_key));
+    }
+    Value::Object(stored)
+}
+
 pub async fn replication_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -4028,6 +4074,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_list_event_pages_are_stable_across_appends() {
+        let (state, config) = test_state_and_config();
+        let app = crate::server::build_router(state, &config);
+        for index in 0..3 {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/events/page-test")
+                        .header("content-type", "application/json")
+                        .body(Body::from(format!(
+                            r#"{{"type":"event-{index}","text":"hello-{index}"}}"#
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        async fn get(app: axum::Router, uri: &str) -> Value {
+            let response = app
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap()
+        }
+        let first = get(app.clone(), "/v1/events/page?stream=page-test&limit=2").await;
+        assert_eq!(first["data"]["events"][0]["sequence"], 3);
+        assert_eq!(first["data"]["events"][0]["text"], "hello-2");
+        assert_eq!(first["data"]["events"][1]["sequence"], 2);
+        assert_eq!(first["data"]["events"][1]["text"], "hello-1");
+        assert_eq!(first["data"]["hasMore"], true);
+        let cursor = first["data"]["nextCursor"].as_str().unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/events/page-test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"type":"appended-later"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let second = get(
+            app,
+            &format!("/v1/events/page?stream=page-test&limit=2&cursor={cursor}"),
+        )
+        .await;
+        assert_eq!(second["data"]["events"][0]["sequence"], 1);
+        assert_eq!(second["data"]["hasMore"], false);
     }
 
     #[tokio::test]

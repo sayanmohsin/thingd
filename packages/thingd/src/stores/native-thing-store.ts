@@ -10,8 +10,10 @@ import type {
   AggregateOptions,
   AggregateResult,
   CollectionSchema,
+  EventPage,
   Link,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   MemoryEvent,
   MemoryObject,
@@ -56,6 +58,7 @@ type NativeThingStoreBinding = {
   deleteObject(collection: string, id: string): boolean;
   appendEventJson(stream: string, body: string): string;
   listEventsJson(stream?: string, fromSequence?: number, limit?: number, since?: string): string;
+  listEventsPageJson(stream: string, cursor?: string, limit?: number, since?: string): string;
   pushJobJson(
     queue: string,
     id: string,
@@ -451,6 +454,22 @@ export class NativeThingStore implements ThingStore {
     return parseJson<NativeEventRecord[]>(
       this.binding.listEventsJson(stream, options?.fromSequence, options?.limit, options?.since)
     ).map(eventFromNative) as T[];
+  }
+
+  async listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>> {
+    const page = parseJson<{
+      events: NativeEventRecord[];
+      nextCursor?: string;
+      hasMore: boolean;
+    }>(this.binding.listEventsPageJson(stream, options?.cursor, options?.limit, options?.since));
+    return {
+      events: page.events.map(eventFromNative) as T[],
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
   }
 
   async pushJob(

@@ -2,7 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use crate::model::{IndexDefinition, ListEventsOptions, ListObjectsOptions};
+use crate::model::{
+    EventPage, IndexDefinition, ListEventsOptions, ListEventsPageOptions, ListObjectsOptions,
+};
+use crate::store::{decode_event_page_cursor, encode_event_page_cursor, event_page_limit};
 use crate::{
     AggregateFunction, AggregateGroupResult, AggregateOptions, AggregateResult, CollectionSchema,
     EventLog, FieldSchema, Link, LinkDirection, LinkQueryOptions, LinkStore, MAX_QUEUE_BATCH_ITEMS,
@@ -505,6 +508,63 @@ impl EventLog for MemoryEngine {
                 .take(usize::try_from(limit).unwrap_or(usize::MAX))
                 .collect(),
             None => events,
+        })
+    }
+
+    fn list_events_page(
+        &self,
+        stream: &str,
+        options: ListEventsPageOptions,
+    ) -> ThingdResult<EventPage> {
+        if stream.is_empty() {
+            return Err(ThingdError::InvalidInput(
+                "event page stream is required".to_string(),
+            ));
+        }
+        let limit = event_page_limit(options.limit);
+        let (high_water, before_sequence) = match options.cursor.as_deref() {
+            Some(cursor) => decode_event_page_cursor(cursor, stream, options.since.as_deref())?,
+            None => (
+                self.events
+                    .iter()
+                    .filter(|event| event.stream == stream)
+                    .map(|event| event.sequence)
+                    .max()
+                    .unwrap_or_default(),
+                u64::MAX,
+            ),
+        };
+        let mut matching = self
+            .events
+            .iter()
+            .filter(|event| {
+                event.stream == stream
+                    && event.sequence <= high_water
+                    && event.sequence < before_sequence
+                    && options
+                        .since
+                        .as_ref()
+                        .is_none_or(|since| event.created_at.as_str() >= since.as_str())
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        matching.sort_by(|left, right| right.sequence.cmp(&left.sequence));
+        let has_more = matching.len() > limit;
+        matching.truncate(limit);
+        let next_cursor = has_more.then(|| {
+            encode_event_page_cursor(
+                stream,
+                options.since.as_deref(),
+                high_water,
+                matching
+                    .last()
+                    .map_or(before_sequence, |event| event.sequence),
+            )
+        });
+        Ok(EventPage {
+            events: matching,
+            next_cursor,
+            has_more,
         })
     }
 
@@ -2298,6 +2358,7 @@ mod tests {
     fn contract_event_idempotency() {
         let mut engine = MemoryEngine::new();
         crate::contract_tests::test_contract_event_idempotency(&mut engine);
+        crate::contract_tests::test_contract_event_pages(&mut engine);
     }
 
     #[test]

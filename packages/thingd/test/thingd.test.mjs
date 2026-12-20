@@ -840,6 +840,28 @@ function runThingDBehaviorSuite(label, openDb) {
     await db.close();
   });
 
+  test(`${label}: event page traversal remains stable after append`, async () => {
+    const db = await openDb();
+    for (let i = 1; i <= 3; i++) {
+      await db.events.append("page-stream", { type: "event", seq: i });
+    }
+
+    const first = await db.events.listPage("page-stream", { limit: 2 });
+    assert.deepEqual(first.events.map((event) => event.seq), [3, 2]);
+    assert.equal(first.hasMore, true);
+    assert.ok(first.nextCursor);
+
+    await db.events.append("page-stream", { type: "event", seq: 4 });
+    const second = await db.events.listPage("page-stream", {
+      cursor: first.nextCursor,
+      limit: 2,
+    });
+    assert.deepEqual(second.events.map((event) => event.seq), [1]);
+    assert.equal(second.hasMore, false);
+
+    await db.close();
+  });
+
   test(`${label}: aggregate count`, async () => {
     const db = await openDb();
 
