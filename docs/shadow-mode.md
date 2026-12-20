@@ -1,5 +1,10 @@
 # PostgreSQL Shadow Mode
 
+PostgreSQL is the only shadow provider currently implemented. The engine and
+SDK define a provider extension point for adding other databases. See the
+[Shadow Provider Guide](./shadow-provider-guide.md) for the adapter contract
+and conformance requirements.
+
 Shadow Mode keeps Thingd's local RocksDB or ThingDB database as the active
 store and asynchronously copies a recoverable physical checkpoint plus later
 committed storage changes to PostgreSQL. PostgreSQL is a recovery shadow; it is
@@ -64,7 +69,7 @@ console.log(await db.shadowStatus()); // retain instanceId for restore
 ```
 
 `shadowStatus()` returns the worker state (`starting`, `syncing`, `ready`,
-`degraded`, `rebuild_required`, or `failed`), the last PostgreSQL committed
+`degraded`, `rebuild_required`, or `failed`), the last provider committed
 cursor, an `unsyncedTailAtRisk` flag, and a sanitized error. The sidecar's authenticated
 `GET /v1/diagnostics` response includes the same `shadow` status.
 
@@ -103,6 +108,11 @@ local directory until the recovered instance has been checked.
   interfaces for application-level data changes.
 - Search indexes are derived from the recovered primary data and are rebuilt
   when the local database opens.
+- Durable application state includes objects, events, queue jobs and leases,
+  links, schema and migration metadata, index definitions, scheduler metadata,
+  and enabled vector records. Scheduler handler functions live in application
+  memory, so the application must register handlers again after restore before
+  scheduled work can run.
 
 Shadow Mode is not synchronous replication or automatic failover. Select a
 poll interval and alerting policy that match the application's recovery point

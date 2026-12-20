@@ -44,6 +44,8 @@ export type {
   ThingDOpenConfig,
   ThingDOpenOptions,
   ThingDShadowOptions,
+  ThingDShadowProvider,
+  ThingDShadowProviderOptions,
   ThingDShadowRestoreOptions,
   ThingDShadowRestoreResult,
   ThingDShadowStatus,

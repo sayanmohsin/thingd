@@ -104,7 +104,7 @@ pub use persistent::{
     QueueDiagnostics, SearchRebuildStatus, StorageValidationReport,
 };
 #[cfg(feature = "shadow-postgres")]
-pub use persistent::{ShadowConfig, ShadowState, ShadowStatus};
+pub use persistent::{ShadowConfig, ShadowProviderKind, ShadowState, ShadowStatus};
 pub use replication::{
     REPLICATION_PROVENANCE_COLLECTION, REPLICATION_QUARANTINE_COLLECTION,
     REPLICATION_STATE_COLLECTION, REPLICATION_STREAM, REPLICATION_TOMBSTONE_COLLECTION,

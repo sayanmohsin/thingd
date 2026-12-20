@@ -3,6 +3,7 @@ export class NativeThingStore {
     path: string,
     encryptionKey?: string,
     shadow?: {
+      provider: string;
       connectionString: string;
       instanceId: string;
       pollIntervalMs?: number;
@@ -10,6 +11,7 @@ export class NativeThingStore {
     }
   ): NativeThingStore;
   static restoreShadow(
+    provider: string,
     connectionString: string,
     instanceId: string,
     destination: string,

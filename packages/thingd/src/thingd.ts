@@ -47,11 +47,22 @@ export type ThingDEncryptionOptions = {
   key?: string;
 };
 
+export type ThingDShadowProviderOptions = {
+  postgres: {
+    /** PostgreSQL connection string. Treat it as a secret. */
+    connectionString: string;
+  };
+};
+
+export type ThingDShadowProvider = keyof ThingDShadowProviderOptions;
+
 export type ThingDShadowOptions = {
-  /** Shadow data in PostgreSQL. The connection string is a secret. */
-  provider: "postgres";
-  connectionString: string;
-  /** Stable identifier for this local Thingd database in PostgreSQL. */
+  [Provider in ThingDShadowProvider]: {
+    /** Selects the provider adapter used by the shadow worker. */
+    provider: Provider;
+  } & ThingDShadowProviderOptions[Provider];
+}[ThingDShadowProvider] & {
+  /** Stable identifier for this local Thingd database at the shadow provider. */
   instanceId: string;
   /** Poll interval after the worker catches up. Defaults to 200 ms. */
   pollIntervalMs?: number;
@@ -62,7 +73,7 @@ export type ThingDShadowOptions = {
 export type ThingDShadowStatus = {
   instanceId: string | null;
   state: "disabled" | "starting" | "syncing" | "ready" | "degraded" | "rebuild_required" | "failed";
-  /** Last cursor known to be committed in PostgreSQL. */
+  /** Last cursor known to be committed by the selected provider. */
   committedCursor: string | null;
   /** True when local data is ahead of PostgreSQL or the worker is degraded. */
   unsyncedTailAtRisk: boolean;
@@ -70,6 +81,7 @@ export type ThingDShadowStatus = {
 };
 
 export type ThingDShadowRestoreOptions = {
+  provider: ThingDShadowProvider;
   connectionString: string;
   instanceId: string;
   destination: string;
@@ -78,7 +90,7 @@ export type ThingDShadowRestoreOptions = {
 };
 
 export type ThingDShadowRestoreResult = {
-  /** Last cursor confirmed in PostgreSQL and restored to the destination. */
+  /** Last cursor confirmed by the selected provider and restored locally. */
   restoredCursor: string;
   /** The unsynchronized local tail may be absent from this restored copy. */
   unsyncedTailAtRisk: true;
@@ -95,7 +107,7 @@ export type ThingDOpenOptions = {
   /** Reject direct writes when this embedded client represents a replica. */
   syncRole?: "source" | "replica";
   encryption?: ThingDEncryptionOptions;
-  /** Optional PostgreSQL shadow for a durable native database. */
+  /** Optional background shadow for a durable native database. */
   shadow?: ThingDShadowOptions;
 };
 

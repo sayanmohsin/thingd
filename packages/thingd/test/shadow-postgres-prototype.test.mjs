@@ -37,7 +37,10 @@ for (const encrypted of [false, true]) {
       source = await ThingD.open({ path: join(root, "source"), driver: "native", encryption });
       await source.put("notes", { id: "one", text: "before" });
       await source.events.append("audit", { type: "created", text: "before" });
-      const job = await source.queue("jobs").push({ task: "work" });
+      const job = await source.queue("jobs").push(
+        { task: "work" },
+        { idempotencyKey: "shadow-recovery-job-v1" }
+      );
       await source.queue("leased").push({ task: "in progress" });
       const leased = await source.queue("leased").claim({ leaseMs: 3_600_000 });
       const link = await source.links.create("notes/one", "references", "audit/1");
@@ -109,6 +112,12 @@ for (const encrypted of [false, true]) {
       assert.equal((await restored.get("notes", "one"))?.text, "before");
       assert.equal((await restored.events.list("audit")).length, 1);
       assert.equal((await restored.queue("jobs").list())[0]?.id, job.id);
+      const recoveredDuplicate = await restored.queue("jobs").push(
+        { task: "recovered duplicate" },
+        { idempotencyKey: "shadow-recovery-job-v1" }
+      );
+      assert.equal(recoveredDuplicate.id, job.id);
+      assert.equal((await restored.queue("jobs").list()).length, 1);
       assert.equal((await restored.queue("leased").list())[0]?.id, leased.id);
       assert.equal((await restored.queue("leased").list())[0]?.status, "leased");
       assert.equal((await restored.links.get(link.id))?.id, link.id);
@@ -152,11 +161,36 @@ for (const encrypted of [false, true]) {
         },
       });
       await source.put("notes", { id: "restored", text: "from shadow" });
+      await source.put("notes", { id: "deleted-after-checkpoint", text: "remove me" });
+      await source.putSchemaDocument({
+        schemaJson: '{"collections":{"notes":{"type":"object"}}}',
+        hash: "schema-hash-v1",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      await source.recordMigration({
+        id: "001-initial",
+        hash: "migration-hash-v1",
+        appliedAt: "2026-01-01T00:00:01.000Z",
+      });
+      await source.createIndex("notes", "text");
       await source.events.append("audit", { type: "created", text: "shadowed" });
-      const job = await source.queue("jobs").push({ task: "work" });
+      const job = await source.queue("jobs").push(
+        { task: "work" },
+        { idempotencyKey: "shadow-recovery-job-v1" }
+      );
+      const duplicateJob = await source.queue("jobs").push(
+        { task: "duplicate" },
+        { idempotencyKey: "shadow-recovery-job-v1" }
+      );
+      assert.equal(duplicateJob.id, job.id);
       await source.queue("leased").push({ task: "in progress" });
       const leased = await source.queue("leased").claim({ leaseMs: 3_600_000 });
       const link = await source.links.create("notes/restored", "references", "audit/1");
+      await source.scheduler.schedule("shadow-recovery-schedule", {
+        expression: "0 * * * *",
+        payload: { kind: "recovery-probe" },
+        handler: async () => {},
+      });
 
       let status = await source.shadowStatus();
       const deadline = Date.now() + 15_000;
@@ -174,7 +208,7 @@ for (const encrypted of [false, true]) {
 
       const checkpointCursor = BigInt(status?.committedCursor ?? "0");
       await source.put("notes", { id: "restored", text: "after checkpoint" });
-      const catchUpDeadline = Date.now() + 15_000;
+      let catchUpDeadline = Date.now() + 15_000;
       while (
         (!status ||
           status.state !== "ready" ||
@@ -187,8 +221,25 @@ for (const encrypted of [false, true]) {
       assert.ok(BigInt(status?.committedCursor ?? "0") > checkpointCursor);
       assert.equal(status?.state, "ready");
       assert.equal(status?.unsyncedTailAtRisk, false);
+      const updateCursor = BigInt(status?.committedCursor ?? "0");
+      const deleted = await source.delete("notes", "deleted-after-checkpoint");
+      assert.equal(deleted.deleted, true);
+      assert.equal(await source.get("notes", "deleted-after-checkpoint"), null);
+      catchUpDeadline = Date.now() + 15_000;
+      while (
+        (!status ||
+          status.state !== "ready" ||
+          BigInt(status.committedCursor ?? "0") <= updateCursor) &&
+        Date.now() < catchUpDeadline
+      ) {
+        await delay(25);
+        status = await source.shadowStatus();
+      }
+      assert.ok(BigInt(status?.committedCursor ?? "0") > updateCursor);
+      assert.equal(status?.state, "ready");
 
       const recovery = await ThingD.restoreShadow({
+        provider: "postgres",
         connectionString: url.toString(),
         instanceId,
         destination: restoredPath,
@@ -203,11 +254,34 @@ for (const encrypted of [false, true]) {
         encryption,
       });
       assert.equal((await restored.get("notes", "restored"))?.text, "after checkpoint");
+      assert.equal(await restored.get("notes", "deleted-after-checkpoint"), null);
       assert.equal((await restored.events.list("audit")).length, 1);
       assert.equal((await restored.queue("jobs").list())[0]?.id, job.id);
+      const recoveredDuplicate = await restored.queue("jobs").push(
+        { task: "recovered duplicate" },
+        { idempotencyKey: "shadow-recovery-job-v1" }
+      );
+      assert.equal(recoveredDuplicate.id, job.id);
+      assert.equal((await restored.queue("jobs").list()).length, 1);
       assert.equal((await restored.queue("leased").list())[0]?.id, leased.id);
       assert.equal((await restored.queue("leased").list())[0]?.status, "leased");
       assert.equal((await restored.links.get(link.id))?.id, link.id);
+      assert.deepEqual(await restored.getSchemaDocument(), {
+        schemaJson: '{"collections":{"notes":{"type":"object"}}}',
+        hash: "schema-hash-v1",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      });
+      assert.deepEqual(await restored.listMigrations(), [
+        {
+          id: "001-initial",
+          hash: "migration-hash-v1",
+          appliedAt: "2026-01-01T00:00:01.000Z",
+        },
+      ]);
+      assert.deepEqual(await restored.listIndexes(), [["notes", "text"]]);
+      const recoveredSchedule = await restored.scheduler.get("shadow-recovery-schedule");
+      assert.equal(recoveredSchedule?.payload.kind, "recovery-probe");
+      assert.equal(recoveredSchedule?.expression, "0 * * * *");
     } finally {
       await restored?.close();
       await source?.close();

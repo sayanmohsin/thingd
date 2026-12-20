@@ -191,7 +191,7 @@ Usage:
   thingd db integrity [--path <path>]
   thingd db backup --out <archive.tar> [--path <path>]
   thingd db restore --in <archive.tar> --destination <path> [--replace]
-  thingd db restore-shadow --instance <effective-instanceId> --destination <path> [--backend <rocksdb|thingdb>]
+  thingd db restore-shadow --instance <effective-instanceId> --destination <path> [--provider <postgres>] [--backend <rocksdb|thingdb>]
   thingd db reencrypt --source <path> --destination <path> [--allow-plaintext-output]
 
 Options:
@@ -718,6 +718,7 @@ async function runDbShadowRestore(context: CliContext): Promise<void> {
   const instanceId =
     stringFlag(context.parsed, "instance") ?? context.env.THINGD_SHADOW_RESTORE_INSTANCE_ID;
   const backend = stringFlag(context.parsed, "backend") ?? "rocksdb";
+  const provider = stringFlag(context.parsed, "provider") ?? "postgres";
   if (!destination) {
     throw new Error("db restore-shadow requires --destination <new-local-path>");
   }
@@ -732,7 +733,11 @@ async function runDbShadowRestore(context: CliContext): Promise<void> {
   if (backend !== "rocksdb" && backend !== "thingdb") {
     throw new Error("--backend must be rocksdb or thingdb");
   }
+  if (provider !== "postgres") {
+    throw new Error("--provider must be postgres; additional shadow providers are not available yet");
+  }
   const restored = await ThingD.restoreShadow({
+    provider,
     connectionString,
     instanceId,
     destination: resolve(destination),

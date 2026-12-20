@@ -2,11 +2,12 @@
 
 use crate::persistent::{ShadowConfig, ShadowProviderKind, ShadowState, ShadowStatus};
 use crate::storage_backend::ShadowJournalEntry;
-use crate::storage_backend::{Database, KeyspaceCreateOptions};
+use crate::storage_backend::{Database, KeyspaceCreateOptions, PersistMode};
 use crate::{PersistentBackend, ThingdError, ThingdResult};
 use futures_util::{TryStreamExt, future::BoxFuture};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -593,16 +594,38 @@ impl PgShadowStore {
             let db = database.clone();
             tokio::task::spawn_blocking(move || -> ThingdResult<()> {
                 let mut batch = db.batch();
+                let mut final_deletes = HashMap::new();
                 for operation in entry.operations {
                     let keyspace = db
                         .keyspace(&operation.keyspace, KeyspaceCreateOptions::default)
                         .map_err(storage_error)?;
                     match operation.value {
-                        Some(value) => batch.insert_owned(&keyspace, operation.key, value),
-                        None => batch.remove_owned(&keyspace, operation.key),
+                        Some(value) => {
+                            final_deletes
+                                .insert((operation.keyspace, operation.key.clone()), false);
+                            batch.insert_owned(&keyspace, operation.key, value);
+                        },
+                        None => {
+                            final_deletes.insert((operation.keyspace, operation.key.clone()), true);
+                            batch.remove_owned(&keyspace, operation.key);
+                        },
                     }
                 }
-                batch.commit().map_err(storage_error)
+                batch.commit().map_err(storage_error)?;
+                for ((name, key), deleted) in final_deletes {
+                    if !deleted {
+                        continue;
+                    }
+                    let keyspace = db
+                        .keyspace(&name, KeyspaceCreateOptions::default)
+                        .map_err(storage_error)?;
+                    if keyspace.get(&key).map_err(storage_error)?.is_some() {
+                        return Err(ThingdError::Storage(format!(
+                            "shadow restore did not apply delete for keyspace {name}"
+                        )));
+                    }
+                }
+                Ok(())
             })
             .await
             .map_err(storage_error)??;
@@ -617,6 +640,9 @@ impl PgShadowStore {
         tokio::task::spawn_blocking(move || {
             database
                 .acknowledge_shadow_journal(target_cursor)
+                .map_err(storage_error)?;
+            database
+                .persist(PersistMode::SyncAll)
                 .map_err(storage_error)
         })
         .await
@@ -1214,8 +1240,8 @@ mod tests {
                 sequence: checkpoint_cursor + 2,
                 operations: vec![ShadowJournalOperation {
                     keyspace: "objects".to_string(),
-                    key: b"collection\0live".to_vec(),
-                    value: Some(b"later".to_vec()),
+                    key: b"before".to_vec(),
+                    value: None,
                 }],
             };
             assert_eq!(
@@ -1251,14 +1277,7 @@ mod tests {
                     .to_vec(),
                 b"value"
             );
-            assert_eq!(
-                restored_objects
-                    .get(b"collection\0live")
-                    .unwrap()
-                    .unwrap()
-                    .to_vec(),
-                b"later"
-            );
+            assert!(restored_objects.get(b"before").unwrap().is_none());
             assert_eq!(
                 restored
                     .read_shadow_journal(checkpoint_cursor + 2, 1, 1_000_000)

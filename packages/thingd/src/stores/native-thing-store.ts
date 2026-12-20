@@ -143,6 +143,7 @@ type NativeThingStoreConstructor = {
     path: string,
     encryptionKey?: string,
     shadow?: {
+      provider: string;
       connectionString: string;
       instanceId: string;
       pollIntervalMs?: number;
@@ -150,6 +151,7 @@ type NativeThingStoreConstructor = {
     }
   ): NativeThingStoreBinding;
   restoreShadow(
+    provider: string,
     connectionString: string,
     instanceId: string,
     destination: string,
@@ -283,6 +285,7 @@ export class NativeThingStore implements ThingStore {
   ): Promise<ThingDShadowRestoreResult> {
     const native = await loadNativeModule();
     const restoredCursor = native.NativeThingStore.restoreShadow(
+      options.provider,
       options.connectionString,
       options.instanceId,
       options.destination,
@@ -309,6 +312,7 @@ export class NativeThingStore implements ThingStore {
         encryptionKey,
         shadow
           ? {
+              provider: shadow.provider,
               connectionString: shadow.connectionString,
               instanceId: shadow.instanceId,
               pollIntervalMs: shadow.pollIntervalMs,

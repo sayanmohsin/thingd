@@ -67,7 +67,8 @@ runtime choices. The [benchmark guide](./docs/benchmarks.md) separates raw
 key/value database comparisons from Thingd semantic workloads. Comparable
 cross-database results are pending; no general speed claim is made.
 
-For an asynchronous off-host recovery copy, see [PostgreSQL Shadow Mode](./docs/shadow-mode.md).
+For an asynchronous off-host recovery copy, see [PostgreSQL Shadow Mode](./docs/shadow-mode.md)
+and the [provider extension guide](./docs/shadow-provider-guide.md).
 It keeps local storage active, exposes the last PostgreSQL committed cursor,
 and supports operator-initiated restore from the shadow generation.
 
