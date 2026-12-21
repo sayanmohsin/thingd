@@ -60,7 +60,7 @@ routes, not a separate registry.
           ▼            ▼            ▼            ▼            ▼
     ┌─────────────────────────────────────────────────────────────┐
     │           Protocol Adapters (per-language)                   │
-    │  REST API (/v1/*)  │  MCP Server (41 sidecar / 51 Node tools) │
+    │  REST API (/v1/*)  │  MCP Server (42 sidecar / 52 Node tools) │
     └─────────────────────────┬───────────────────────────────────┘
                               │
                   ┌───────────┼───────────┐
@@ -150,6 +150,7 @@ MCP server endpoints use the same Bearer token scheme.
 | MCP | `thing_delete` | Delete object |
 | MCP | `thing_events_append` | Append event |
 | MCP | `thing_events_list` | List events |
+| MCP | `thing_events_page` | Page newest events in one stream |
 | MCP | `thing_queue_push` | Push job |
 | MCP | `thing_queue_claim` | Claim job |
 | MCP | `thing_queue_claim_batch` | Claim multiple jobs |

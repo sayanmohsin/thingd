@@ -22,14 +22,14 @@ struct Bucket {
 const MAX_BUCKETS: usize = 10_000;
 
 /// A simple token-bucket rate limiter keyed by client IP.
-pub struct RateLimiter {
+pub(crate) struct RateLimiter {
     max_tokens: u64,
     refill_interval: Duration,
     buckets: Mutex<HashMap<String, Bucket>>,
 }
 
 impl RateLimiter {
-    pub fn new(rpm: u64) -> Self {
+    pub(crate) fn new(rpm: u64) -> Self {
         Self {
             max_tokens: rpm,
             refill_interval: Duration::from_secs(60),
@@ -38,13 +38,13 @@ impl RateLimiter {
     }
 
     /// Returns `true` if the request is allowed, `false` if rate-limited.
-    pub fn check(&self, key: &str) -> bool {
+    pub(crate) fn check(&self, key: &str) -> bool {
         let mut buckets = self.buckets.lock();
         let now = Instant::now();
 
         // Keep memory bounded even when an attacker rotates source addresses.
         if buckets.len() >= MAX_BUCKETS {
-            let cutoff = now - Duration::from_secs(120);
+            let cutoff = now.checked_sub(Duration::from_secs(120)).unwrap();
             buckets.retain(|_, b| b.last_refill > cutoff);
 
             if buckets.len() >= MAX_BUCKETS
@@ -57,40 +57,44 @@ impl RateLimiter {
             }
         }
 
-        let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
-            tokens: self.max_tokens,
-            last_refill: now,
-            last_seen: now,
-        });
-        bucket.last_seen = now;
+        let allowed = {
+            let bucket = buckets.entry(key.to_string()).or_insert(Bucket {
+                tokens: self.max_tokens,
+                last_refill: now,
+                last_seen: now,
+            });
+            bucket.last_seen = now;
 
-        // Refill tokens based on elapsed time
-        let elapsed = now.duration_since(bucket.last_refill);
-        let tokens_to_add =
-            (elapsed.as_secs_f64() / self.refill_interval.as_secs_f64()) * self.max_tokens as f64;
-        if tokens_to_add >= 1.0 {
-            bucket.tokens = (bucket.tokens + tokens_to_add.floor() as u64).min(self.max_tokens);
-            bucket.last_refill = now;
-        }
+            // Refill tokens based on elapsed time
+            let elapsed = now.duration_since(bucket.last_refill);
+            let tokens_to_add = (elapsed.as_secs_f64() / self.refill_interval.as_secs_f64())
+                * self.max_tokens as f64;
+            if tokens_to_add >= 1.0 {
+                bucket.tokens = (bucket.tokens + tokens_to_add.floor() as u64).min(self.max_tokens);
+                bucket.last_refill = now;
+            }
 
-        if bucket.tokens > 0 {
-            bucket.tokens -= 1;
-            true
-        } else {
-            false
-        }
+            if bucket.tokens > 0 {
+                bucket.tokens -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        drop(buckets);
+        allowed
     }
 }
 
 /// Extract the client address from connection metadata, with a test/runtime fallback.
 fn client_key(extensions: &Extensions) -> String {
-    extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(addr)| addr.ip().to_string())
-        .unwrap_or_else(|| "default".to_string())
+    extensions.get::<ConnectInfo<SocketAddr>>().map_or_else(
+        || "default".to_string(),
+        |ConnectInfo(addr)| addr.ip().to_string(),
+    )
 }
 
-pub async fn rate_limit_middleware(
+pub(crate) async fn rate_limit_middleware(
     State(limiter): State<Arc<RateLimiter>>,
     req: axum::extract::Request,
     next: Next,
@@ -159,7 +163,7 @@ mod tests {
         let limiter = RateLimiter::new(100_001);
         // Fill with many entries
         for i in 0..10_001 {
-            limiter.check(&format!("client{}", i));
+            limiter.check(&format!("client{i}"));
         }
         // The active map must never exceed its hard memory bound.
         limiter.check("trigger-prune");

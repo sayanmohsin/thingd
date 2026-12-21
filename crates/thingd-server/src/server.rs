@@ -18,7 +18,7 @@ use crate::engine::EnginePool;
 use crate::rest;
 
 /// Shared application state passed to all handlers via axum's State extractor.
-pub struct AppState {
+pub(crate) struct AppState {
     pub pool: Arc<EnginePool>,
     pub tenant_config: TenantConfig,
     pub mcp_config: McpConfig,
@@ -34,7 +34,7 @@ pub struct AppState {
     pub hardening_config: crate::config::HardeningConfig,
 }
 
-pub fn build_router(state: Arc<AppState>, config: &Config) -> Router {
+pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
     let state_for_auth = Arc::clone(&state);
     let mut router = Router::new()
         .route("/healthz", get(rest::health))
@@ -74,6 +74,7 @@ pub fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         // Events
         .route("/v1/events/{stream}", post(rest::append_event))
         .route("/v1/events", get(rest::list_events))
+        .route("/v1/events/page", get(rest::list_events_page))
         // Provider-neutral Thingd-to-Thingd synchronization
         .route("/v1/replication/events", get(rest::replication_events))
         .route("/v1/replication/apply", post(rest::replication_apply))

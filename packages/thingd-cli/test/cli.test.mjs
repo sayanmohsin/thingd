@@ -9,6 +9,20 @@ test("prints help", async () => {
   assert.equal(result.code, 0);
   assert.match(result.stdout, /Admin and operator CLI/);
   assert.match(result.stdout, /thingd db repack --path <source> --destination <path>/);
+  assert.match(result.stdout, /thingd db restore-shadow --instance <effective-instanceId>/);
+});
+
+test("shadow restore requires an effective instance ID", async () => {
+  const result = await run(
+    ["db", "restore-shadow", "--destination", "/tmp/thingd-shadow-restore"],
+    {
+      THINGD_PATH: ":memory:",
+      THINGD_SHADOW_POSTGRES_URL: "postgresql://localhost/thingd",
+    }
+  );
+
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /exact shadow instanceId/);
 });
 
 test("requires a destination for native database repack", async () => {

@@ -3,6 +3,7 @@ import type {
   SchemaDocument,
   StoredSchema,
 } from "../stores/native-thing-store.js";
+import type { ThingDShadowStatus } from "../thingd.js";
 import type {
   AggregateOptions,
   AggregateResult,
@@ -11,7 +12,9 @@ import type {
   ConnectorSchema,
   ConnectorSyncOptions,
   ConnectorSyncResult,
+  EventPage,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   MemoryEvent,
   MemoryObject,
@@ -68,6 +71,14 @@ export class HttpThingStore implements ThingStore {
   }
 
   constructor(private readonly options: HttpThingStoreOptions) {}
+
+  async shadowStatus(): Promise<ThingDShadowStatus | null> {
+    const diagnostics = await this.request<{ shadow?: ThingDShadowStatus | null }>(
+      "GET",
+      "/diagnostics"
+    );
+    return diagnostics.shadow ?? null;
+  }
 
   private get base(): string {
     const base = trimTrailingSlashes(this.options.url);
@@ -190,6 +201,23 @@ export class HttpThingStore implements ThingStore {
       params.set("since", options.since);
     }
     return this.request<T[]>("GET", `/events?${params}`);
+  }
+
+  async listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>> {
+    const params = new URLSearchParams({ stream });
+    if (options?.cursor) {
+      params.set("cursor", options.cursor);
+    }
+    if (options?.limit) {
+      params.set("limit", String(options.limit));
+    }
+    if (options?.since) {
+      params.set("since", options.since);
+    }
+    return this.request<EventPage<T>>("GET", `/events/page?${params}`);
   }
 
   async pushJob(

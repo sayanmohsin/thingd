@@ -31,10 +31,10 @@ use std::collections::BinaryHeap;
 use crate::encryption::{EncryptionConfig, StorageCodec, StorageCrypto, make_codec};
 use crate::error::ThingdResult;
 use crate::model::{
-    AggregateFunction, AggregateGroupResult, AggregateOptions, AggregateResult, IndexDefinition,
-    LinkDirection, LinkQueryOptions, ListEventsOptions, ListObjectsOptions, MigrationRecord,
-    ObjectKey, PutObjectOptions, SchemaOptions, SearchOptions, SortDirection, StoredSchema,
-    TimeBucket, TimeSeriesBucket, TimeSeriesOptions, TimeSeriesResult,
+    AggregateFunction, AggregateGroupResult, AggregateOptions, AggregateResult, EventPage,
+    IndexDefinition, LinkDirection, LinkQueryOptions, ListEventsOptions, ListEventsPageOptions,
+    ListObjectsOptions, MigrationRecord, ObjectKey, PutObjectOptions, SchemaOptions, SearchOptions,
+    SortDirection, StoredSchema, TimeBucket, TimeSeriesBucket, TimeSeriesOptions, TimeSeriesResult,
 };
 use crate::replication::{REPLICATION_STATE_COLLECTION, REPLICATION_STREAM};
 use crate::storage_backend::{
@@ -45,11 +45,96 @@ use crate::store::{
     AggregateStore, EventLog, LinkStore, MAX_QUEUE_BATCH_ITEMS, ObjectStore, QueueStore,
     RetentionOptions, RetentionReport, Searcher, StorageMaintenanceStatus,
 };
+use crate::store::{decode_event_page_cursor, encode_event_page_cursor, event_page_limit};
 use crate::{
     CollectionSchema, FieldSchema, Link, MemoryEvent, MemoryObject, QueueClaimOptions, QueueJob,
     QueueJobStatus, QueueNackOptions, SearchHit, ThingdError, VectorSearchHit, VectorSearchOptions,
 };
 use crate::{now_iso_string, unix_timestamp_millis};
+
+#[cfg(feature = "shadow-postgres")]
+static SHADOW_RESTORE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "shadow-postgres")]
+fn create_shadow_restore_staging_path(destination: &Path) -> ThingdResult<PathBuf> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|_| {
+        ThingdError::Storage("failed to prepare shadow restore directory".to_string())
+    })?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("restore");
+    for _ in 0..32 {
+        let sequence = SHADOW_RESTORE_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staging = parent.join(format!(
+            ".{name}.thingd-restore-{}-{sequence}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(_) => {
+                return Err(ThingdError::Storage(
+                    "failed to create shadow restore staging directory".to_string(),
+                ));
+            },
+        }
+    }
+    Err(ThingdError::Storage(
+        "could not allocate a unique shadow restore directory".to_string(),
+    ))
+}
+
+#[cfg(all(
+    feature = "shadow-postgres",
+    any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    )
+))]
+fn publish_shadow_restore(staging: &Path, destination: &Path) -> ThingdResult<()> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_dir = std::fs::File::open(parent).map_err(|_| {
+        ThingdError::Storage("failed to open shadow restore destination directory".to_string())
+    })?;
+    let staging_name = staging
+        .file_name()
+        .ok_or_else(|| ThingdError::Storage("invalid shadow restore staging path".to_string()))?;
+    let destination_name = destination.file_name().ok_or_else(|| {
+        ThingdError::Storage("invalid shadow restore destination path".to_string())
+    })?;
+    rustix::fs::renameat_with(
+        &parent_dir,
+        staging_name,
+        &parent_dir,
+        destination_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(|error| ThingdError::Storage(format!("failed to publish shadow restore: {error}")))
+}
+
+#[cfg(all(
+    feature = "shadow-postgres",
+    not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))
+))]
+fn publish_shadow_restore(staging: &Path, destination: &Path) -> ThingdResult<()> {
+    std::fs::rename(staging, destination)
+        .map_err(|error| ThingdError::Storage(format!("failed to publish shadow restore: {error}")))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QueueClaimMode {
@@ -58,6 +143,13 @@ enum QueueClaimMode {
 }
 
 type QueueReadyCursor = Option<(Vec<u8>, Vec<u8>)>;
+#[derive(Default)]
+struct QueryIndexValues {
+    collection_size: usize,
+    by_value: HashMap<String, Vec<ObjectKey>>,
+}
+
+type QueryIndexCache = HashMap<(String, String), QueryIndexValues>;
 
 /// Persistent storage engine implementing all 6 storage traits.
 ///
@@ -71,6 +163,7 @@ type QueueReadyCursor = Option<(Vec<u8>, Vec<u8>)>;
 pub struct PersistentEngine {
     #[allow(dead_code)]
     db: Database,
+    backend: PersistentBackend,
     path: PathBuf,
     objects: Keyspace,
     events: Keyspace,
@@ -93,6 +186,7 @@ pub struct PersistentEngine {
     index_definitions: Vec<IndexDefinition>,
     unique_index_values: HashMap<(String, String, String), ObjectKey>,
     unique_index_cache_complete: bool,
+    query_index_cache: Mutex<QueryIndexCache>,
     #[cfg(feature = "search")]
     search_index: Option<tantivy::Index>,
     #[cfg(feature = "search")]
@@ -127,6 +221,12 @@ pub struct PersistentEngine {
     recovery_max_retries: u64,
     recovery_memory_limit_bytes: Option<u64>,
     max_journal_bytes: u64,
+    #[cfg(feature = "shadow-postgres")]
+    shadow_status: Arc<Mutex<ShadowStatus>>,
+    #[cfg(feature = "shadow-postgres")]
+    shadow_worker_stop: Arc<AtomicBool>,
+    #[cfg(feature = "shadow-postgres")]
+    shadow_worker: Option<thread::JoinHandle<()>>,
     #[cfg(feature = "vectors")]
     vectors: Keyspace,
     codec: Box<dyn StorageCodec>,
@@ -134,6 +234,13 @@ pub struct PersistentEngine {
 
 impl Drop for PersistentEngine {
     fn drop(&mut self) {
+        #[cfg(feature = "shadow-postgres")]
+        {
+            self.shadow_worker_stop.store(true, Ordering::Release);
+            if let Some(worker) = self.shadow_worker.take() {
+                let _ = worker.join();
+            }
+        }
         #[cfg(feature = "search")]
         {
             let search_queue = self.search_queue.clone();
@@ -808,6 +915,155 @@ pub struct PersistentOpenOptions {
     pub search_commit_batch_size: usize,
     /// Maximum distinct document keys retained by the asynchronous search queue.
     pub search_queue_max_keys: usize,
+    /// Optional database shadow in background mode.
+    #[cfg(feature = "shadow-postgres")]
+    pub shadow: Option<ShadowConfig>,
+}
+
+/// Provider settings for Thingd's background shadow worker.
+///
+/// The connection string contains credentials. Keep it in a secret store and
+/// never print or serialize this value.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone)]
+pub struct ShadowConfig {
+    /// Provider selected by the stable shadow configuration contract.
+    pub provider: ShadowProviderKind,
+    pub(crate) connection_string: String,
+    /// Stable identifier for this Thingd database at the selected provider.
+    pub instance_id: String,
+    /// Delay between worker polls when the journal is caught up.
+    pub poll_interval_ms: u64,
+    /// Maximum local backlog and remote per-generation journal bytes before checkpointing.
+    pub max_backlog_bytes: u64,
+}
+
+/// External database adapter selected for a shadow destination.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ShadowProviderKind {
+    /// PostgreSQL shadow storage.
+    Postgres,
+}
+
+#[cfg(feature = "shadow-postgres")]
+impl ShadowProviderKind {
+    /// Return the stable configuration spelling for this provider.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
+#[cfg(feature = "shadow-postgres")]
+impl ShadowConfig {
+    /// Configure a PostgreSQL shadow for a persistent Thingd database.
+    pub fn postgres(connection_string: impl Into<String>, instance_id: impl Into<String>) -> Self {
+        Self {
+            provider: ShadowProviderKind::Postgres,
+            connection_string: connection_string.into(),
+            instance_id: instance_id.into(),
+            poll_interval_ms: 200,
+            max_backlog_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Configure a provider by its stable SDK and configuration name.
+    ///
+    /// New providers are registered here and implement the shadow provider
+    /// contract without changing the common worker or SDK options.
+    pub fn from_provider(
+        provider: &str,
+        connection_string: impl Into<String>,
+        instance_id: impl Into<String>,
+    ) -> ThingdResult<Self> {
+        match provider {
+            "postgres" => Ok(Self::postgres(connection_string, instance_id)),
+            _ => Err(ThingdError::InvalidInput(format!(
+                "unsupported shadow provider: {provider}"
+            ))),
+        }
+    }
+
+    /// Set the delay between polls when there are no pending journal entries.
+    #[must_use]
+    pub fn with_poll_interval_ms(mut self, poll_interval_ms: u64) -> Self {
+        self.poll_interval_ms = poll_interval_ms.max(10);
+        self
+    }
+
+    /// Set the maximum local backlog retained while the provider is unavailable.
+    #[must_use]
+    pub fn with_max_backlog_bytes(mut self, max_backlog_bytes: u64) -> Self {
+        self.max_backlog_bytes = max_backlog_bytes.max(1);
+        self
+    }
+}
+
+/// Current lifecycle state for the optional background shadow worker.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadowState {
+    /// No shadow was configured.
+    Disabled,
+    /// The worker is starting or connecting to the provider.
+    Starting,
+    /// The worker is transferring a checkpoint or catching up its journal.
+    Syncing,
+    /// The provider has committed the latest local journal cursor observed.
+    Ready,
+    /// The provider is unavailable or a retryable operation failed.
+    Degraded,
+    /// Local journal capacity was exceeded and a fresh generation is needed.
+    RebuildRequired,
+    /// A non-retryable local/provider state error stopped synchronization.
+    Failed,
+}
+
+/// Observable status for the optional background shadow worker.
+#[cfg(feature = "shadow-postgres")]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowStatus {
+    /// Provider identity used by this local database.
+    pub instance_id: Option<String>,
+    /// Current worker state.
+    pub state: ShadowState,
+    /// Last cursor the worker knows the provider committed.
+    #[serde(serialize_with = "serialize_shadow_cursor")]
+    pub committed_cursor: Option<u64>,
+    /// True when the local journal is ahead of the provider or the worker is not ready.
+    pub unsynced_tail_at_risk: bool,
+    /// A sanitized error summary. It never contains the connection string.
+    pub last_error: Option<String>,
+}
+
+#[cfg(feature = "shadow-postgres")]
+#[allow(clippy::ref_option)]
+fn serialize_shadow_cursor<S>(cursor: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match cursor {
+        Some(cursor) => serializer.serialize_some(&cursor.to_string()),
+        None => serializer.serialize_none(),
+    }
+}
+
+#[cfg(feature = "shadow-postgres")]
+impl Default for ShadowStatus {
+    fn default() -> Self {
+        Self {
+            instance_id: None,
+            state: ShadowState::Disabled,
+            committed_cursor: None,
+            unsynced_tail_at_risk: false,
+            last_error: None,
+        }
+    }
 }
 
 impl Default for PersistentOpenOptions {
@@ -825,6 +1081,8 @@ impl Default for PersistentOpenOptions {
             search_commit_interval_ms: DEFAULT_SEARCH_COMMIT_INTERVAL_MS,
             search_commit_batch_size: DEFAULT_SEARCH_COMMIT_BATCH_SIZE,
             search_queue_max_keys: DEFAULT_SEARCH_QUEUE_MAX_KEYS,
+            #[cfg(feature = "shadow-postgres")]
+            shadow: None,
         }
     }
 }
@@ -837,6 +1095,9 @@ struct StoredVector {
     vector: Vec<f32>,
 }
 
+#[cfg(feature = "vectors")]
+const VECTOR_RECORD_V1: &[u8] = b"TDVEC1\0";
+
 fn value_to_vec(v: Option<Slice>) -> Option<Vec<u8>> {
     v.map(Slice::into_vec)
 }
@@ -844,6 +1105,80 @@ fn value_to_vec(v: Option<Slice>) -> Option<Vec<u8>> {
 const RAW_QUEUE_ID_PREFIX: &[u8] = b"TDBQID1\0";
 
 impl PersistentEngine {
+    #[cfg(all(test, feature = "shadow-journal"))]
+    pub(crate) fn enable_shadow_journal_for_test(&self) -> ThingdResult<()> {
+        self.db.enable_shadow_journal().map_err(Into::into)
+    }
+
+    #[cfg(all(test, feature = "shadow-journal"))]
+    pub(crate) fn shadow_checkpoint_for_test(&self, path: &Path) -> ThingdResult<u64> {
+        self.shadow_checkpoint_to(path)
+    }
+
+    #[cfg(all(test, feature = "shadow-journal"))]
+    pub(crate) fn shadow_entries_for_test(
+        &self,
+        after: u64,
+    ) -> ThingdResult<Vec<crate::storage_backend::ShadowJournalEntry>> {
+        self.db.shadow_entries_for_test(after).map_err(Into::into)
+    }
+
+    /// Return the latest observable state of the background PostgreSQL shadow.
+    #[cfg(feature = "shadow-postgres")]
+    pub fn shadow_status(&self) -> ShadowStatus {
+        let mut status = self.shadow_status.lock().map_or_else(
+            |_| ShadowStatus {
+                instance_id: None,
+                state: ShadowState::Failed,
+                committed_cursor: None,
+                unsynced_tail_at_risk: true,
+                last_error: Some("shadow status lock is unavailable".to_string()),
+            },
+            |status| status.clone(),
+        );
+        if status.state != ShadowState::Disabled {
+            let local_cursor = self.db.shadow_journal_sequence().ok();
+            let generation_required = self.db.shadow_generation_required().unwrap_or(true);
+            let is_behind = local_cursor.is_none_or(|local_cursor| {
+                status
+                    .committed_cursor
+                    .is_none_or(|cursor| local_cursor > cursor)
+            }) || generation_required;
+            status.unsynced_tail_at_risk = status.state != ShadowState::Ready || is_behind;
+            if status.state == ShadowState::Ready && generation_required {
+                status.state = ShadowState::RebuildRequired;
+            } else if status.state == ShadowState::Ready && is_behind {
+                status.state = ShadowState::Syncing;
+            }
+        }
+        status
+    }
+
+    #[cfg(feature = "shadow-postgres")]
+    fn start_shadow_worker(&mut self, config: ShadowConfig) -> ThingdResult<()> {
+        if self.db.is_in_memory() {
+            return Err(ThingdError::Storage(
+                "PostgreSQL shadow requires durable Thingd storage".to_string(),
+            ));
+        }
+        if config.instance_id.is_empty() || config.instance_id.len() > 128 {
+            return Err(ThingdError::Storage(
+                "shadow instance ID must be 1 to 128 bytes".to_string(),
+            ));
+        }
+        self.db
+            .enable_shadow_journal_with_limit(config.max_backlog_bytes)?;
+        self.shadow_worker = Some(crate::shadow_postgres::spawn_background_worker(
+            self.db.clone(),
+            self.path.clone(),
+            self.backend,
+            config,
+            Arc::clone(&self.shadow_status),
+            Arc::clone(&self.shadow_worker_stop),
+        ));
+        Ok(())
+    }
+
     #[cfg(feature = "search")]
     const fn should_run_async_search_worker(&self) -> bool {
         self.search_index.is_some()
@@ -1061,6 +1396,98 @@ impl PersistentEngine {
         Self::open_from_database(path, options, db, codec, encrypted, existing)
     }
 
+    /// Restore an active PostgreSQL shadow into a new local directory and
+    /// verify that the recovered store can be opened by this engine.
+    #[cfg(feature = "shadow-postgres")]
+    pub fn restore_shadow_from_provider(
+        provider: &str,
+        connection_string: &str,
+        instance_id: &str,
+        destination: impl AsRef<Path>,
+        backend: PersistentBackend,
+        encryption: Option<EncryptionConfig>,
+    ) -> ThingdResult<u64> {
+        match provider {
+            "postgres" => Self::restore_shadow_from_postgres(
+                connection_string,
+                instance_id,
+                destination,
+                backend,
+                encryption,
+            ),
+            _ => Err(ThingdError::InvalidInput(format!(
+                "unsupported shadow provider: {provider}"
+            ))),
+        }
+    }
+
+    /// Restore an active PostgreSQL shadow into a new local directory and
+    /// verify that the recovered store can be opened by this engine.
+    #[cfg(feature = "shadow-postgres")]
+    pub fn restore_shadow_from_postgres(
+        connection_string: &str,
+        instance_id: &str,
+        destination: impl AsRef<Path>,
+        backend: PersistentBackend,
+        encryption: Option<EncryptionConfig>,
+    ) -> ThingdResult<u64> {
+        let destination = destination.as_ref();
+        if std::fs::symlink_metadata(destination).is_ok() {
+            return Err(ThingdError::Storage(
+                "restore destination already exists".to_string(),
+            ));
+        }
+        let staging = create_shadow_restore_staging_path(destination)?;
+        let run_restore = || -> ThingdResult<u64> {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| ThingdError::Storage("failed to start shadow restore".to_string()))?;
+            runtime.block_on(async {
+                let config = ShadowConfig::postgres(connection_string, instance_id);
+                let store =
+                    crate::shadow_postgres::connect_shadow_restore_provider(&config).await?;
+                store.restore_active(&staging, backend).await
+            })
+        };
+        let restored_cursor = if tokio::runtime::Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(run_restore)
+                    .join()
+                    .map_err(|_| ThingdError::Storage("shadow restore thread panicked".to_string()))
+            })?
+        } else {
+            run_restore()
+        };
+        let restored_cursor = match restored_cursor {
+            Ok(cursor) => cursor,
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            },
+        };
+        match Self::open_with_options(
+            &staging,
+            PersistentOpenOptions {
+                backend,
+                encryption,
+                ..PersistentOpenOptions::default()
+            },
+        ) {
+            Ok(engine) => drop(engine),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&staging);
+                return Err(error);
+            },
+        }
+        if let Err(error) = publish_shadow_restore(&staging, destination) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        Ok(restored_cursor)
+    }
+
     fn open_from_database(
         path: impl AsRef<Path>,
         options: PersistentOpenOptions,
@@ -1071,6 +1498,8 @@ impl PersistentEngine {
     ) -> ThingdResult<Self> {
         let path = path.as_ref();
         let in_memory = db.is_in_memory();
+        #[cfg(feature = "shadow-postgres")]
+        let shadow_config = options.shadow.clone();
 
         let objects = db.keyspace("objects", KeyspaceCreateOptions::default)?;
         let events = db.keyspace("events", KeyspaceCreateOptions::default)?;
@@ -1220,6 +1649,7 @@ impl PersistentEngine {
 
         let mut engine = Self {
             db,
+            backend: options.backend,
             path: path.to_path_buf(),
             objects,
             events,
@@ -1242,6 +1672,7 @@ impl PersistentEngine {
             index_definitions: Vec::new(),
             unique_index_values,
             unique_index_cache_complete,
+            query_index_cache: Mutex::new(HashMap::new()),
             #[cfg(feature = "search")]
             search_index,
             #[cfg(feature = "search")]
@@ -1308,6 +1739,23 @@ impl PersistentEngine {
             recovery_max_retries: options.recovery_max_retries,
             recovery_memory_limit_bytes: options.recovery_memory_limit_bytes,
             max_journal_bytes: options.max_journal_bytes,
+            #[cfg(feature = "shadow-postgres")]
+            shadow_status: Arc::new(Mutex::new(ShadowStatus {
+                instance_id: shadow_config
+                    .as_ref()
+                    .map(|config| config.instance_id.clone()),
+                state: if shadow_config.is_some() {
+                    ShadowState::Starting
+                } else {
+                    ShadowState::Disabled
+                },
+                unsynced_tail_at_risk: shadow_config.is_some(),
+                ..ShadowStatus::default()
+            })),
+            #[cfg(feature = "shadow-postgres")]
+            shadow_worker_stop: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "shadow-postgres")]
+            shadow_worker: None,
             #[cfg(feature = "vectors")]
             vectors,
             codec,
@@ -1334,6 +1782,10 @@ impl PersistentEngine {
                 options.search_mode,
                 PersistentSearchMode::PersistentAsync | PersistentSearchMode::PersistentRecovery
             ) {
+                #[cfg(feature = "shadow-postgres")]
+                if let Some(config) = shadow_config {
+                    engine.start_shadow_worker(config)?;
+                }
                 return Ok(engine);
             }
             for entry in engine.objects.iter() {
@@ -1356,6 +1808,11 @@ impl PersistentEngine {
 
         #[cfg(feature = "search")]
         engine.start_search_worker();
+
+        #[cfg(feature = "shadow-postgres")]
+        if let Some(config) = shadow_config {
+            engine.start_shadow_worker(config)?;
+        }
 
         Ok(engine)
     }
@@ -1885,18 +2342,30 @@ impl PersistentEngine {
             .map_err(|error| ThingdError::Storage(error.to_string()))
     }
 
-    /// Create a consistent physical snapshot of this open RocksDB store.
+    /// Create a consistent physical snapshot of this open persistent store.
     ///
-    /// The destination must not exist. The primary database is captured with
-    /// RocksDB's checkpoint API, then Thingd's storage and encryption markers
-    /// are copied alongside it. The Tantivy search index is derived state and
-    /// is intentionally omitted; it is rebuilt from the checkpointed records
-    /// when the destination is opened. ThingDB currently has no equivalent
-    /// physical checkpoint contract and returns an error.
+    /// The destination must not exist. RocksDB uses its checkpoint API.
+    /// Shadow-enabled ThingDB persists and
+    /// copies its on-disk files while engine batches are paused. Thingd's
+    /// storage and encryption markers are copied alongside them. The Tantivy
+    /// search index is derived state and is rebuilt when the destination opens.
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> ThingdResult<()> {
+        self.backup_to_inner(destination).map(|_| ())
+    }
+
+    #[cfg(feature = "shadow-journal")]
+    #[allow(dead_code)]
+    pub(crate) fn shadow_checkpoint_to(&self, destination: impl AsRef<Path>) -> ThingdResult<u64> {
+        self.db.enable_shadow_journal()?;
+        self.backup_to_inner(destination)?.ok_or_else(|| {
+            ThingdError::Storage("shadow checkpoint did not capture a journal cursor".to_string())
+        })
+    }
+
+    fn backup_to_inner(&self, destination: impl AsRef<Path>) -> ThingdResult<Option<u64>> {
         if self.db.is_in_memory() {
             return Err(ThingdError::Storage(
-                "physical backup is only supported for durable RocksDB storage".to_string(),
+                "physical backup is only supported for durable storage".to_string(),
             ));
         }
 
@@ -1933,7 +2402,8 @@ impl PersistentEngine {
         }
 
         let result = (|| {
-            self.db
+            let checkpoint_cursor = self
+                .db
                 .checkpoint_to(&destination)
                 .map_err(|error| ThingdError::Storage(error.to_string()))?;
             for marker in [
@@ -1947,7 +2417,7 @@ impl PersistentEngine {
                         .map_err(|error| ThingdError::Storage(error.to_string()))?;
                 }
             }
-            Ok(())
+            Ok(checkpoint_cursor)
         })();
 
         if result.is_err() {
@@ -2079,24 +2549,13 @@ impl PersistentEngine {
             #[cfg(feature = "vectors")]
             for entry in source.vectors.iter() {
                 let (physical_key, value) = guard_data(entry)?;
-                let vector = if let Ok(vector) = source.deserialize::<StoredVector>(&value) {
-                    vector
-                } else {
-                    let Some(separator) = physical_key.iter().rposition(|byte| *byte == 0) else {
-                        return Err(ThingdError::Storage(
-                            "legacy vector record has no collection/id separator".to_string(),
-                        ));
-                    };
-                    let collection = String::from_utf8_lossy(&physical_key[..separator]);
-                    let id = String::from_utf8_lossy(&physical_key[separator + 1..]);
-                    StoredVector {
-                        collection: collection.into_owned(),
-                        id: id.into_owned(),
-                        vector: source.deserialize(&value)?,
-                    }
-                };
+                let vector = source.decode_vector_record(&value, &physical_key, "")?;
                 let key = destination.make_vector_key(&vector.collection, &vector.id);
-                let data = destination.serialize(&vector)?;
+                let data = destination.encode_vector_record(
+                    &vector.collection,
+                    &vector.id,
+                    &vector.vector,
+                )?;
                 destination.vectors.insert(&key, &data)?;
             }
 
@@ -2376,6 +2835,117 @@ impl PersistentEngine {
         serde_json::from_slice(&data).map_err(|e| ThingdError::Storage(e.to_string()))
     }
 
+    #[cfg(feature = "vectors")]
+    fn encode_vector_record(
+        &self,
+        collection: &str,
+        id: &str,
+        vector: &[f32],
+    ) -> ThingdResult<Vec<u8>> {
+        let collection_len = u32::try_from(collection.len())
+            .map_err(|error| ThingdError::InvalidInput(error.to_string()))?;
+        let id_len = u32::try_from(id.len())
+            .map_err(|error| ThingdError::InvalidInput(error.to_string()))?;
+        let vector_len = u32::try_from(vector.len())
+            .map_err(|error| ThingdError::InvalidInput(error.to_string()))?;
+        let mut bytes = Vec::with_capacity(
+            VECTOR_RECORD_V1.len() + 12 + collection.len() + id.len() + vector.len() * 4,
+        );
+        bytes.extend_from_slice(VECTOR_RECORD_V1);
+        bytes.extend_from_slice(&collection_len.to_le_bytes());
+        bytes.extend_from_slice(&id_len.to_le_bytes());
+        bytes.extend_from_slice(&vector_len.to_le_bytes());
+        bytes.extend_from_slice(collection.as_bytes());
+        bytes.extend_from_slice(id.as_bytes());
+        for value in vector {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        self.codec.encode_value_owned("record", bytes)
+    }
+
+    #[cfg(feature = "vectors")]
+    fn decode_vector_record(
+        &self,
+        bytes: &[u8],
+        physical_key: &[u8],
+        default_collection: &str,
+    ) -> ThingdResult<StoredVector> {
+        let data = self.codec.decode_value("record", bytes)?;
+        if let Some(raw) = data.strip_prefix(VECTOR_RECORD_V1) {
+            let read_u32 = |offset: usize| -> ThingdResult<usize> {
+                let raw = raw
+                    .get(offset..offset + 4)
+                    .ok_or_else(|| ThingdError::Storage("truncated vector record header".into()))?;
+                Ok(u32::from_le_bytes(
+                    raw.try_into()
+                        .map_err(|_| ThingdError::Storage("invalid vector record header".into()))?,
+                ) as usize)
+            };
+            let collection_len = read_u32(0)?;
+            let id_len = read_u32(4)?;
+            let vector_len = read_u32(8)?;
+            let collection_end = 12usize
+                .checked_add(collection_len)
+                .ok_or_else(|| ThingdError::Storage("vector record length overflow".into()))?;
+            let id_end = collection_end
+                .checked_add(id_len)
+                .ok_or_else(|| ThingdError::Storage("vector record length overflow".into()))?;
+            let collection = std::str::from_utf8(
+                raw.get(12..collection_end)
+                    .ok_or_else(|| ThingdError::Storage("truncated vector collection".into()))?,
+            )
+            .map_err(|error| ThingdError::Storage(error.to_string()))?
+            .to_owned();
+            let id = std::str::from_utf8(
+                raw.get(collection_end..id_end)
+                    .ok_or_else(|| ThingdError::Storage("truncated vector id".into()))?,
+            )
+            .map_err(|error| ThingdError::Storage(error.to_string()))?
+            .to_owned();
+            let values = raw
+                .get(id_end..)
+                .ok_or_else(|| ThingdError::Storage("truncated vector values".into()))?;
+            if values.len() != vector_len.saturating_mul(4) {
+                return Err(ThingdError::Storage(
+                    "stored vector length does not match its payload".into(),
+                ));
+            }
+            let vector = values
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
+                .collect();
+            return Ok(StoredVector {
+                collection,
+                id,
+                vector,
+            });
+        }
+        if let Ok(stored) = serde_json::from_slice::<StoredVector>(&data) {
+            return Ok(stored);
+        }
+        let vector = serde_json::from_slice(&data)
+            .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        let separator = physical_key
+            .iter()
+            .rposition(|byte| *byte == 0)
+            .ok_or_else(|| {
+                ThingdError::Storage("legacy vector record has no collection/id separator".into())
+            })?;
+        let key_collection = String::from_utf8_lossy(&physical_key[..separator]).into_owned();
+        let collection = if key_collection.is_empty() {
+            default_collection.to_owned()
+        } else {
+            key_collection
+        };
+        Ok(StoredVector {
+            collection,
+            id: String::from_utf8_lossy(&physical_key[separator + 1..]).into_owned(),
+            vector,
+        })
+    }
+
     fn encode_queue_id(&self, id: &str) -> ThingdResult<Vec<u8>> {
         if self.codec.encrypted() {
             return self.codec.encode_value("queue_index_id", id.as_bytes());
@@ -2440,6 +3010,84 @@ impl PersistentEngine {
             self.persist_event_metadata(&stream)?;
         }
         Ok(())
+    }
+
+    fn invalidate_query_index_cache(&self) -> ThingdResult<()> {
+        self.query_index_cache
+            .lock()
+            .map_err(|_| ThingdError::Storage("object query index cache lock poisoned".into()))?
+            .clear();
+        Ok(())
+    }
+
+    fn indexed_equality_candidates(
+        &self,
+        collection: &str,
+        filters: &[(String, Value)],
+    ) -> ThingdResult<Option<Vec<MemoryObject>>> {
+        let Some((field, expected)) = filters.iter().find(|(field, expected)| {
+            !matches!(expected, Value::Object(operators) if operators.keys().any(|operator| {
+                matches!(operator.as_str(), "$gt" | "$gte" | "$lt" | "$lte" | "$ne" | "$in" | "$like")
+            })) && self.index_definitions.iter().any(|index| {
+                index.collection == collection && index.field == *field
+            })
+        }) else {
+            return Ok(None);
+        };
+        let expected_key = serde_json::to_string(expected)
+            .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        let cache_key = (collection.to_string(), field.clone());
+        let mut cache = self
+            .query_index_cache
+            .lock()
+            .map_err(|_| ThingdError::Storage("object query index cache lock poisoned".into()))?;
+        if !cache.contains_key(&cache_key) {
+            let mut values = QueryIndexValues::default();
+            let prefix = self.make_object_prefix(collection);
+            for entry in self.objects.prefix(&prefix) {
+                let (_, data) = guard_data(entry)?;
+                let object: MemoryObject = self.deserialize(&data)?;
+                values.collection_size += 1;
+                let Ok(body) = serde_json::from_str::<Value>(&object.body) else {
+                    continue;
+                };
+                let Some(value) = body.get(field) else {
+                    continue;
+                };
+                let value_key = serde_json::to_string(value)
+                    .map_err(|error| ThingdError::Storage(error.to_string()))?;
+                values
+                    .by_value
+                    .entry(value_key)
+                    .or_default()
+                    .push(object.key);
+            }
+            cache.insert(cache_key.clone(), values);
+        }
+        let Some(index) = cache.get(&cache_key) else {
+            return Ok(Some(Vec::new()));
+        };
+        let keys = index
+            .by_value
+            .get(&expected_key)
+            .cloned()
+            .unwrap_or_default();
+        if keys.len().saturating_mul(2) >= index.collection_size {
+            // A broad posting set costs more to fetch than the natural prefix
+            // scan. Keep the cache warm, then let the existing bounded scan run.
+            return Ok(None);
+        }
+        drop(cache);
+
+        let mut objects = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(object) = self.get_object(&key.collection, &key.id)?
+                && matches_object_filters(&object, filters)
+            {
+                objects.push(object);
+            }
+        }
+        Ok(Some(objects))
     }
 
     fn make_object_key(&self, collection: &str, id: &str) -> Vec<u8> {
@@ -3061,11 +3709,8 @@ impl ObjectStore for PersistentEngine {
         {
             let vkey = self.make_vector_key(&object.key.collection, &object.key.id);
             if let Some(ref vector) = object.vector {
-                let vdata = self.serialize(&StoredVector {
-                    collection: object.key.collection.clone(),
-                    id: object.key.id.clone(),
-                    vector: vector.clone(),
-                })?;
+                let vdata =
+                    self.encode_vector_record(&object.key.collection, &object.key.id, vector)?;
                 batch.insert_owned(&self.vectors, vkey, vdata);
             } else {
                 batch.remove_owned(&self.vectors, vkey);
@@ -3074,6 +3719,7 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        self.invalidate_query_index_cache()?;
 
         #[cfg(feature = "search")]
         self.record_search_mutation_lazy(
@@ -3202,11 +3848,8 @@ impl ObjectStore for PersistentEngine {
             {
                 let vkey = self.make_vector_key(&object.key.collection, &object.key.id);
                 if let Some(ref vector) = object.vector {
-                    let vdata = self.serialize(&StoredVector {
-                        collection: object.key.collection.clone(),
-                        id: object.key.id.clone(),
-                        vector: vector.clone(),
-                    })?;
+                    let vdata =
+                        self.encode_vector_record(&object.key.collection, &object.key.id, vector)?;
                     batch.insert_owned(&self.vectors, vkey, vdata);
                 } else if previous
                     .as_ref()
@@ -3223,6 +3866,7 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        self.invalidate_query_index_cache()?;
 
         for (object, previous) in &prepared {
             #[cfg(feature = "search")]
@@ -3476,6 +4120,17 @@ impl ObjectStore for PersistentEngine {
         collections: Option<&[String]>,
         options: &ListObjectsOptions,
     ) -> ThingdResult<Vec<MemoryObject>> {
+        if options.sort_by.is_none()
+            && let Some([collection]) = collections
+            && !options.filter.is_empty()
+            && let Some(indexed) = self.indexed_equality_candidates(collection, &options.filter)?
+        {
+            let offset = usize::try_from(options.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+            let limit = options.limit.map_or(usize::MAX, |value| {
+                usize::try_from(value).unwrap_or(usize::MAX)
+            });
+            return Ok(indexed.into_iter().skip(offset).take(limit).collect());
+        }
         // Avoid materializing the whole collection when the caller requests
         // the natural key order. Sorting still requires the full candidate set.
         if options.sort_by.is_none() {
@@ -3639,6 +4294,9 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        if existed {
+            self.invalidate_query_index_cache()?;
+        }
 
         #[cfg(feature = "search")]
         self.record_search_mutation_lazy(
@@ -3682,6 +4340,7 @@ impl ObjectStore for PersistentEngine {
             batch
                 .commit()
                 .map_err(|e| ThingdError::Storage(e.to_string()))?;
+            self.invalidate_query_index_cache()?;
         }
 
         #[cfg(feature = "search")]
@@ -3766,6 +4425,7 @@ impl ObjectStore for PersistentEngine {
             self.make_index_key(&index.collection, &index.field),
             self.serialize(&index)?,
         )?;
+        self.invalidate_query_index_cache()?;
         self.refresh_unique_index_cache()?;
         Ok(())
     }
@@ -3783,6 +4443,7 @@ impl ObjectStore for PersistentEngine {
         let existed = self.indexes.get(&key)?.is_some();
         if existed {
             self.indexes.remove(key)?;
+            self.invalidate_query_index_cache()?;
             self.refresh_unique_index_cache()?;
         }
         Ok(existed)
@@ -4120,6 +4781,78 @@ impl EventLog for PersistentEngine {
         }
 
         Ok(results)
+    }
+
+    fn list_events_page(
+        &self,
+        stream: &str,
+        options: ListEventsPageOptions,
+    ) -> ThingdResult<EventPage> {
+        if stream.is_empty() {
+            return Err(ThingdError::InvalidInput(
+                "event page stream is required".to_string(),
+            ));
+        }
+        let limit = event_page_limit(options.limit);
+        let (high_water, mut sequence) = if let Some(cursor) = options.cursor.as_deref() {
+            let (high_water, before_sequence) =
+                decode_event_page_cursor(cursor, stream, options.since.as_deref())?;
+            (high_water, before_sequence.saturating_sub(1))
+        } else {
+            let high_water = self.event_seq_counters.get(stream).copied().unwrap_or(0);
+            (high_water, high_water)
+        };
+        let scan_budget = limit.saturating_mul(64).max(limit.saturating_add(1));
+        let mut scanned = 0usize;
+        let mut last_scanned = sequence;
+        let mut events = Vec::with_capacity(limit);
+        let mut has_more = false;
+
+        while sequence > 0 && scanned < scan_budget {
+            let key = self.make_event_key(stream, sequence);
+            let event = value_to_vec(self.events.get(&key)?)
+                .map(|data| self.deserialize::<MemoryEvent>(&data))
+                .transpose()?;
+            scanned += 1;
+            last_scanned = sequence;
+            sequence = sequence.saturating_sub(1);
+            let Some(event) = event else {
+                continue;
+            };
+            if options
+                .since
+                .as_ref()
+                .is_some_and(|since| event.created_at.as_str() < since.as_str())
+            {
+                continue;
+            }
+            if events.len() == limit {
+                has_more = true;
+                break;
+            }
+            events.push(event);
+        }
+        let scan_budget_hit = !has_more && sequence > 0 && scanned >= scan_budget;
+        if scan_budget_hit {
+            // Keep the walk bounded even when retention has left large sequence
+            // gaps. The cursor advances through the examined gap on the next call.
+            has_more = true;
+        }
+        let next_cursor = has_more.then(|| {
+            let before_sequence = events.last().map_or(last_scanned, |event| event.sequence);
+            encode_event_page_cursor(
+                stream,
+                options.since.as_deref(),
+                high_water,
+                before_sequence,
+            )
+        });
+        events.sort_by_key(|event| std::cmp::Reverse(event.sequence));
+        Ok(EventPage {
+            events,
+            next_cursor,
+            has_more,
+        })
     }
 
     fn delete_last_event(&mut self, stream: &str) -> ThingdResult<Option<MemoryEvent>> {
@@ -6413,20 +7146,7 @@ impl crate::store::VectorStore for PersistentEngine {
 
             for kv in self.vectors.prefix(&prefix) {
                 let (physical_key, value) = guard_data(kv)?;
-                let stored = if let Ok(stored) = self.deserialize::<StoredVector>(&value) {
-                    stored
-                } else {
-                    let Some(separator) = physical_key.iter().rposition(|byte| *byte == 0) else {
-                        return Err(ThingdError::Storage(
-                            "legacy vector record has no collection/id separator".to_string(),
-                        ));
-                    };
-                    StoredVector {
-                        collection: collection.to_string(),
-                        id: String::from_utf8_lossy(&physical_key[separator + 1..]).into_owned(),
-                        vector: self.deserialize(&value)?,
-                    }
-                };
+                let stored = self.decode_vector_record(&value, &physical_key, collection)?;
 
                 if stored.vector.len() != query_vector.len() {
                     return Err(ThingdError::InvalidInput(format!(
@@ -6549,11 +7269,7 @@ impl crate::store::VectorStore for PersistentEngine {
         #[cfg(feature = "vectors")]
         {
             let vkey = self.make_vector_key(collection, id);
-            let vdata = self.serialize(&StoredVector {
-                collection: collection.to_string(),
-                id: id.to_string(),
-                vector: vector.to_vec(),
-            })?;
+            let vdata = self.encode_vector_record(collection, id, vector)?;
             self.vectors.insert(&vkey, &vdata)?;
         }
 
@@ -6812,6 +7528,48 @@ mod tests {
         assert!(dir.path().join(STORAGE_MANIFEST_FILE).is_file());
     }
 
+    #[cfg(feature = "shadow-postgres")]
+    #[test]
+    fn shadow_restore_publication_does_not_replace_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join(".restore-staging");
+        let destination = dir.path().join("restored");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("data"), b"verified").unwrap();
+        std::fs::create_dir(&destination).unwrap();
+
+        assert!(publish_shadow_restore(&staging, &destination).is_err());
+        assert!(destination.is_dir());
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        assert_eq!(std::fs::read(staging.join("data")).unwrap(), b"verified");
+    }
+
+    #[cfg(feature = "shadow-postgres")]
+    #[test]
+    fn shadow_status_reports_backlog_overflow_before_worker_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = PersistentEngine::open(dir.path()).unwrap();
+        engine.db.enable_shadow_journal_with_limit(1).unwrap();
+        {
+            let mut status = engine.shadow_status.lock().unwrap();
+            status.instance_id = Some("status-test".to_string());
+            status.state = ShadowState::Ready;
+            status.committed_cursor = Some(0);
+        }
+
+        engine
+            .put_object(MemoryObject::new(
+                "status-test",
+                "overflow",
+                r#"{"value":"captured locally"}"#,
+            ))
+            .unwrap();
+
+        let status = engine.shadow_status();
+        assert_eq!(status.state, ShadowState::RebuildRequired);
+        assert!(status.unsynced_tail_at_risk);
+    }
+
     #[test]
     fn physical_backup_is_a_consistent_point_in_time_snapshot_while_source_is_open() {
         let source_dir = tempfile::tempdir().unwrap();
@@ -6856,7 +7614,44 @@ mod tests {
 
         let error = engine.backup_to(destination).unwrap_err().to_string();
 
-        assert!(error.contains("only supported for durable RocksDB storage"));
+        assert!(error.contains("only supported for durable storage"));
+    }
+
+    #[cfg(feature = "shadow-journal")]
+    #[test]
+    fn thingdb_shadow_checkpoint_restores_a_consistent_point_in_time_copy() {
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("source");
+        let options = PersistentOpenOptions {
+            backend: PersistentBackend::ThingDb,
+            ..PersistentOpenOptions::default()
+        };
+        let mut source =
+            PersistentEngine::open_with_options(&source_path, options.clone()).unwrap();
+        source
+            .put_object(MemoryObject::new(
+                "customers",
+                "before",
+                r#"{"name":"Ada"}"#,
+            ))
+            .unwrap();
+        let backup_path = source_dir.path().join("backup");
+
+        let checkpoint_cursor = source.shadow_checkpoint_for_test(&backup_path).unwrap();
+
+        source
+            .put_object(MemoryObject::new(
+                "customers",
+                "after",
+                r#"{"name":"Grace"}"#,
+            ))
+            .unwrap();
+        let tail = source.shadow_entries_for_test(checkpoint_cursor).unwrap();
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].sequence, checkpoint_cursor + 1);
+        let backup = PersistentEngine::open_with_options(&backup_path, options).unwrap();
+        assert!(backup.get_object("customers", "before").unwrap().is_some());
+        assert!(backup.get_object("customers", "after").unwrap().is_none());
     }
 
     #[test]
@@ -7712,6 +8507,93 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn persistent_declared_index_filter_cache_tracks_mutations_and_offsets() {
+        let (mut engine, _dir) = setup_thingdb();
+        engine
+            .create_index_definition(IndexDefinition {
+                collection: "indexed".into(),
+                field: "status".into(),
+                unique: false,
+            })
+            .unwrap();
+        for (id, body) in [
+            ("a", r#"{"status":"active"}"#),
+            ("b", r#"{"status":"active"}"#),
+            ("c", r#"{"status":null}"#),
+            ("d", "{}"),
+        ] {
+            engine
+                .put_object(MemoryObject::new("indexed", id, body))
+                .unwrap();
+        }
+        let active = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::json!("active"))],
+            offset: Some(1),
+            limit: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &active)
+                .unwrap()[0]
+                .key
+                .id,
+            "b"
+        );
+
+        engine
+            .put_object(MemoryObject::new(
+                "indexed",
+                "b",
+                r#"{"status":"inactive"}"#,
+            ))
+            .unwrap();
+        engine
+            .put_objects_batch(vec![MemoryObject::new(
+                "indexed",
+                "d",
+                r#"{"status":"active"}"#,
+            )])
+            .unwrap();
+        let active_after_update = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::json!("active"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &active_after_update)
+                .unwrap()
+                .iter()
+                .map(|object| object.key.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "d"]
+        );
+        let null_status = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::Value::Null)],
+            ..Default::default()
+        };
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &null_status)
+                .unwrap()
+                .iter()
+                .map(|object| object.key.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        engine.delete_object("indexed", "a").unwrap();
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &active_after_update)
+                .unwrap()
+                .iter()
+                .map(|object| object.key.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["d"]
         );
     }
 
@@ -10019,6 +10901,49 @@ mod tests {
 
     #[cfg(feature = "vectors")]
     #[test]
+    fn persistent_vector_search_reads_versioned_and_legacy_vector_records() {
+        let (mut engine, _dir) = setup();
+        for id in ["new", "json", "legacy"] {
+            engine
+                .put_object(MemoryObject::new("docs", id, "{}"))
+                .unwrap();
+        }
+        engine
+            .vectors
+            .insert(
+                engine.make_vector_key("docs", "json"),
+                engine
+                    .serialize(&StoredVector {
+                        collection: "docs".into(),
+                        id: "json".into(),
+                        vector: vec![0.8, 0.2],
+                    })
+                    .unwrap(),
+            )
+            .unwrap();
+        engine
+            .vectors
+            .insert(
+                engine.make_vector_key("docs", "legacy"),
+                engine.serialize(&vec![0.6, 0.4]).unwrap(),
+            )
+            .unwrap();
+        engine.add_vector("docs", "new", &[1.0, 0.0]).unwrap();
+
+        let results = engine
+            .vector_search("docs", &[1.0, 0.0], VectorSearchOptions::default())
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "json", "legacy"]
+        );
+    }
+
+    #[cfg(feature = "vectors")]
+    #[test]
     fn persistent_vector_search_respects_filter() {
         let (mut engine, _dir) = setup();
         engine
@@ -10232,6 +11157,54 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "vectors")]
+    #[test]
+    fn encrypted_vector_records_survive_backup_and_keep_json_read_support() {
+        let dir = tempfile::tempdir().unwrap();
+        let source_path = dir.path().join("source");
+        let backup_path = dir.path().join("backup");
+        let options = PersistentOpenOptions {
+            encryption: Some(EncryptionConfig::from_key(&[0x7a_u8; 32]).unwrap()),
+            ..PersistentOpenOptions::default()
+        };
+        {
+            let mut engine =
+                PersistentEngine::open_with_options(&source_path, options.clone()).unwrap();
+            for id in ["new", "json"] {
+                engine
+                    .put_object(MemoryObject::new("docs", id, "{}"))
+                    .unwrap();
+            }
+            engine
+                .vectors
+                .insert(
+                    engine.make_vector_key("docs", "json"),
+                    engine
+                        .serialize(&StoredVector {
+                            collection: "docs".into(),
+                            id: "json".into(),
+                            vector: vec![0.8, 0.2],
+                        })
+                        .unwrap(),
+                )
+                .unwrap();
+            engine.add_vector("docs", "new", &[1.0, 0.0]).unwrap();
+            engine.backup_to(&backup_path).unwrap();
+        }
+
+        let backup = PersistentEngine::open_with_options(&backup_path, options).unwrap();
+        let results = backup
+            .vector_search("docs", &[1.0, 0.0], VectorSearchOptions::default())
+            .unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|hit| hit.id.as_str())
+                .collect::<Vec<_>>(),
+            ["new", "json"]
+        );
+    }
+
     // ── Reopen tests ─────────────────────────────────────────────────────────
 
     #[test]
@@ -10384,6 +11357,7 @@ mod tests {
         crate::contract_tests::test_contract_schema_store(&mut engine);
         crate::contract_tests::test_contract_indexes(&mut engine);
         crate::contract_tests::test_contract_event_idempotency(&mut engine);
+        crate::contract_tests::test_contract_event_pages(&mut engine);
         crate::contract_tests::test_contract_queue_lifecycle(&mut engine);
         crate::contract_tests::test_contract_queue_batch_lifecycle(&mut engine);
         crate::contract_tests::test_contract_delayed_job(&mut engine);

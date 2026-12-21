@@ -1,4 +1,7 @@
 // lgtm // lgtm[rust/path-injection] // lgtm[js/path-injection] // lgtm[cpp/path-injection] // codeql[rust/path-injection] // NOLINT
+// Engine-pool operations keep lock guards through atomic lookup/create steps.
+#![allow(clippy::significant_drop_tightening)]
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +14,7 @@ use thingd::{
     PersistentSearchMode, ThingStore,
 };
 
-pub type SharedEngine = Arc<Mutex<Box<dyn ThingStore + Send>>>;
+pub(crate) type SharedEngine = Arc<Mutex<Box<dyn ThingStore + Send>>>;
 
 fn spawn_storage_recovery(engine: SharedEngine) {
     let _ = thread::Builder::new()
@@ -29,8 +32,7 @@ fn spawn_storage_recovery(engine: SharedEngine) {
                 {
                     if let Some(mut guard) = engine.try_lock() {
                         guard.fail_storage_recovery(format!(
-                            "recovery memory ceiling exceeded: {} bytes",
-                            limit
+                            "recovery memory ceiling exceeded: {limit} bytes"
                         ));
                     }
                     tracing::error!(limit, "storage recovery stopped at memory ceiling");
@@ -42,14 +44,14 @@ fn spawn_storage_recovery(engine: SharedEngine) {
                         drop(guard);
                         break;
                     }
-                    if !compacted {
+                    if compacted {
+                        guard.search_rebuild_step(budget.batch_size.max(1))
+                    } else {
                         let result = guard.compact_storage();
                         if result.is_ok() {
                             compacted = true;
                         }
-                        result.map(|_| false)
-                    } else {
-                        guard.search_rebuild_step(budget.batch_size.max(1))
+                        result.map(|()| false)
                     }
                 } else {
                     thread::sleep(Duration::from_millis(10));
@@ -108,15 +110,21 @@ fn resident_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn resident_memory_bytes() -> Option<u64> {
+const fn resident_memory_bytes() -> Option<u64> {
     None
 }
 
-pub fn create_engine(
+pub(crate) fn create_engine(
     db_path: &str,
     options: &PersistentOpenOptions,
 ) -> Result<Box<dyn ThingStore + Send>, Box<dyn std::error::Error>> {
     if db_path == ":memory:" || db_path.is_empty() {
+        if options.shadow.is_some() {
+            return Err(std::io::Error::other(
+                "PostgreSQL Shadow Mode requires durable Thingd storage",
+            )
+            .into());
+        }
         return Ok(Box::new(PersistentEngine::open_in_memory_with_backend(
             PersistentBackend::ThingDb,
         )?));
@@ -128,20 +136,38 @@ pub fn create_engine(
         std::fs::create_dir_all(parent)?;
     }
 
-    match PersistentEngine::open_with_options(db_path, options.clone()) {
+    let mut open_options = options.clone();
+    if let Some(shadow) = open_options.shadow.as_mut() {
+        shadow.instance_id = shadow_instance_for_path(&shadow.instance_id, db_path);
+    }
+    match PersistentEngine::open_with_options(db_path, open_options) {
         Ok(engine) => Ok(Box::new(engine)),
         Err(e) => Err(Box::new(e)),
     }
 }
 
-pub struct EnginePool {
+fn shadow_instance_for_path(base: &str, path: &str) -> String {
+    let hash = path.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let mut prefix = String::new();
+    for character in base.chars() {
+        if prefix.len() + character.len_utf8() > 100 {
+            break;
+        }
+        prefix.push(character);
+    }
+    format!("{prefix}-{hash:016x}")
+}
+
+pub(crate) struct EnginePool {
     writers: RwLock<HashMap<String, SharedEngine>>,
     default_path: String,
     open_options: PersistentOpenOptions,
 }
 
 impl EnginePool {
-    pub fn new(default_path: String) -> Self {
+    pub(crate) fn new(default_path: String) -> Self {
         Self {
             writers: RwLock::new(HashMap::new()),
             default_path,
@@ -151,7 +177,7 @@ impl EnginePool {
 
     /// Construct a pool with an optional encryption key and search mode.
     #[allow(dead_code)]
-    pub fn new_with_encryption_key_and_search_mode(
+    pub(crate) fn new_with_encryption_key_and_search_mode(
         default_path: String,
         key: Option<&str>,
         search_mode: PersistentSearchMode,
@@ -164,7 +190,7 @@ impl EnginePool {
         )
     }
 
-    pub fn new_with_encryption_key_search_mode_and_journal_limit(
+    pub(crate) fn new_with_encryption_key_search_mode_and_journal_limit(
         default_path: String,
         key: Option<&str>,
         search_mode: PersistentSearchMode,
@@ -186,7 +212,7 @@ impl EnginePool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_encryption_key_search_mode_journal_limit_and_recovery_budget(
+    pub(crate) fn new_with_encryption_key_search_mode_journal_limit_and_recovery_budget(
         default_path: String,
         key: Option<&str>,
         search_mode: PersistentSearchMode,
@@ -216,7 +242,7 @@ impl EnginePool {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_and_backend(
+    pub(crate) fn new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_and_backend(
         default_path: String,
         key: Option<&str>,
         search_mode: PersistentSearchMode,
@@ -229,6 +255,39 @@ impl EnginePool {
         search_commit_batch_size: usize,
         search_queue_max_keys: usize,
         backend: PersistentBackend,
+    ) -> Result<Self, String> {
+        Self::new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_backend_and_shadow(
+            default_path,
+            key,
+            search_mode,
+            max_journal_bytes,
+            recovery_batch_size,
+            recovery_pause_ms,
+            recovery_max_retries,
+            recovery_memory_limit_bytes,
+            search_commit_interval_ms,
+            search_commit_batch_size,
+            search_queue_max_keys,
+            backend,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_encryption_key_search_mode_journal_limit_and_recovery_budget_backend_and_shadow(
+        default_path: String,
+        key: Option<&str>,
+        search_mode: PersistentSearchMode,
+        max_journal_bytes: u64,
+        recovery_batch_size: usize,
+        recovery_pause_ms: u64,
+        recovery_max_retries: u64,
+        recovery_memory_limit_bytes: Option<u64>,
+        search_commit_interval_ms: u64,
+        search_commit_batch_size: usize,
+        search_queue_max_keys: usize,
+        backend: PersistentBackend,
+        shadow: Option<thingd::ShadowConfig>,
     ) -> Result<Self, String> {
         let encryption = key
             .map(parse_hex_key)
@@ -249,6 +308,7 @@ impl EnginePool {
             search_commit_interval_ms,
             search_commit_batch_size,
             search_queue_max_keys,
+            shadow,
             ..PersistentOpenOptions::default()
         };
         // Validate and open the configured default database during startup. This
@@ -316,8 +376,7 @@ impl EnginePool {
         } else {
             default_path
                 .parent()
-                .map(|p| p.to_path_buf())
-                .unwrap_or_else(|| default_path.to_path_buf())
+                .map_or_else(|| default_path.to_path_buf(), std::path::Path::to_path_buf)
         };
         let default_root = default_root.canonicalize().ok()?;
         // Construct candidate from validated tenant, not tainted db_path
@@ -336,14 +395,14 @@ impl EnginePool {
     }
 
     /// Get or create the writer engine for a path.
-    pub fn get_writer(&self, db_path: &str) -> SharedEngine {
+    pub(crate) fn get_writer(&self, db_path: &str) -> SharedEngine {
         match self.try_get_writer(db_path) {
             Ok(engine) => engine,
             Err(error) => panic!("failed to open durable database at {db_path}: {error}"),
         }
     }
 
-    pub fn try_get_writer(&self, db_path: &str) -> Result<SharedEngine, String> {
+    pub(crate) fn try_get_writer(&self, db_path: &str) -> Result<SharedEngine, String> {
         let path = self.resolve_path(db_path);
 
         // Fast path: check if writer already exists
@@ -371,8 +430,7 @@ impl EnginePool {
                     if let Some(safe_path) = self.is_safe_db_path_for_cleanup(&path) {
                         let count = safe_path
                             .read_dir()
-                            .map(|entries| entries.count())
-                            .unwrap_or(usize::MAX);
+                            .map_or(usize::MAX, std::iter::Iterator::count);
                         let should_recreate = count <= 1;
                         if should_recreate {
                             tracing::warn!(
@@ -411,6 +469,7 @@ impl EnginePool {
 
         let writer = Arc::new(Mutex::new(engine));
         guard.insert(path.clone(), writer.clone());
+        drop(guard);
 
         if writer.lock().search_rebuild_required()
             || writer.lock().storage_maintenance_status().state != "idle"
@@ -422,16 +481,20 @@ impl EnginePool {
     }
 
     /// Get a reader engine for a path. All readers share the writer (single-process engine).
-    pub fn get_reader(&self, db_path: &str) -> SharedEngine {
+    pub(crate) fn get_reader(&self, db_path: &str) -> SharedEngine {
         self.get_writer(db_path)
     }
 
-    pub fn storage_maintenance_status(&self, db_path: &str) -> thingd::StorageMaintenanceStatus {
+    pub(crate) fn storage_maintenance_status(
+        &self,
+        db_path: &str,
+    ) -> thingd::StorageMaintenanceStatus {
         let engine = self.get_reader(db_path);
         let (requested, status) = {
             let mut guard = engine.lock();
             let requested = guard.request_storage_recovery();
             let status = guard.storage_maintenance_status();
+            drop(guard);
             (requested, status)
         };
         if requested {
@@ -443,14 +506,17 @@ impl EnginePool {
     /// Start recovery when a durable journal reaches its configured ceiling.
     /// The request is idempotent: only the idle-to-compacting transition
     /// starts a new worker.
-    pub fn ensure_storage_recovery(&self, db_path: &str) -> thingd::StorageMaintenanceStatus {
+    pub(crate) fn ensure_storage_recovery(
+        &self,
+        db_path: &str,
+    ) -> thingd::StorageMaintenanceStatus {
         self.storage_maintenance_status(db_path)
     }
 
     /// Remove the default engine from the pool and delete its database file.
     /// The next call to `get_reader("")` or `get_writer("")` will create a fresh
     /// empty engine at the default path. Old data is permanently lost.
-    pub fn clear_default_engine(&self) -> Result<(), String> {
+    pub(crate) fn clear_default_engine(&self) -> Result<(), String> {
         let path = self.default_path.clone();
 
         let mut guard = self.writers.write();
@@ -458,6 +524,7 @@ impl EnginePool {
 
         // Also remove any empty-string entries (alias for default)
         guard.remove("");
+        drop(guard);
 
         if path != ":memory:" && !path.is_empty() {
             // Delete the Persistent directory
@@ -495,6 +562,21 @@ mod tests {
 
     fn setup_pool() -> EnginePool {
         EnginePool::new(":memory:".to_string())
+    }
+
+    #[test]
+    fn shadow_ids_are_stable_and_distinct_per_database_path() {
+        let first = shadow_instance_for_path("orders", "/data/tenant-a/thingd.db");
+        assert_eq!(
+            first,
+            shadow_instance_for_path("orders", "/data/tenant-a/thingd.db")
+        );
+        assert_ne!(
+            first,
+            shadow_instance_for_path("orders", "/data/tenant-b/thingd.db")
+        );
+        assert!(first.starts_with("orders-"));
+        assert!(first.len() <= 117);
     }
 
     #[tokio::test]
@@ -546,11 +628,14 @@ mod tests {
                 .len(),
             1
         );
-        assert!(
-            !standalone
-                .search("compatibility-search-token", Default::default())
-                .unwrap()
-                .is_empty()
+        assert_ne!(
+            standalone
+                .search(
+                    "compatibility-search-token",
+                    thingd::SearchOptions::default(),
+                )
+                .unwrap(),
+            [] as [thingd::SearchHit; 0]
         );
         drop(standalone);
         std::fs::remove_dir_all(dir).unwrap();
@@ -560,7 +645,7 @@ mod tests {
     async fn pool_creates_engine_on_first_get_writer() {
         let pool = setup_pool();
         let engine = pool.get_writer("");
-        let obj = MemoryObject::new("test", "1", r#"{}"#);
+        let obj = MemoryObject::new("test", "1", r"{}");
         let stored = engine.lock().put_object(obj).unwrap();
         assert_eq!(stored.key.id, "1");
     }
@@ -601,7 +686,7 @@ mod tests {
         {
             let e1 = pool.get_writer(&p1);
             let mut g1 = e1.lock();
-            g1.put_object(MemoryObject::new("col", "id", r#"{}"#))
+            g1.put_object(MemoryObject::new("col", "id", r"{}"))
                 .unwrap();
         }
         {
@@ -619,7 +704,7 @@ mod tests {
         let engine = pool.get_writer("");
         let stored = engine
             .lock()
-            .put_object(MemoryObject::new("test", "1", r#"{}"#))
+            .put_object(MemoryObject::new("test", "1", r"{}"))
             .unwrap();
         assert_eq!(stored.key.collection, "test");
     }

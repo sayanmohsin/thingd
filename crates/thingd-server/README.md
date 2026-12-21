@@ -80,6 +80,9 @@ Configure via environment variables or a YAML config file pointed at by `THINGD_
 | `THINGD_PORT` | `7377` | HTTP port |
 | `THINGD_DATABASE` | `thingd.db` | persistent database directory |
 | `THINGD_STORAGE_BACKEND` | `rocksdb` | durable backend: `rocksdb` or experimental `thingdb` |
+| `THINGD_SHADOW_POSTGRES_URL` | — | optional PostgreSQL destination for asynchronous Shadow Mode; inject as a secret |
+| `THINGD_SHADOW_INSTANCE_ID` | `thingd-default` | stable unique ID for this Thingd database in the shadow destination |
+| `THINGD_SHADOW_POLL_INTERVAL_MS` | `200` | worker poll delay after catching up |
 | `THINGD_ENCRYPTION_KEY` | — | optional 64-character hexadecimal key for encrypted persistent storage |
 | `THINGD_SEARCH_MODE` | `persistent` | `persistent`, `persistent-async`, `persistent-no-rebuild`, or `disabled` |
 | `THINGD_SEARCH_COMMIT_INTERVAL_MS` | `250` | Maximum debounce before coalesced Tantivy commits |

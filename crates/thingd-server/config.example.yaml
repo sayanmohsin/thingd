@@ -9,6 +9,14 @@ server:
   database: "/data/thingd.db"
   # Durable backend: "rocksdb" (default) or experimental "thingdb".
   storage_backend: "rocksdb"
+  # Optional PostgreSQL recovery shadow. Prefer environment secret injection:
+  # THINGD_SHADOW_POSTGRES_URL, THINGD_SHADOW_INSTANCE_ID,
+  # THINGD_SHADOW_POLL_INTERVAL_MS, THINGD_SHADOW_MAX_BACKLOG_BYTES.
+  shadow_postgres_url: null
+  shadow_instance_id: "thingd-default"
+  shadow_poll_interval_ms: 200
+  # Maximum local backlog and remote per-generation journal bytes.
+  shadow_max_backlog_bytes: 67108864
   # Optional 64-character hexadecimal key; prefer THINGD_ENCRYPTION_KEY.
   encryption_key: null
   # Use "persistent-async" for bounded eventual search indexing, or

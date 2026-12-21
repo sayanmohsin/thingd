@@ -67,6 +67,11 @@ runtime choices. The [benchmark guide](./docs/benchmarks.md) separates raw
 key/value database comparisons from Thingd semantic workloads. Comparable
 cross-database results are pending; no general speed claim is made.
 
+For an asynchronous off-host recovery copy, see [PostgreSQL Shadow Mode](./docs/shadow-mode.md)
+and the [provider extension guide](./docs/shadow-provider-guide.md).
+It keeps local storage active, exposes the last PostgreSQL committed cursor,
+and supports operator-initiated restore from the shadow generation.
+
 ## Status
 
 `thingd` is in early-to-mid stage prototype (0.x track). The core engine,
@@ -84,7 +89,7 @@ See the [public documentation index](https://github.com/sayanmohsin/thingd/blob/
 - **CLI** (`@thingd/cli`) — TUI dashboard, 30+ subcommands (search, objects, events, queues, export/import/snapshot/backup, doctor, bench, db maintenance). Support for importing from Postgres/MySQL via sidecar REST.
 - **Optional schema files** — custom `schema.thingd` syntax, Rust parsing, validation, canonical JSON, and stable schema hashes via `thingd schema check`.
 - **Provider-neutral replication** — synchronize one explicit Thingd source to one replica, including objects, deletes, tombstones, events, cursors, snapshots, provenance, and quarantined conflicts.
-- **MCP server** — 51 SDK tools, stdio + Streamable HTTP, audit events, collection allowlists, and read-only mode; the Rust sidecar exposes 41 core tools (scheduler tools are SDK-only)
+- **MCP server** — 52 SDK tools, stdio + Streamable HTTP, audit events, collection allowlists, and read-only mode; the Rust sidecar exposes 42 core tools (scheduler tools are SDK-only)
 - **Docker** — runtime image, compose + K8s for leader/follower cluster
 - **CI/tooling** — Release Please, biome, lefthook, doc tests, cargo audit, cargo deny, CodeQL
 
@@ -511,7 +516,7 @@ const hits = await db.search("customers who upgraded after a failed deployment",
 
 ## MCP-native access
 
-thingd ships with 51 SDK MCP tools (search,
+thingd ships with 52 SDK MCP tools (search,
 objects, events, queues, links, aggregate, schema, NLQ, vector). Every primitive is accessible through stdio
 or Streamable HTTP — see the [MCP tools reference](docs/api-spec/mcp-tools.md)
 for all tools with schemas and examples.

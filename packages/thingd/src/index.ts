@@ -43,6 +43,12 @@ export type {
   ThingDEncryptionOptions,
   ThingDOpenConfig,
   ThingDOpenOptions,
+  ThingDShadowOptions,
+  ThingDShadowProvider,
+  ThingDShadowProviderOptions,
+  ThingDShadowRestoreOptions,
+  ThingDShadowRestoreResult,
+  ThingDShadowStatus,
 } from "./thingd.js";
 export { ThingD } from "./thingd.js";
 export type {
@@ -56,12 +62,14 @@ export type {
   ConnectorSchema,
   ConnectorSyncOptions,
   ConnectorSyncResult,
+  EventPage,
   FieldSchema,
   FilterOperator,
   Link,
   LinkDirection,
   LinkQueryOptions,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   LocalThingDConnection,
   MemoryEvent,

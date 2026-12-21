@@ -418,6 +418,23 @@ Sort specification for list queries.
 |-------|------|---------|-------------|
 | `fromSequence` | number | — | Only return events with sequence > this value |
 | `limit` | number | — | Maximum events to return |
+| `since` | string | — | Only return events created at or after this ISO 8601 timestamp |
+
+### ListEventsPageOptions
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `cursor` | string | — | Opaque continuation cursor for the same stream and `since` filter |
+| `limit` | number | `100` | Maximum events in the page; capped at 1,000 |
+| `since` | string | — | Only return events created at or after this ISO 8601 timestamp |
+
+### EventPage
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `events` | StoredMemoryEvent[] | Events in newest-first sequence order |
+| `hasMore` | boolean | Whether another page is available |
+| `nextCursor` | string? | Opaque cursor for the next page when `hasMore` is true |
 
 ### QueueJobOptions
 

@@ -9,6 +9,7 @@
     "postinstall": "lefthook install 2>/dev/null || true",
     "build": "pnpm -r --if-present build",
     "bench:node": "pnpm build && node packages/thingd/bench/node-bench.mjs",
+    "bench:api": "pnpm --filter @thingd/sdk build && node packages/thingd/bench/api-bench.mjs",
     "bench:rust": "cargo run --release -p thingd --example storage_bench --features persistent,search,vectors",
     "bench:rust:smoke": "cargo run --release -p thingd --example storage_bench --features persistent,search,vectors -- --iterations 10 --seed 42 --backend all",
     "bench:rust:structured": "cargo run --release -p thingd --example storage_bench --features persistent,search,vectors -- --iterations 1000 --repetitions 5 --seed 42 --backend all --reliability --phase structured --output target/storage-benchmark.json --history target/storage-benchmark-history.jsonl",

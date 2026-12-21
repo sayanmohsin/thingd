@@ -258,6 +258,29 @@ export function registerThingdTools(
   );
 
   server.registerTool(
+    "thing_events_page",
+    {
+      title: "Page Events",
+      description:
+        "Read a stable newest-first page from one event stream. Pass nextCursor unchanged to continue the same traversal.",
+      inputSchema: {
+        stream: z.string().min(1),
+        cursor: z.string().optional(),
+        limit: z.number().int().positive().max(1_000).optional(),
+        since: z.string().optional(),
+      },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async ({ stream, cursor, limit, since }) =>
+      jsonResult(await db.events.listPage(stream, { cursor, limit, since }))
+  );
+
+  server.registerTool(
     "thing_queue_push",
     {
       title: "Push Queue Job",

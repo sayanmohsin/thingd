@@ -47,6 +47,8 @@ await db.events.append("audit:notes", {
   type: "note.created",
   text: "hello-world was created",
 });
+const eventPage = await db.events.listPage("audit:notes", { limit: 20 });
+console.log(eventPage.events, eventPage.hasMore);
 
 // Enqueue a background job
 await db.queue("index").push(

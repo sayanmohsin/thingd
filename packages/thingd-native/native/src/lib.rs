@@ -12,13 +12,16 @@ use napi::bindgen_prelude::{Error, Result};
 use napi_derive::napi;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(feature = "shadow-postgres")]
+use thingd::ShadowConfig;
 use thingd::{
     AggregateFunction, AggregateOptions, AggregateStore, EncryptionConfig, EventLog,
     IndexDefinition, Link, LinkDirection, LinkQueryOptions, LinkStore, ListEventsOptions,
-    ListObjectsOptions, MemoryEvent, MemoryObject, MigrationRecord, ObjectStore, PersistentBackend,
-    PersistentEngine, PersistentOpenOptions, PutObjectOptions, QueueClaimOptions, QueueJob,
-    QueueJobStatus, QueueNackOptions, QueueStore, SchemaOptions, SchemaStore, SearchOptions,
-    Searcher, StoredSchema, TimeSeriesOptions, VectorSearchOptions, VectorStore,
+    ListEventsPageOptions, ListObjectsOptions, MemoryEvent, MemoryObject, MigrationRecord,
+    ObjectStore, PersistentBackend, PersistentEngine, PersistentOpenOptions, PutObjectOptions,
+    QueueClaimOptions, QueueJob, QueueJobStatus, QueueNackOptions, QueueStore, SchemaOptions,
+    SchemaStore, SearchOptions, Searcher, StoredSchema, TimeSeriesOptions, VectorSearchOptions,
+    VectorStore,
 };
 use thingd_schema::parse as parse_schema_source;
 
@@ -48,25 +51,41 @@ struct BatchJobInput {
     delay_ms: i64,
 }
 
+#[napi(object)]
+pub struct NativeShadowConfig {
+    pub provider: String,
+    pub connection_string: String,
+    pub instance_id: String,
+    pub poll_interval_ms: Option<u32>,
+    pub max_backlog_bytes: Option<u32>,
+}
+
 /// Wraps a MutexGuard on `Option<PersistentEngine>`.
-/// Derefs to `PersistentEngine` — panics on access after `close()`.
+/// `lock_store()` guarantees the inner `Option` is `Some` before constructing `EngineGuard`.
 struct EngineGuard<'a>(MutexGuard<'a, Option<PersistentEngine>>);
 
 impl<'a> Deref for EngineGuard<'a> {
     type Target = PersistentEngine;
     fn deref(&self) -> &PersistentEngine {
-        self.0
-            .as_ref()
-            .expect("cannot access PersistentEngine after close()")
+        match self.0.as_ref() {
+            Some(engine) => engine,
+            None => unreachable!("EngineGuard is only constructed when store is open"),
+        }
     }
 }
 
 impl<'a> DerefMut for EngineGuard<'a> {
     fn deref_mut(&mut self) -> &mut PersistentEngine {
-        self.0
-            .as_mut()
-            .expect("cannot access PersistentEngine after close()")
+        match self.0.as_mut() {
+            Some(engine) => engine,
+            None => unreachable!("EngineGuard is only constructed when store is open"),
+        }
     }
+}
+
+fn nonnegative_u64(value: i64, field: &str) -> Result<u64> {
+    u64::try_from(value)
+        .map_err(|_| Error::from_reason(format!("{field} must be a non-negative integer")))
 }
 
 #[napi]
@@ -115,6 +134,89 @@ fn enforce_native_batch_limit(count: usize, label: &str) -> Result<()> {
 
 #[napi]
 impl NativeThingStore {
+    #[napi(js_name = "restoreShadow")]
+    pub fn restore_shadow(
+        provider: String,
+        connection_string: String,
+        instance_id: String,
+        destination: String,
+        backend: String,
+        encryption_key: Option<String>,
+    ) -> Result<String> {
+        let backend = match backend.as_str() {
+            "rocksdb" => PersistentBackend::RocksDb,
+            "thingdb" => PersistentBackend::ThingDb,
+            _ => return Err(Error::from_reason("backend must be rocksdb or thingdb")),
+        };
+        let encryption = encryption_key
+            .as_deref()
+            .map(parse_hex_key)
+            .transpose()
+            .map_err(napi_error)?
+            .map(|key| EncryptionConfig::from_key(&key))
+            .transpose()
+            .map_err(napi_error)?;
+        #[cfg(feature = "shadow-postgres")]
+        {
+            PersistentEngine::restore_shadow_from_provider(
+                &provider,
+                &connection_string,
+                &instance_id,
+                destination,
+                backend,
+                encryption,
+            )
+            .map(|cursor| cursor.to_string())
+            .map_err(napi_error)
+        }
+        #[cfg(not(feature = "shadow-postgres"))]
+        {
+            let _ = (
+                provider,
+                connection_string,
+                instance_id,
+                destination,
+                backend,
+                encryption,
+            );
+            Err(Error::from_reason(
+                "this native Thingd build does not include PostgreSQL Shadow Mode",
+            ))
+        }
+    }
+
+    #[napi(js_name = "shadowStatusJson")]
+    pub fn shadow_status_json(&self) -> Result<Option<String>> {
+        let store = self.lock_store()?;
+        #[cfg(feature = "shadow-postgres")]
+        {
+            let status = store.shadow_status();
+            let state = match status.state {
+                thingd::ShadowState::Disabled => "disabled",
+                thingd::ShadowState::Starting => "starting",
+                thingd::ShadowState::Syncing => "syncing",
+                thingd::ShadowState::Ready => "ready",
+                thingd::ShadowState::Degraded => "degraded",
+                thingd::ShadowState::RebuildRequired => "rebuild_required",
+                thingd::ShadowState::Failed => "failed",
+            };
+            serde_json::to_string(&serde_json::json!({
+                "instanceId": status.instance_id,
+                "state": state,
+                "committedCursor": status.committed_cursor.map(|cursor| cursor.to_string()),
+                "unsyncedTailAtRisk": status.unsynced_tail_at_risk,
+                "lastError": status.last_error,
+            }))
+            .map(Some)
+            .map_err(|error| Error::from_reason(error.to_string()))
+        }
+        #[cfg(not(feature = "shadow-postgres"))]
+        {
+            let _ = store;
+            Ok(None)
+        }
+    }
+
     #[napi]
     pub fn backup_to(&self, path: String) -> Result<()> {
         let store = self.lock_store()?;
@@ -134,7 +236,16 @@ impl NativeThingStore {
     }
 
     #[napi(factory)]
-    pub fn open(path: String, encryption_key: Option<String>) -> Result<Self> {
+    pub fn open(
+        path: String,
+        encryption_key: Option<String>,
+        shadow: Option<NativeShadowConfig>,
+    ) -> Result<Self> {
+        if (path == ":memory:" || path.is_empty()) && shadow.is_some() {
+            return Err(Error::from_reason(
+                "PostgreSQL Shadow Mode requires durable native storage",
+            ));
+        }
         let encryption = encryption_key
             .as_deref()
             .map(parse_hex_key)
@@ -144,12 +255,38 @@ impl NativeThingStore {
             .transpose()
             .map_err(napi_error)?;
         let has_encryption = encryption.is_some();
+        #[cfg(feature = "shadow-postgres")]
+        let shadow = shadow
+            .map(|shadow| -> Result<ShadowConfig> {
+                let mut config = ShadowConfig::from_provider(
+                    &shadow.provider,
+                    shadow.connection_string,
+                    shadow.instance_id,
+                )
+                .map_err(napi_error)?;
+                if let Some(interval) = shadow.poll_interval_ms {
+                    config = config.with_poll_interval_ms(u64::from(interval));
+                }
+                if let Some(max_backlog_bytes) = shadow.max_backlog_bytes {
+                    config = config.with_max_backlog_bytes(u64::from(max_backlog_bytes));
+                }
+                Ok(config)
+            })
+            .transpose()?;
+        #[cfg(not(feature = "shadow-postgres"))]
+        if shadow.is_some() {
+            return Err(Error::from_reason(
+                "this native Thingd build does not include PostgreSQL Shadow Mode",
+            ));
+        }
         let options = PersistentOpenOptions {
             backend: match std::env::var("THINGD_STORAGE_BACKEND").as_deref() {
                 Ok("thingdb") => PersistentBackend::ThingDb,
                 _ => PersistentBackend::RocksDb,
             },
             encryption,
+            #[cfg(feature = "shadow-postgres")]
+            shadow,
             ..PersistentOpenOptions::default()
         };
         let store = if path == ":memory:" || path.is_empty() {
@@ -194,7 +331,7 @@ impl NativeThingStore {
         }
         let object = if let Some(version) = expected_version {
             let opts = PutObjectOptions {
-                expected_version: Some(version as u64),
+                expected_version: Some(nonnegative_u64(version, "expectedVersion")?),
                 ..Default::default()
             };
             store
@@ -319,8 +456,10 @@ impl NativeThingStore {
             .list_events(
                 stream.as_deref(),
                 ListEventsOptions {
-                    from_sequence: from_sequence.map(|v| v as u64),
-                    limit: limit.map(|v| v as u64),
+                    from_sequence: from_sequence
+                        .map(|v| nonnegative_u64(v, "fromSequence"))
+                        .transpose()?,
+                    limit: limit.map(|v| nonnegative_u64(v, "limit")).transpose()?,
                     since,
                 },
             )
@@ -330,6 +469,37 @@ impl NativeThingStore {
             .collect::<Vec<_>>();
 
         to_json(&events)
+    }
+
+    #[napi(js_name = "listEventsPageJson")]
+    pub fn list_events_page_json(
+        &self,
+        stream: String,
+        cursor: Option<String>,
+        limit: Option<i64>,
+        since: Option<String>,
+    ) -> Result<String> {
+        let store = self.lock_store()?;
+        let page = store
+            .list_events_page(
+                &stream,
+                ListEventsPageOptions {
+                    cursor,
+                    limit: limit.map(|v| nonnegative_u64(v, "limit")).transpose()?,
+                    since,
+                },
+            )
+            .map_err(napi_error)?;
+        let events = page
+            .events
+            .into_iter()
+            .map(event_record)
+            .collect::<Vec<_>>();
+        to_json(&serde_json::json!({
+            "events": events,
+            "nextCursor": page.next_cursor,
+            "hasMore": page.has_more,
+        }))
     }
 
     #[napi(js_name = "pushJobJson")]
@@ -345,7 +515,7 @@ impl NativeThingStore {
         enforce_native_payload_limit(&body, "queue job")?;
         let mut job = QueueJob::new(queue, id, body, max_attempts);
         if delay_ms > 0 {
-            job = job.delay_by_ms(delay_ms as u64);
+            job = job.delay_by_ms(nonnegative_u64(delay_ms, "delayMs")?);
         }
         if let Some(p) = priority {
             job = job.with_priority(p);
@@ -1037,8 +1207,14 @@ impl Task for ListObjectsTask {
         let options = ListObjectsOptions {
             filter: filter_pairs,
             sort_by,
-            limit: self.limit.map(|v| v as u64),
-            offset: self.offset.map(|v| v as u64),
+            limit: self
+                .limit
+                .map(|v| nonnegative_u64(v, "limit"))
+                .transpose()?,
+            offset: self
+                .offset
+                .map(|v| nonnegative_u64(v, "offset"))
+                .transpose()?,
         };
 
         let guard = self
@@ -1296,6 +1472,11 @@ impl NativeThingStore {
             .store
             .lock()
             .map_err(|_| Error::from_reason("native memory store lock was poisoned"))?;
+        if guard.is_none() {
+            return Err(Error::from_reason(
+                "cannot access PersistentEngine after close()",
+            ));
+        }
         Ok(EngineGuard(guard))
     }
 }

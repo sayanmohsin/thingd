@@ -104,6 +104,10 @@ curl http://localhost:8757/v1/health
 Returns bounded storage counts for objects, events, links, queues, active jobs,
 and dead-letter jobs without returning stored records. It also reports
 `storage.journalBytes`, `storage.journalCount`, and the `maintenance` state.
+When PostgreSQL Shadow Mode is configured, `shadow` reports the effective
+instance ID, worker state, last PostgreSQL committed cursor, whether the
+unsynchronized tail is at risk, and a sanitized error. It is `null` when the
+feature is disabled.
 Maintenance also reports `phase`, `generation`, `processed`, `total`,
 `retryCount`, and the last `error`. Asynchronous search telemetry includes
 `searchQueueDepth`, `searchQueueCapacity`, `searchMutationsQueued`,
@@ -732,6 +736,42 @@ curl "http://localhost:8757/v1/events?stream=audit&limit=10"
   ]
 }
 ```
+
+### `GET /v1/events/page` — Page newest events
+
+Read one bounded newest-first page from a single stream. The first request
+captures a high-water sequence. Later appends are excluded from that traversal
+and appear when a new traversal starts. The cursor is opaque and scoped to the
+stream and optional `since` filter.
+
+| Param | Description |
+|-------|-------------|
+| `stream` | Required stream name |
+| `cursor` | Opaque continuation cursor from the previous page |
+| `limit` | Maximum page size (default 100, maximum 1,000) |
+| `since` | Optional ISO 8601 timestamp lower bound; keep unchanged while paging |
+
+```bash
+curl "http://localhost:8757/v1/events/page?stream=audit&limit=10"
+```
+
+The `data` object contains `events` in descending sequence order, `hasMore`,
+and `nextCursor` when another page is available. Exact totals are not computed.
+Persistent storage bounds sequence probes per request; if retention has left a
+large gap, a page may contain no events while `hasMore` is true. Continue with
+`nextCursor` until `hasMore` is false.
+
+For the next page, pass the returned cursor unchanged and keep the same stream,
+page size, and `since` filter:
+
+```bash
+curl "http://localhost:8757/v1/events/page?stream=audit&limit=10&cursor=<nextCursor>"
+```
+
+The response shape is `{ "data": { "events": [], "hasMore": true,
+"nextCursor": "..." } }` while another page is available. Start a new
+traversal without `cursor` to include events appended since the prior traversal
+began.
 
 ---
 

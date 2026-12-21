@@ -1,9 +1,9 @@
 //! Storage traits implemented by thingd storage adapters.
 
 use crate::model::{
-    AggregateOptions, AggregateResult, CollectionSchema, IndexDefinition, ListEventsOptions,
-    ListObjectsOptions, MigrationRecord, PutObjectOptions, SchemaOptions, StoredSchema,
-    TimeSeriesOptions, TimeSeriesResult,
+    AggregateOptions, AggregateResult, CollectionSchema, EventPage, IndexDefinition,
+    ListEventsOptions, ListEventsPageOptions, ListObjectsOptions, MigrationRecord,
+    PutObjectOptions, SchemaOptions, StoredSchema, TimeSeriesOptions, TimeSeriesResult,
 };
 use crate::{
     MemoryEvent, MemoryObject, QueueClaimOptions, QueueJob, QueueNackOptions, ThingdError,
@@ -12,6 +12,79 @@ use crate::{
 
 /// Maximum number of jobs accepted by a single queue batch operation.
 pub const MAX_QUEUE_BATCH_ITEMS: usize = 1_000;
+
+const EVENT_PAGE_CURSOR_VERSION: &str = "ep1";
+const MAX_EVENT_PAGE_SIZE: u64 = 1_000;
+
+/// Clamp an optional event-page limit to the supported range.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn event_page_limit(limit: Option<u64>) -> usize {
+    usize::try_from(limit.unwrap_or(100).clamp(1, MAX_EVENT_PAGE_SIZE)).unwrap_or(100)
+}
+
+/// Encode an opaque cursor scoped to a stream and optional creation-time filter.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn encode_event_page_cursor(
+    stream: &str,
+    since: Option<&str>,
+    high_water: u64,
+    before_sequence: u64,
+) -> String {
+    format!(
+        "{EVENT_PAGE_CURSOR_VERSION}.{:016x}.{high_water}.{before_sequence}",
+        event_page_scope(stream, since)
+    )
+}
+
+/// Decode and validate a cursor for its stream and optional creation-time filter.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn decode_event_page_cursor(
+    cursor: &str,
+    stream: &str,
+    since: Option<&str>,
+) -> ThingdResult<(u64, u64)> {
+    let mut parts = cursor.split('.');
+    let version = parts.next();
+    let scope = parts.next();
+    let expected_scope = format!("{:016x}", event_page_scope(stream, since));
+    let high_water = parts.next().and_then(|part| part.parse::<u64>().ok());
+    let before_sequence = parts.next().and_then(|part| part.parse::<u64>().ok());
+    if version != Some(EVENT_PAGE_CURSOR_VERSION)
+        || scope != Some(expected_scope.as_str())
+        || high_water.is_none()
+        || before_sequence.is_none()
+        || parts.next().is_some()
+    {
+        return Err(ThingdError::InvalidInput(
+            "invalid or mismatched event page cursor".to_string(),
+        ));
+    }
+    let high_water = high_water.unwrap_or_default();
+    let before_sequence = before_sequence.unwrap_or_default();
+    if before_sequence > high_water {
+        return Err(ThingdError::InvalidInput(
+            "event page cursor sequence exceeds its high-water mark".to_string(),
+        ));
+    }
+    Ok((high_water, before_sequence))
+}
+
+fn event_page_scope(stream: &str, since: Option<&str>) -> u64 {
+    // A stable, non-cryptographic scope tag prevents accidentally reusing a
+    // cursor with another stream or timestamp filter.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in stream
+        .as_bytes()
+        .iter()
+        .copied()
+        .chain([0xff])
+        .chain(since.unwrap_or_default().as_bytes().iter().copied())
+    {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// Read-only storage counts used by diagnostics and operator tooling.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -509,6 +582,17 @@ pub trait EventLog {
         options: ListEventsOptions,
     ) -> ThingdResult<Vec<MemoryEvent>>;
 
+    /// Read a stable bounded newest-first page from one stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream, cursor, or backing-store read is invalid.
+    fn list_events_page(
+        &self,
+        stream: &str,
+        options: ListEventsPageOptions,
+    ) -> ThingdResult<EventPage>;
+
     /// Delete the most recent event from a stream.
     ///
     /// Returns the deleted event, or `None` if the stream was empty or
@@ -952,6 +1036,12 @@ pub trait ThingStore:
     + VectorStore
     + SchemaStore
 {
+    /// Return the optional background shadow state when this engine supports it.
+    #[cfg(feature = "shadow-postgres")]
+    fn shadow_status(&self) -> Option<crate::ShadowStatus> {
+        None
+    }
+
     /// Create a consistent physical checkpoint of this store when its backend supports it.
     ///
     /// The destination must not already exist. Backends that cannot create a
@@ -1054,6 +1144,12 @@ impl ThingStore for crate::MemoryEngine {}
 
 #[cfg(feature = "persistent-engine")]
 impl ThingStore for crate::PersistentEngine {
+    #[cfg(feature = "shadow-postgres")]
+    fn shadow_status(&self) -> Option<crate::ShadowStatus> {
+        let status = self.shadow_status();
+        (status.state != crate::ShadowState::Disabled).then_some(status)
+    }
+
     fn backup_to(&self, destination: &std::path::Path) -> ThingdResult<()> {
         Self::backup_to(self, destination)
     }

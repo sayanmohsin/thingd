@@ -217,6 +217,30 @@ pub struct ListEventsOptions {
     pub since: Option<String>,
 }
 
+/// Options for reading a bounded newest-first page from one event stream.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListEventsPageOptions {
+    /// Opaque continuation cursor returned by a previous page.
+    pub cursor: Option<String>,
+    /// Maximum number of events to return (capped by the adapter).
+    pub limit: Option<u64>,
+    /// Only return events created at or after this ISO 8601 timestamp.
+    pub since: Option<String>,
+}
+
+/// A bounded newest-first event page.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventPage {
+    /// Events in descending sequence order.
+    pub events: Vec<MemoryEvent>,
+    /// Cursor to pass to the next request when `has_more` is true.
+    pub next_cursor: Option<String>,
+    /// Whether another page can be read.
+    pub has_more: bool,
+}
+
 /// Sort direction for list queries.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

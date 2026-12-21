@@ -1,3 +1,12 @@
+// Multi-step tools retain engine guards through mutation and audit bookkeeping.
+#![allow(clippy::significant_drop_tightening)]
+// Explicit match branches keep audit and error side effects visible at call sites.
+#![allow(
+    clippy::option_if_let_else,
+    clippy::items_after_statements,
+    clippy::or_fun_call
+)]
+
 use crate::auth::extract_tenant_id;
 use crate::error::{self, AppError};
 use crate::server::AppState;
@@ -61,18 +70,18 @@ fn arg_str(args: &Value, key: &str) -> String {
 
 fn arg_u64(args: &Value, key: &str) -> Option<u64> {
     args.get(key)
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .map(|v| v.min(10_000))
 }
 
 fn arg_usize(args: &Value, key: &str) -> Option<usize> {
     args.get(key)
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .map(|v| v.min(10_000) as usize)
 }
 
 fn arg_f64(args: &Value, key: &str) -> Option<f64> {
-    args.get(key).and_then(|v| v.as_f64())
+    args.get(key).and_then(serde_json::Value::as_f64)
 }
 
 fn tool_def(entry: &ToolEntry) -> Value {
@@ -133,8 +142,7 @@ fn emit_audit_event(
         .unwrap_or(&state.mcp_config.audit_source);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let body = json!({
         "tool": tool_name,
         "actor": actor,
@@ -306,7 +314,9 @@ fn handle_thing_search(
             .collect::<Vec<_>>()
     });
     // Allowlist check for thing_search's collections array
-    let collections = if !state.mcp_config.collection_allowlist.is_empty() {
+    let collections = if state.mcp_config.collection_allowlist.is_empty() {
+        requested_collections
+    } else {
         match requested_collections {
             Some(cols) if !cols.is_empty() => {
                 for name in &cols {
@@ -320,8 +330,6 @@ fn handle_thing_search(
             },
             _ => Some(state.mcp_config.collection_allowlist.clone()),
         }
-    } else {
-        requested_collections
     };
     let e = state.pool.get_reader(db_path);
     let g = e.lock();
@@ -339,12 +347,12 @@ fn handle_thing_search(
 }
 
 fn handle_thing_get(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let collection = arg_str(args, "collection");
     let id = arg_str(args, "id");
@@ -361,13 +369,26 @@ fn handle_thing_get(
     }
 }
 
+fn stored_object_value(obj: &thingd::MemoryObject) -> Value {
+    let mut body = serde_json::from_str::<Value>(&obj.body)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    body.insert("id".into(), json!(obj.key.id));
+    body.insert("collection".into(), json!(obj.key.collection));
+    body.insert("version".into(), json!(obj.version));
+    body.insert("createdAt".into(), json!(obj.created_at));
+    body.insert("updatedAt".into(), json!(obj.updated_at));
+    Value::Object(body)
+}
+
 fn handle_thing_put(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_writer(db_path);
+    let e = state.pool.get_writer(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
     let obj = args.get("object").cloned().unwrap_or(json!({}));
@@ -382,7 +403,9 @@ fn handle_thing_put(
             memory_obj = memory_obj.with_vector(vec);
         }
     }
-    let expected_version = args.get("expectedVersion").and_then(|v| v.as_u64());
+    let expected_version = args
+        .get("expectedVersion")
+        .and_then(serde_json::Value::as_u64);
     let r = if let Some(version) = expected_version {
         let opts = thingd::PutObjectOptions {
             expected_version: Some(version),
@@ -392,34 +415,34 @@ fn handle_thing_put(
     } else {
         g.put_object(memory_obj)?
     };
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    Ok(
-        json!({ "content": [{ "type": "text", "text": format!("Created/updated: {}/{}", r.key.collection, r.key.id) }] }),
-    )
+    emit_audit_event(state, &mut g, tool_name, args, "success");
+    Ok(json!({ "content": [{ "type": "text", "text": stored_object_value(&r).to_string() }] }))
 }
 
 fn handle_thing_delete(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
     let id = arg_str(args, "id");
     let deleted = g.delete_object(&collection, &id)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    Ok(json!({ "content": [{ "type": "text", "text": format!("Deleted: {deleted}") }] }))
+    emit_audit_event(state, &mut g, tool_name, args, "success");
+    Ok(
+        json!({ "content": [{ "type": "text", "text": json!({ "deleted": deleted }).to_string() }] }),
+    )
 }
 
 fn handle_thing_objects_list(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let collection = arg_str(args, "collection");
     let opts = thingd::ListObjectsOptions {
@@ -443,22 +466,19 @@ fn handle_thing_objects_list(
         offset: arg_u64(args, "offset"),
     };
     let objects = g.list_objects(Some(&[collection]), &opts)?;
-    let items: Vec<Value> = objects
-        .iter()
-        .map(|obj| json!({ "id": obj.key.id, "collection": obj.key.collection }))
-        .collect();
+    let items: Vec<Value> = objects.iter().map(stored_object_value).collect();
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&items).unwrap_or_default() }] }),
     )
 }
 
 fn handle_thing_objects_put_batch(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
     let objects = args
@@ -479,19 +499,19 @@ fn handle_thing_objects_put_batch(
         })
         .collect();
     let results = g.put_objects_batch(memory_objects)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
+    emit_audit_event(state, &mut g, tool_name, args, "success");
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&results).unwrap_or_default() }] }),
     )
 }
 
 fn handle_thing_objects_delete_batch(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
     let ids = args
@@ -509,17 +529,17 @@ fn handle_thing_objects_delete_batch(
         .filter_map(|v| v.as_str().map(|s| (collection.clone(), s.to_string())))
         .collect();
     let deleted = g.delete_objects_batch(&keys)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
+    emit_audit_event(state, &mut g, tool_name, args, "success");
     Ok(json!({ "content": [{ "type": "text", "text": format!("{deleted}") }] }))
 }
 
 fn handle_thing_objects_get_batch(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let collection = arg_str(args, "collection");
     let ids = args
@@ -545,12 +565,12 @@ fn handle_thing_objects_get_batch(
 // ─── Event tools ─────────────────────────────────────────────────
 
 fn handle_thing_events_append(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let stream = arg_str(args, "stream");
 
@@ -575,19 +595,33 @@ fn handle_thing_events_append(
         memory_event.idempotency_key = idempotency_key.to_string();
     }
     let r = g.append_event(memory_event)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
-    Ok(
-        json!({ "content": [{ "type": "text", "text": format!("Event appended: {} seq={}", r.event_type, r.sequence) }] }),
-    )
+    emit_audit_event(state, &mut g, tool_name, args, "success");
+    Ok(json!({ "content": [{ "type": "text", "text": stored_event_json(&r).to_string() }] }))
+}
+
+fn stored_event_json(event: &thingd::MemoryEvent) -> Value {
+    let mut stored = serde_json::from_str::<Value>(&event.body)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    stored.insert("id".into(), json!(event.sequence.to_string()));
+    stored.insert("stream".into(), json!(event.stream));
+    stored.insert("type".into(), json!(event.event_type));
+    stored.insert("sequence".into(), json!(event.sequence));
+    stored.insert("createdAt".into(), json!(event.created_at));
+    if !event.idempotency_key.is_empty() {
+        stored.insert("idempotencyKey".into(), json!(event.idempotency_key));
+    }
+    Value::Object(stored)
 }
 
 fn handle_thing_events_list(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let stream = arg_str(args, "stream");
     let stream_opt = if stream.is_empty() {
@@ -606,23 +640,60 @@ fn handle_thing_events_list(
     )
 }
 
-// ─── Queue tools ─────────────────────────────────────────────────
-
-fn handle_thing_queue_push(
-    _state: &AppState,
+fn handle_thing_events_page(
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let stream = arg_str(args, "stream");
+    if stream.is_empty() {
+        return Err(AppError::bad_request(
+            "stream is required for event pagination",
+        ));
+    }
+    let engine = state.pool.get_reader(db_path);
+    let guard = engine.lock();
+    let page = guard.list_events_page(
+        &stream,
+        thingd::ListEventsPageOptions {
+            cursor: args
+                .get("cursor")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            limit: arg_u64(args, "limit"),
+            since: args
+                .get("since")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        },
+    )?;
+    let payload = json!({
+        "events": page.events.iter().map(stored_event_json).collect::<Vec<_>>(),
+        "nextCursor": page.next_cursor,
+        "hasMore": page.has_more,
+    });
+    Ok(json!({
+        "content": [{ "type": "text", "text": payload.to_string() }]
+    }))
+}
+
+// ─── Queue tools ─────────────────────────────────────────────────
+
+fn handle_thing_queue_push(
+    state: &AppState,
+    tool_name: &str,
+    args: &Value,
+    db_path: &str,
+) -> Result<Value, AppError> {
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let queue = arg_str(args, "queue");
     let payload = args.get("payload").cloned().unwrap_or(json!({}));
     let max_attempts = args
         .get("maxAttempts")
-        .and_then(|v| v.as_u64())
-        .map(|v| v.min(100))
-        .unwrap_or(3) as u32;
+        .and_then(serde_json::Value::as_u64)
+        .map_or(3, |v| v.min(100)) as u32;
     let job_id = arg_str(args, "idempotencyKey");
     let job_id = if job_id.is_empty() {
         uuid::Uuid::new_v4().to_string()
@@ -630,45 +701,44 @@ fn handle_thing_queue_push(
         job_id
     };
     let mut job = thingd::QueueJob::new(&queue, job_id, payload.to_string(), max_attempts);
-    if let Some(delay) = args.get("delayMs").and_then(|v| v.as_u64())
+    if let Some(delay) = args.get("delayMs").and_then(serde_json::Value::as_u64)
         && delay > 0
     {
         job = job.delay_by_ms(delay);
     }
-    if let Some(priority) = args.get("priority").and_then(|v| v.as_i64()) {
+    if let Some(priority) = args.get("priority").and_then(serde_json::Value::as_i64) {
         job = job.with_priority(i32::try_from(priority).unwrap_or(i32::MAX));
     }
     let result = g.push_job(job)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
+    emit_audit_event(state, &mut g, tool_name, args, "success");
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&result).unwrap_or_default() }] }),
     )
 }
 
 fn handle_thing_queue_claim(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let queue = arg_str(args, "queue");
     let opts = thingd::QueueClaimOptions {
         lease_ms: args
             .get("leaseMs")
-            .and_then(|v| v.as_u64())
-            .map(|v| v.min(86_400_000))
-            .unwrap_or(30000),
+            .and_then(serde_json::Value::as_u64)
+            .map_or(30000, |v| v.min(86_400_000)),
     };
     match g.claim_job_with_options(&queue, opts)? {
         Some(job) => {
-            emit_audit_event(_state, &mut g, _tool_name, args, "success");
+            emit_audit_event(state, &mut g, tool_name, args, "success");
             Ok(
                 json!({ "content": [{ "type": "text", "text": serde_json::to_string(&job).unwrap_or_default() }] }),
             )
         },
-        None => Ok(json!({ "content": [{ "type": "text", "text": "No job available" }] })),
+        None => Ok(json!({ "content": [{ "type": "text", "text": "null" }] })),
     }
 }
 
@@ -690,8 +760,7 @@ fn handle_thing_queue_claim_batch(
         lease_ms: args
             .get("leaseMs")
             .and_then(Value::as_u64)
-            .map(|value| value.min(86_400_000))
-            .unwrap_or(30_000),
+            .map_or(30_000, |value| value.min(86_400_000)),
     };
     let engine = state.pool.get_reader(db_path);
     let mut engine = engine.lock();
@@ -706,18 +775,18 @@ fn handle_thing_queue_claim_batch(
 }
 
 fn handle_thing_queue_ack(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let queue = arg_str(args, "queue");
     let id = arg_str(args, "id");
     match g.ack_job(&queue, &id)? {
         Some(job) => {
-            emit_audit_event(_state, &mut g, _tool_name, args, "success");
+            emit_audit_event(state, &mut g, tool_name, args, "success");
             Ok(
                 json!({ "content": [{ "type": "text", "text": serde_json::to_string(&job).unwrap_or_default() }] }),
             )
@@ -766,22 +835,25 @@ fn handle_thing_queue_ack_batch(
 }
 
 fn handle_thing_queue_nack(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let queue = arg_str(args, "queue");
     let id = arg_str(args, "id");
     let opts = thingd::QueueNackOptions {
-        delay_ms: args.get("delayMs").and_then(|v| v.as_u64()).unwrap_or(0),
+        delay_ms: args
+            .get("delayMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
         error: arg_str(args, "error"),
     };
     match g.nack_job_with_options(&queue, &id, opts)? {
         Some(job) => {
-            emit_audit_event(_state, &mut g, _tool_name, args, "success");
+            emit_audit_event(state, &mut g, tool_name, args, "success");
             Ok(
                 json!({ "content": [{ "type": "text", "text": serde_json::to_string(&job).unwrap_or_default() }] }),
             )
@@ -793,12 +865,12 @@ fn handle_thing_queue_nack(
 }
 
 fn handle_thing_queue_list(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let queue = arg_str(args, "queue");
     let jobs = g.list_jobs(&queue)?;
@@ -808,12 +880,12 @@ fn handle_thing_queue_list(
 }
 
 fn handle_thing_queue_dead(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let queue = arg_str(args, "queue");
     let jobs = g.list_dead_jobs(&queue)?;
@@ -825,12 +897,12 @@ fn handle_thing_queue_dead(
 // ─── Count tools ─────────────────────────────────────────────────
 
 fn handle_thing_count_objects(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let count = g.count_objects()?;
     Ok(json!({ "content": [{ "type": "text", "text": count.to_string() }] }))
@@ -852,24 +924,24 @@ fn handle_thing_count_objects_in_collection(
 }
 
 fn handle_thing_count_events(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let count = g.count_events()?;
     Ok(json!({ "content": [{ "type": "text", "text": count.to_string() }] }))
 }
 
 fn handle_thing_count_active_jobs(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let queues = g.list_queues()?;
     let mut count: u64 = 0;
@@ -881,12 +953,12 @@ fn handle_thing_count_active_jobs(
 }
 
 fn handle_thing_count_dead_jobs(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let queues = g.list_queues()?;
     let mut count: u64 = 0;
@@ -917,12 +989,12 @@ fn handle_thing_list_collections(
 }
 
 fn handle_thing_list_streams(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let streams = g.list_streams()?;
     Ok(
@@ -931,12 +1003,12 @@ fn handle_thing_list_streams(
 }
 
 fn handle_thing_list_queues(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let queues = g.list_queues()?;
     Ok(
@@ -1004,12 +1076,12 @@ fn handle_thing_list_indexes(
 // ─── Link tools ──────────────────────────────────────────────────
 
 fn handle_thing_link_create(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let from_ref = arg_str(args, "fromRef");
     let link_type = arg_str(args, "linkType");
@@ -1020,19 +1092,19 @@ fn handle_thing_link_create(
     }
     link.metadata_json = arg_str(args, "metadataJson");
     let r = g.create_link(link)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
+    emit_audit_event(state, &mut g, tool_name, args, "success");
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&r).unwrap_or_default() }] }),
     )
 }
 
 fn handle_thing_link_get(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let id = arg_str(args, "id");
     match g.get_link(&id)? {
@@ -1046,26 +1118,26 @@ fn handle_thing_link_get(
 }
 
 fn handle_thing_link_delete(
-    _state: &AppState,
-    _tool_name: &str,
+    state: &AppState,
+    tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let id = arg_str(args, "id");
     let deleted = g.delete_link(&id)?;
-    emit_audit_event(_state, &mut g, _tool_name, args, "success");
+    emit_audit_event(state, &mut g, tool_name, args, "success");
     Ok(json!({ "content": [{ "type": "text", "text": format!("Deleted: {deleted}") }] }))
 }
 
 fn handle_thing_link_neighbors(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let reference = arg_str(args, "reference");
     let dir_str = args
@@ -1091,12 +1163,12 @@ fn handle_thing_link_neighbors(
 }
 
 fn handle_thing_link_count(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     _args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let count = g.count_links()?;
     Ok(json!({ "content": [{ "type": "text", "text": count.to_string() }] }))
@@ -1232,12 +1304,12 @@ fn handle_thing_nlq(
 }
 
 fn handle_thing_aggregate(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let collection = arg_str(args, "collection");
     let function_str = arg_str(args, "function");
@@ -1277,12 +1349,12 @@ fn handle_thing_aggregate(
 }
 
 fn handle_thing_timeseries(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let collection = arg_str(args, "collection");
     let function_str = arg_str(args, "function");
@@ -1331,12 +1403,12 @@ fn handle_thing_timeseries(
 // ─── Vector Search ─────────────────────────────────────────────
 
 fn handle_thing_vector_search(
-    _state: &AppState,
+    state: &AppState,
     _tool_name: &str,
     args: &Value,
     db_path: &str,
 ) -> Result<Value, AppError> {
-    let e = _state.pool.get_reader(db_path);
+    let e = state.pool.get_reader(db_path);
     let g = e.lock();
     let collection = arg_str(args, "collection");
 
@@ -1466,7 +1538,7 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
             destructive: false,
             needs_collection: true,
         },
-        // Event tools (2)
+        // Event tools (3)
         ToolEntry {
             name: "thing_events_append",
             description: "Append an event to a stream",
@@ -1483,6 +1555,16 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
             properties: json!({ "stream": str_prop("Optional stream name (lists all if omitted)"), "fromSequence": int_prop("Starting sequence"), "limit": int_prop("Max results"), "since": str_prop("ISO 8601 timestamp to filter from (e.g. 2026-07-17T00:00:00.000Z)") }),
             required: &[],
             handler: handle_thing_events_list,
+            is_write: false,
+            destructive: false,
+            needs_collection: false,
+        },
+        ToolEntry {
+            name: "thing_events_page",
+            description: "Read a stable newest-first page from one event stream. Pass the returned cursor to continue the same traversal.",
+            properties: json!({ "stream": str_prop("Stream name"), "cursor": str_prop("Opaque cursor from the previous page"), "limit": int_prop("Maximum results (default 100, maximum 1000)"), "since": str_prop("ISO 8601 timestamp filter; keep unchanged while paging") }),
+            required: &["stream"],
+            handler: handle_thing_events_page,
             is_write: false,
             destructive: false,
             needs_collection: false,
@@ -1808,7 +1890,7 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
     ]
 });
 
-pub async fn handle_mcp_request(
+pub(crate) async fn handle_mcp_request(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1844,11 +1926,8 @@ pub async fn handle_mcp_request(
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
             let tool = ALL_TOOLS.iter().find(|t| t.name == tool_name);
-            let tool = match tool {
-                Some(t) => t,
-                None => {
-                    return Ok(mcp_error_result(id, &format!("Unknown tool: {tool_name}")));
-                },
+            let Some(tool) = tool else {
+                return Ok(mcp_error_result(id, &format!("Unknown tool: {tool_name}")));
             };
 
             // Read-only check for write tools
@@ -2027,6 +2106,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sdk_result_contracts() {
+        let state = test_state();
+        async fn call(state: &Arc<AppState>, name: &str, arguments: Value) -> Value {
+            let (status, response) = call_mcp_with(
+                state,
+                json!({
+                    "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap()
+        }
+
+        let put = call(
+            &state,
+            "thing_put",
+            json!({"collection":"notes", "object":{"id":"one", "text":"hello"}}),
+        )
+        .await;
+        assert_eq!(put["id"], "one");
+        assert_eq!(put["collection"], "notes");
+        assert_eq!(put["text"], "hello");
+        assert!(put["version"].is_number());
+        assert!(put["createdAt"].is_string());
+        let list = call(&state, "thing_objects_list", json!({"collection":"notes"})).await;
+        assert_eq!(list[0], put);
+        let event = call(
+            &state,
+            "thing_events_append",
+            json!({"stream":"activity", "event":{"type":"created", "text":"hello"}}),
+        )
+        .await;
+        assert_eq!(event["stream"], "activity");
+        assert_eq!(event["type"], "created");
+        assert_eq!(event["text"], "hello");
+        assert!(event["sequence"].is_number());
+        let event_page = call(
+            &state,
+            "thing_events_page",
+            json!({"stream":"activity", "limit":1}),
+        )
+        .await;
+        assert_eq!(event_page["events"][0]["stream"], "activity");
+        assert_eq!(event_page["hasMore"], false);
+        assert!(
+            call(&state, "thing_queue_claim", json!({"queue":"empty"}))
+                .await
+                .is_null()
+        );
+        assert_eq!(
+            call(
+                &state,
+                "thing_delete",
+                json!({"collection":"notes", "id":"one"})
+            )
+            .await,
+            json!({"deleted":true})
+        );
+        assert_eq!(
+            call(
+                &state,
+                "thing_delete",
+                json!({"collection":"notes", "id":"one"})
+            )
+            .await,
+            json!({"deleted":false})
+        );
+    }
+
+    #[tokio::test]
     async fn test_mcp_tools_list() {
         let state = test_state();
         let (_status, result) = call_mcp_with(
@@ -2037,8 +2190,8 @@ mod tests {
         let tools = result["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            41,
-            "expected 41 MCP tools, got {}",
+            42,
+            "expected 42 MCP tools, got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2104,12 +2257,9 @@ mod tests {
             &state,
             json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "thing_put", "arguments": { "collection": "test", "object": { "id": "mcp1", "val": 42 } } }, "id": 1 }),
         ).await;
-        assert!(
-            result["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Created/updated")
-        );
+        let stored: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(stored["id"], "mcp1");
 
         let (_status, result) = call_mcp_with(
             &state,
@@ -2203,12 +2353,9 @@ mod tests {
         let state = test_state();
         call_mcp_with(&state, json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "thing_put", "arguments": { "collection": "test", "object": { "id": "delete_me" } } }, "id": 1 })).await;
         let (_status, result) = call_mcp_with(&state, json!({ "jsonrpc": "2.0", "method": "tools/call", "params": { "name": "thing_delete", "arguments": { "collection": "test", "id": "delete_me" } }, "id": 2 })).await;
-        assert!(
-            result["result"]["content"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Deleted")
-        );
+        let deleted: Value =
+            serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(deleted, json!({"deleted": true}));
     }
 
     #[tokio::test]
@@ -2341,7 +2488,7 @@ mod tests {
         ).await;
         assert_ne!(result["result"]["isError"], true);
         let text = result["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("2"));
+        assert!(text.contains('2'));
     }
 
     #[tokio::test]

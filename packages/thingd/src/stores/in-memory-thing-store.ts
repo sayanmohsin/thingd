@@ -3,7 +3,9 @@ import type {
   AggregateOptions,
   AggregateResult,
   CollectionSchema,
+  EventPage,
   ListEventsOptions,
+  ListEventsPageOptions,
   ListObjectsOptions,
   MemoryEvent,
   MemoryObject,
@@ -26,6 +28,7 @@ import type {
   VectorSearchHit,
   VectorSearchOptions,
 } from "../types.js";
+import { createEventPage } from "./event-page.js";
 
 const DEFAULT_LEASE_MS = 30_000;
 
@@ -220,6 +223,13 @@ export class InMemoryThingStore implements ThingStore {
       events = events.slice(0, options.limit);
     }
     return [...events];
+  }
+
+  async listEventsPage<T = StoredMemoryEvent>(
+    stream: string,
+    options?: ListEventsPageOptions
+  ): Promise<EventPage<T>> {
+    return createEventPage(this.events, stream, options) as EventPage<T>;
   }
 
   async pushJob(

@@ -1,10 +1,13 @@
+// Keep the tenant fallback branch explicit for easier review of path construction.
+#![allow(clippy::option_if_let_else)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Default)]
-pub struct Config {
+pub(crate) struct Config {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -27,7 +30,7 @@ pub struct Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SyncConfig {
+pub(crate) struct SyncConfig {
     /// Stable identifier for this Thingd instance's replication source.
     #[serde(default = "default_sync_source_id")]
     pub source_id: String,
@@ -66,9 +69,9 @@ impl Default for SyncConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum SyncRole {
+pub(crate) enum SyncRole {
     #[default]
     Source,
     Replica,
@@ -82,9 +85,9 @@ fn default_sync_provider() -> String {
     std::env::var("THINGD_SYNC_PROVIDER").unwrap_or_else(|_| "self-hosted".to_string())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ServerConfig {
+pub(crate) struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
     #[serde(default = "default_port")]
@@ -97,6 +100,18 @@ pub struct ServerConfig {
     /// Durable backend: `rocksdb` (default) or experimental `thingdb`.
     #[serde(default = "default_storage_backend")]
     pub storage_backend: String,
+    /// Optional PostgreSQL destination for a background shadow. Treat as a secret.
+    #[serde(default = "default_shadow_postgres_url")]
+    pub shadow_postgres_url: Option<String>,
+    /// Stable destination key for this Thingd database.
+    #[serde(default = "default_shadow_instance_id")]
+    pub shadow_instance_id: String,
+    /// Poll interval after the shadow worker catches up.
+    #[serde(default = "default_shadow_poll_interval_ms")]
+    pub shadow_poll_interval_ms: u64,
+    /// Maximum local bytes retained for unsynced shadow changes.
+    #[serde(default = "default_shadow_max_backlog_bytes")]
+    pub shadow_max_backlog_bytes: u64,
     #[serde(default = "default_request_timeout")]
     pub request_timeout_secs: u64,
     #[serde(default)]
@@ -135,6 +150,25 @@ pub struct ServerConfig {
     pub search_queue_max_keys: usize,
 }
 
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("storage_backend", &self.storage_backend)
+            .field(
+                "shadow_postgres_url",
+                &self.shadow_postgres_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("shadow_instance_id", &self.shadow_instance_id)
+            .field("shadow_poll_interval_ms", &self.shadow_poll_interval_ms)
+            .field("shadow_max_backlog_bytes", &self.shadow_max_backlog_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
 fn default_journal_max_bytes() -> u64 {
     std::env::var("THINGD_JOURNAL_MAX_BYTES")
         .ok()
@@ -144,6 +178,30 @@ fn default_journal_max_bytes() -> u64 {
 
 fn default_storage_backend() -> String {
     std::env::var("THINGD_STORAGE_BACKEND").unwrap_or_else(|_| "rocksdb".to_string())
+}
+
+fn default_shadow_postgres_url() -> Option<String> {
+    std::env::var("THINGD_SHADOW_POSTGRES_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
+fn default_shadow_instance_id() -> String {
+    std::env::var("THINGD_SHADOW_INSTANCE_ID").unwrap_or_else(|_| "thingd-default".to_string())
+}
+
+fn default_shadow_poll_interval_ms() -> u64 {
+    std::env::var("THINGD_SHADOW_POLL_INTERVAL_MS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(200)
+}
+
+fn default_shadow_max_backlog_bytes() -> u64 {
+    std::env::var("THINGD_SHADOW_MAX_BACKLOG_BYTES")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64 * 1024 * 1024)
 }
 
 fn default_recovery_batch_size() -> usize {
@@ -194,8 +252,8 @@ fn default_search_queue_max_keys() -> usize {
         .unwrap_or(10_000)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum SearchModeConfig {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum SearchModeConfig {
     #[default]
     #[serde(rename = "persistent")]
     Persistent,
@@ -210,7 +268,7 @@ pub enum SearchModeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Default)]
-pub struct AuthConfig {
+pub(crate) struct AuthConfig {
     #[serde(default)]
     pub mode: AuthMode,
     #[serde(default)]
@@ -234,8 +292,8 @@ pub struct AuthConfig {
     pub jwks_cache_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum AuthMode {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum AuthMode {
     #[default]
     #[serde(rename = "bearer")]
     Bearer,
@@ -245,7 +303,7 @@ pub enum AuthMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TenantConfig {
+pub(crate) struct TenantConfig {
     #[serde(default = "default_tenant_mode")]
     pub mode: TenantMode,
     #[serde(default = "default_tenant_header")]
@@ -254,8 +312,8 @@ pub struct TenantConfig {
     pub database_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum TenantMode {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum TenantMode {
     #[serde(rename = "single")]
     #[default]
     Single,
@@ -265,7 +323,7 @@ pub enum TenantMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct McpConfig {
+pub(crate) struct McpConfig {
     #[serde(default = "default_mcp_path")]
     pub path: String,
     #[serde(default)]
@@ -286,7 +344,7 @@ pub struct McpConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RestConfig {
+pub(crate) struct RestConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -294,7 +352,7 @@ pub struct RestConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Default)]
-pub struct NlqConfig {
+pub(crate) struct NlqConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_nlq_model")]
@@ -317,15 +375,15 @@ fn default_nlq_model() -> String {
 fn default_nlq_endpoint() -> String {
     "http://localhost:11434/v1".to_string()
 }
-fn default_nlq_max_tokens() -> u32 {
+const fn default_nlq_max_tokens() -> u32 {
     1024
 }
-fn default_nlq_sample_size() -> usize {
+const fn default_nlq_sample_size() -> usize {
     50
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum ClusterMode {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum ClusterMode {
     #[serde(rename = "single")]
     #[default]
     Single,
@@ -337,7 +395,7 @@ pub enum ClusterMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClusterConfig {
+pub(crate) struct ClusterConfig {
     #[serde(default = "default_cluster_mode")]
     pub mode: ClusterMode,
     #[serde(default)]
@@ -360,7 +418,7 @@ pub struct ClusterConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HardeningConfig {
+pub(crate) struct HardeningConfig {
     #[serde(default = "default_payload_limit")]
     pub max_payload_bytes: usize,
     #[serde(default = "default_snapshot_import_bytes")]
@@ -393,6 +451,10 @@ impl Default for ServerConfig {
             database: default_db(),
             backup_root: String::new(),
             storage_backend: default_storage_backend(),
+            shadow_postgres_url: default_shadow_postgres_url(),
+            shadow_instance_id: default_shadow_instance_id(),
+            shadow_poll_interval_ms: default_shadow_poll_interval_ms(),
+            shadow_max_backlog_bytes: default_shadow_max_backlog_bytes(),
             request_timeout_secs: default_request_timeout(),
             max_connections: default_max_connections(),
             production_mode: false,
@@ -411,7 +473,7 @@ impl Default for ServerConfig {
 }
 
 impl TenantConfig {
-    pub fn resolve_db_path(&self, tenant_id: Option<&str>) -> String {
+    pub(crate) fn resolve_db_path(&self, tenant_id: Option<&str>) -> String {
         match self.mode {
             TenantMode::Single => String::new(),
             TenantMode::MultiTenant => {
@@ -490,29 +552,29 @@ impl Default for HardeningConfig {
     }
 }
 
-fn default_snapshot_import_bytes() -> u64 {
+const fn default_snapshot_import_bytes() -> u64 {
     1024 * 1024 * 1024
 }
-fn default_snapshot_import_records() -> u64 {
+const fn default_snapshot_import_records() -> u64 {
     1_000_000
 }
 
 fn default_host() -> String {
     "127.0.0.1".into()
 }
-fn default_port() -> u16 {
+const fn default_port() -> u16 {
     8757
 }
 fn default_db() -> String {
     "/data/thingd.db".into()
 }
-fn default_request_timeout() -> u64 {
+const fn default_request_timeout() -> u64 {
     30
 }
-fn default_max_connections() -> u32 {
+const fn default_max_connections() -> u32 {
     256
 }
-fn default_tenant_mode() -> TenantMode {
+const fn default_tenant_mode() -> TenantMode {
     TenantMode::Single
 }
 fn default_tenant_header() -> String {
@@ -526,16 +588,16 @@ fn default_auth_tenant_claim() -> String {
     "tenant_id".into()
 }
 
-fn default_auth_jwks_cache_secs() -> u64 {
+const fn default_auth_jwks_cache_secs() -> u64 {
     300
 }
 fn default_mcp_path() -> String {
     "/mcp".into()
 }
-fn default_payload_limit() -> usize {
+const fn default_payload_limit() -> usize {
     524_288
 }
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 fn default_mcp_audit_actor() -> String {
@@ -547,42 +609,42 @@ fn default_mcp_audit_source() -> String {
 fn default_mcp_audit_stream() -> String {
     "__thingd:mcp:audit".into()
 }
-fn default_cluster_mode() -> ClusterMode {
+const fn default_cluster_mode() -> ClusterMode {
     ClusterMode::Single
 }
 fn default_discovery() -> String {
     "static".into()
 }
-fn default_election_failures() -> u32 {
+const fn default_election_failures() -> u32 {
     3
 }
-fn default_cors_origins() -> Vec<String> {
+const fn default_cors_origins() -> Vec<String> {
     vec![]
 }
-fn default_cors_max_age() -> u64 {
+const fn default_cors_max_age() -> u64 {
     86400
 }
-fn default_rate_limit_enabled() -> bool {
+const fn default_rate_limit_enabled() -> bool {
     true
 }
-fn default_rate_limit_rpm() -> u64 {
+const fn default_rate_limit_rpm() -> u64 {
     300
 }
-fn default_connector_file_bytes() -> u64 {
+const fn default_connector_file_bytes() -> u64 {
     64 * 1024 * 1024
 }
-fn default_connector_require_tls() -> bool {
+const fn default_connector_require_tls() -> bool {
     true
 }
 
 impl Config {
-    pub fn load(path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn load(path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config = if let Some(p) = path {
             let content = std::fs::read_to_string(p)
-                .map_err(|e| format!("Failed to read config file {}: {}", p, e))?;
+                .map_err(|e| format!("Failed to read config file {p}: {e}"))?;
             serde_saphyr::from_str(&content)?
         } else {
-            Config::default()
+            Self::default()
         };
 
         config.apply_env_overrides();
@@ -607,6 +669,22 @@ impl Config {
         }
         if let Ok(v) = std::env::var("THINGD_STORAGE_BACKEND") {
             self.server.storage_backend = v;
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_POSTGRES_URL") {
+            self.server.shadow_postgres_url = (!v.trim().is_empty()).then_some(v);
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_INSTANCE_ID") {
+            self.server.shadow_instance_id = v;
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_POLL_INTERVAL_MS")
+            && let Ok(n) = v.parse()
+        {
+            self.server.shadow_poll_interval_ms = n;
+        }
+        if let Ok(v) = std::env::var("THINGD_SHADOW_MAX_BACKLOG_BYTES")
+            && let Ok(n) = v.parse()
+        {
+            self.server.shadow_max_backlog_bytes = n;
         }
         if let Ok(v) = std::env::var("THINGD_ENCRYPTION_KEY") {
             self.server.encryption_key = Some(v);
@@ -860,8 +938,8 @@ impl Config {
         if self.server.production_mode
             && std::env::var("THINGD_AUTH_TOKEN")
                 .ok()
-                .filter(|t| !t.is_empty())
-                .is_none()
+                .as_ref()
+                .is_none_or(String::is_empty)
             && self.auth.token.is_empty()
         {
             return Err("auth.token is required when server.production_mode is true".into());
@@ -908,6 +986,20 @@ impl Config {
         if self.hardening.max_connector_file_bytes == 0 {
             return Err("hardening.max_connector_file_bytes must be greater than 0".into());
         }
+        if let Some(url) = self.server.shadow_postgres_url.as_deref() {
+            if url.trim().is_empty() {
+                return Err("server.shadow_postgres_url must not be empty".into());
+            }
+            if self.server.database == ":memory:" || self.server.database.trim().is_empty() {
+                return Err("shadow mode requires a durable server.database path".into());
+            }
+            if self.server.shadow_poll_interval_ms == 0 {
+                return Err("server.shadow_poll_interval_ms must be greater than 0".into());
+            }
+            if self.server.shadow_max_backlog_bytes == 0 {
+                return Err("server.shadow_max_backlog_bytes must be greater than 0".into());
+            }
+        }
         Ok(())
     }
 }
@@ -915,6 +1007,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_config_debug_redacts_shadow_credentials() {
+        let mut config = Config::default();
+        config.server.shadow_postgres_url =
+            Some("postgresql://shadow-user:private-secret@db.example/shadow".to_string());
+
+        let rendered = format!("{:?}", config.server);
+
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("private-secret"));
+        assert!(!rendered.contains("shadow-user"));
+    }
 
     #[test]
     fn validates_port_range() {
@@ -937,7 +1042,7 @@ mod tests {
     fn allows_empty_token() {
         let mut config = Config::default();
         config.auth.allow_unauthenticated = false;
-        config.auth.token = "".to_string();
+        config.auth.token = String::new();
         assert!(
             config.validate().is_ok(),
             "expected ok for empty token, got: {:?}",
@@ -949,7 +1054,7 @@ mod tests {
     fn allows_empty_token_when_unauthenticated() {
         let mut config = Config::default();
         config.auth.allow_unauthenticated = true;
-        config.auth.token = "".to_string();
+        config.auth.token = String::new();
         assert!(config.validate().is_ok());
     }
 
@@ -1024,7 +1129,7 @@ mod tests {
     fn requires_follower_leader_url() {
         let mut config = Config::default();
         config.cluster.mode = ClusterMode::Follower;
-        config.cluster.leader_url = "".to_string();
+        config.cluster.leader_url = String::new();
         assert!(config.validate().is_err());
         assert!(
             config
@@ -1039,7 +1144,7 @@ mod tests {
     fn requires_leader_advertise_url() {
         let mut config = Config::default();
         config.cluster.mode = ClusterMode::Leader;
-        config.cluster.advertise_url = "".to_string();
+        config.cluster.advertise_url = String::new();
         assert!(config.validate().is_err());
         assert!(
             config

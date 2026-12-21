@@ -166,6 +166,7 @@ thingd db repack --path /path/to/source --destination /path/to/destination
 thingd db integrity
 thingd db backup --out /path/to/backup.tar [--path /path/to/thingd.db]
 thingd db restore --in /path/to/backup.tar --destination /path/to/thingd.db [--replace]
+thingd db restore-shadow --instance <effective-instanceId> --destination /path/to/recovered.db [--provider postgres] [--backend rocksdb|thingdb]
 thingd db reencrypt --source <path> --destination <path> [--allow-plaintext-output]
 ```
 
@@ -175,6 +176,7 @@ thingd db reencrypt --source <path> --destination <path> [--allow-plaintext-outp
 - `integrity` — Checks database accessibility and reports status
 - `backup` — Creates an offline tar archive after opening the local database; requires exclusive access to the source.
 - `restore` — Validates a Thingd tar archive and atomically restores it into a new destination. Existing destinations require `--replace`.
+- `restore-shadow` — Restores the active shadow generation into a new local path. PostgreSQL is the only implemented provider and is the default for `--provider`. Set `THINGD_SHADOW_POSTGRES_URL`; pass the exact instance ID reported by `GET /v1/diagnostics` for sidecar databases. Set `THINGD_ENCRYPTION_KEY` for encrypted databases. See the [Shadow Mode guide](./shadow-mode.md) and [Shadow Provider Guide](./shadow-provider-guide.md).
 - `reencrypt` — Copies logical records into a new destination for migration or
   key rotation without modifying the source
 

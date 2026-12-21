@@ -1,5 +1,23 @@
 export class NativeThingStore {
-  static open(path: string, encryptionKey?: string): NativeThingStore;
+  static open(
+    path: string,
+    encryptionKey?: string,
+    shadow?: {
+      provider: string;
+      connectionString: string;
+      instanceId: string;
+      pollIntervalMs?: number;
+      maxBacklogBytes?: number;
+    }
+  ): NativeThingStore;
+  static restoreShadow(
+    provider: string,
+    connectionString: string,
+    instanceId: string,
+    destination: string,
+    backend: "rocksdb" | "thingdb",
+    encryptionKey?: string
+  ): string;
   static reencrypt(
     sourcePath: string,
     destinationPath: string,
@@ -9,6 +27,7 @@ export class NativeThingStore {
   ): void;
 
   getSchemaDocumentJson(): string | null;
+  shadowStatusJson(): string | null;
   putSchemaDocumentJson(schemaJson: string, hash: string, updatedAt: string): void;
   listMigrationsJson(): string;
   recordMigrationJson(id: string, hash: string, appliedAt: string): void;
@@ -27,6 +46,7 @@ export class NativeThingStore {
   deleteObject(collection: string, id: string): boolean;
   appendEventJson(stream: string, body: string): string;
   listEventsJson(stream?: string, fromSequence?: number, limit?: number, since?: string): string;
+  listEventsPageJson(stream: string, cursor?: string, limit?: number, since?: string): string;
   pushJobJson(
     queue: string,
     id: string,
