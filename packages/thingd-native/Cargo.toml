@@ -22,8 +22,8 @@ crate-type = ["cdylib"]
 path = "native/src/lib.rs"
 
 [dependencies]
-thingd = { path = "../../crates/thingd", version = "0.93", default-features = false } # x-release-please-version
-thingd-schema = { path = "../../crates/thingd-schema", version = "0.93" }
+thingd = { path = "../../crates/thingd", version = "0.94", default-features = false } # x-release-please-version
+thingd-schema = { path = "../../crates/thingd-schema", version = "0.94" }
 napi = { version = "3.17.0", default-features = false, features = ["napi4"] }
 napi-derive = "3.8.0"
 serde = { version = "1.0.230", features = ["derive"] }
