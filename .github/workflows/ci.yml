@@ -247,6 +247,12 @@ jobs:
           pnpm test:package:built
           pnpm test:cli:built
           echo "- built Node tests: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build Rust sidecar for SDK contract check
+        run: cargo build -p thingd-server
+      - name: Verify Node SDK against the real Rust sidecar
+        env:
+          THINGD_TEST_SIDECAR: ./target/debug/thingd-server
+        run: node scripts/test-sidecar-contract.mjs
       - name: Exercise release build and package consumer path
         run: |
           VERSION=$(node -p "JSON.parse(require('node:fs').readFileSync('package.json', 'utf8')).version")

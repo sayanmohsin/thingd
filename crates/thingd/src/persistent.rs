@@ -2911,8 +2911,10 @@ impl PersistentEngine {
                 ));
             }
             let vector = values
-                .chunks_exact(4)
-                .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| f32::from_le_bytes(*chunk))
                 .collect();
             return Ok(StoredVector {
                 collection,
@@ -4792,16 +4794,13 @@ impl EventLog for PersistentEngine {
             ));
         }
         let limit = event_page_limit(options.limit);
-        let (high_water, mut sequence) = match options.cursor.as_deref() {
-            Some(cursor) => {
-                let (high_water, before_sequence) =
-                    decode_event_page_cursor(cursor, stream, options.since.as_deref())?;
-                (high_water, before_sequence.saturating_sub(1))
-            },
-            None => {
-                let high_water = self.event_seq_counters.get(stream).copied().unwrap_or(0);
-                (high_water, high_water)
-            },
+        let (high_water, mut sequence) = if let Some(cursor) = options.cursor.as_deref() {
+            let (high_water, before_sequence) =
+                decode_event_page_cursor(cursor, stream, options.since.as_deref())?;
+            (high_water, before_sequence.saturating_sub(1))
+        } else {
+            let high_water = self.event_seq_counters.get(stream).copied().unwrap_or(0);
+            (high_water, high_water)
         };
         let scan_budget = limit.saturating_mul(64).max(limit.saturating_add(1));
         let mut scanned = 0usize;
@@ -4840,10 +4839,7 @@ impl EventLog for PersistentEngine {
             has_more = true;
         }
         let next_cursor = has_more.then(|| {
-            let before_sequence = events
-                .last()
-                .map(|event| event.sequence)
-                .unwrap_or(last_scanned);
+            let before_sequence = events.last().map_or(last_scanned, |event| event.sequence);
             encode_event_page_cursor(
                 stream,
                 options.since.as_deref(),
@@ -4851,7 +4847,7 @@ impl EventLog for PersistentEngine {
                 before_sequence,
             )
         });
-        events.sort_by(|left, right| right.sequence.cmp(&left.sequence));
+        events.sort_by_key(|event| std::cmp::Reverse(event.sequence));
         Ok(EventPage {
             events,
             next_cursor,
@@ -10915,8 +10911,8 @@ mod tests {
         engine
             .vectors
             .insert(
-                &engine.make_vector_key("docs", "json"),
-                &engine
+                engine.make_vector_key("docs", "json"),
+                engine
                     .serialize(&StoredVector {
                         collection: "docs".into(),
                         id: "json".into(),
@@ -10928,8 +10924,8 @@ mod tests {
         engine
             .vectors
             .insert(
-                &engine.make_vector_key("docs", "legacy"),
-                &engine.serialize(&vec![0.6, 0.4]).unwrap(),
+                engine.make_vector_key("docs", "legacy"),
+                engine.serialize(&vec![0.6, 0.4]).unwrap(),
             )
             .unwrap();
         engine.add_vector("docs", "new", &[1.0, 0.0]).unwrap();
@@ -11182,8 +11178,8 @@ mod tests {
             engine
                 .vectors
                 .insert(
-                    &engine.make_vector_key("docs", "json"),
-                    &engine
+                    engine.make_vector_key("docs", "json"),
+                    engine
                         .serialize(&StoredVector {
                             collection: "docs".into(),
                             id: "json".into(),

@@ -58,6 +58,71 @@ therefore have a smaller sample and are not comparable to the REST batch
 figures. The mixed-workload API run was not repeated. The API harness skips
 queue seeding when the selected workload does not use queues.
 
+A paired Node 24.19 run on 2026-12-21 used separate fresh RocksDB directories
+for concurrency 1 and 8, persistent search, a 1,000-object seed per adapter,
+10 measured calls after 10 warmups, and three repetitions per operation. It
+measured search, object list, event list, queue claim, and 50-object batch
+writes through REST and MCP. Values below are the median of the three
+per-repetition throughput, p50, and p95 values. The debug sidecar runs on an
+Apple-Silicon macOS host; the small per-repetition samples make the results
+directional rather than stable tail-latency estimates.
+
+| Concurrency | Adapter | Operation | Ops/s | p50 | p95 |
+| ---: | --- | --- | ---: | ---: | ---: |
+| 1 | REST | `object_list_100` | 179.3 | 5.64 ms | 5.96 ms |
+| 1 | MCP | `object_list_100` | 155.6 | 6.42 ms | 6.67 ms |
+| 1 | REST | `search_top_20` | 7.9 | 125.94 ms | 127.33 ms |
+| 1 | MCP | `search_top_20` | 6.0 | 166.10 ms | 168.97 ms |
+| 1 | REST | `event_list_100` | 667.7 | 1.50 ms | 1.63 ms |
+| 1 | MCP | `event_list_100` | 613.4 | 1.62 ms | 1.98 ms |
+| 1 | REST | `queue_claim` | 191.8 | 4.90 ms | 7.54 ms |
+| 1 | MCP | `queue_claim` | 211.4 | 4.90 ms | 6.92 ms |
+| 1 | REST | `object_put_batch_50` | 31.2 | 32.57 ms | 46.62 ms |
+| 1 | MCP | `object_put_batch_50` | 3.8 | 258.97 ms | 316.26 ms |
+| 8 | REST | `object_list_100` | 667.0 | 8.17 ms | 13.14 ms |
+| 8 | MCP | `object_list_100` | 272.0 | 21.17 ms | 30.53 ms |
+| 8 | REST | `search_top_20` | 8.0 | 623.60 ms | 994.26 ms |
+| 8 | MCP | `search_top_20` | 6.1 | 823.36 ms | 1,315.93 ms |
+| 8 | REST | `event_list_100` | 2,478.6 | 2.11 ms | 2.20 ms |
+| 8 | MCP | `event_list_100` | 2,307.2 | 2.42 ms | 2.83 ms |
+| 8 | REST | `queue_claim` | 490.3 | 11.69 ms | 20.17 ms |
+| 8 | MCP | `queue_claim` | 420.8 | 11.68 ms | 23.72 ms |
+| 8 | REST | `object_put_batch_50` | 29.5 | 144.26 ms | 270.75 ms |
+| 8 | MCP | `object_put_batch_50` | 3.7 | 1,043.05 ms | 2,670.73 ms |
+
+The persistent-search setup returned maintenance 503s while seeding a fresh
+index until the API harness gained a bounded retry for synthetic seed batches.
+The successful paired run used that retry. Concurrency 8 increased search
+latency substantially for both paths, and MCP batch writes had materially
+higher latency than REST in this debug-sidecar sample. These are investigation
+signals to profile further, not Cloud gateway or hosted capacity claims.
+
+A follow-up read-path profile on 2026-12-21 used the same Apple-Silicon host
+and Node 24.19, fresh RocksDB directories for concurrency 1 and 8, persistent
+search, 1,000 synthetic objects per adapter with 256-byte payloads, 50 measured
+calls per repetition, three repetitions, and 25 warmups per operation. It
+covered object listing, search, event listing, and queue claiming through both
+REST and MCP. Each cell reports median throughput and median of the three
+per-run p50/p95/p99 estimates; p99 is coarse at 50 samples per repetition.
+Writes were excluded from this percentile pass because the full MCP batch-write
+profile reaches the sidecar maintenance gate; see the smaller-sample write
+profile above.
+
+| Operation | Adapter | Concurrency 1: ops/s; p50/p95/p99 | Concurrency 8: ops/s; p50/p95/p99 |
+| --- | --- | ---: | ---: |
+| `object_list_100` | REST | 169.4; 5.95/6.20/6.39 ms | 911.4; 7.88/11.28/13.17 ms |
+| `object_list_100` | MCP | 153.3; 6.55/6.92/7.17 ms | 316.9; 24.52/25.17/28.95 ms |
+| `search_top_20` | REST | 16.2; 61.77/62.56/63.10 ms | 17.0; 471.39/473.25/475.22 ms |
+| `search_top_20` | MCP | 23.4; 42.73/43.28/43.36 ms | 25.1; 317.75/318.72/320.83 ms |
+| `event_list_100` | REST | 559.9; 1.84/2.06/2.20 ms | 4,093.0; 2.05/2.72/2.89 ms |
+| `event_list_100` | MCP | 513.9; 2.00/2.41/2.63 ms | 3,892.7; 1.81/3.06/3.23 ms |
+| `queue_claim` | REST | 402.3; 2.47/3.09/3.61 ms | 2,114.6; 3.42/6.33/7.89 ms |
+| `queue_claim` | MCP | 211.3; 5.04/6.36/7.10 ms | 388.5; 14.65/39.25/50.26 ms |
+
+The large concurrency-8 throughput figures for event and queue calls include
+overlapping requests and should not be compared directly with serial latency.
+The run is a local call-path profile, not hosted capacity evidence.
+
 The `--backend comparable` track added to the same executable compares raw
 key/value operations only. It keeps the Thingd semantic suite separate: SQLite,
 Fjall, and Redis are not being compared as implementations of Thingd objects,
@@ -610,6 +675,90 @@ does not establish its share across other dimensions, filters, or hosts. Any
 optimization needs a new before/after benchmark and ordering, filter, and tie
 regressions.
 
+### Paired persistent-backend vector profile
+
+On 2026-12-21, the release `vector_search_profile` ran on an Apple-Silicon
+macOS development host for RocksDB and ThingDB, 100/1,000/10,000 candidates,
+4/128 dimensions, and unfiltered/even-group-filtered searches. Every case
+validated top-10 IDs, score order, and filter membership. It recorded 30
+first-query samples after reopening the engine and 30 warm samples. Times are
+per-query p50/p95 in milliseconds; the “first” column is not an OS-cold cache
+measurement. The process did not expose memory measurements.
+
+| Backend | Candidates | Dimensions | Filter | First p50/p95 | Warm p50/p95 |
+| --- | ---: | ---: | --- | ---: | ---: |
+| RocksDB | 100 | 4 | none | 0.104 / 0.124 | 0.054 / 0.056 |
+| RocksDB | 100 | 4 | even | 0.124 / 0.142 | 0.068 / 0.072 |
+| RocksDB | 100 | 128 | none | 0.189 / 0.200 | 0.104 / 0.111 |
+| RocksDB | 100 | 128 | even | 0.220 / 0.237 | 0.138 / 0.174 |
+| RocksDB | 1,000 | 4 | none | 0.495 / 0.515 | 0.380 / 0.450 |
+| RocksDB | 1,000 | 4 | even | 0.520 / 0.550 | 0.406 / 0.502 |
+| RocksDB | 1,000 | 128 | none | 1.103 / 1.155 | 0.762 / 0.847 |
+| RocksDB | 1,000 | 128 | even | 1.132 / 1.222 | 0.792 / 0.863 |
+| RocksDB | 10,000 | 4 | none | 4.179 / 4.391 | 3.663 / 3.896 |
+| RocksDB | 10,000 | 4 | even | 4.198 / 4.307 | 3.769 / 3.984 |
+| RocksDB | 10,000 | 128 | none | 10.176 / 10.656 | 7.543 / 8.078 |
+| RocksDB | 10,000 | 128 | even | 10.262 / 10.674 | 7.842 / 8.204 |
+| ThingDB | 100 | 4 | none | 0.129 / 0.304 | 0.083 / 0.118 |
+| ThingDB | 100 | 4 | even | 0.127 / 0.355 | 0.088 / 0.091 |
+| ThingDB | 100 | 128 | none | 0.238 / 0.463 | 0.222 / 0.684 |
+| ThingDB | 100 | 128 | even | 0.252 / 0.391 | 0.359 / 0.455 |
+| ThingDB | 1,000 | 4 | none | 0.712 / 1.406 | 0.678 / 0.790 |
+| ThingDB | 1,000 | 4 | even | 0.893 / 1.694 | 0.681 / 0.843 |
+| ThingDB | 1,000 | 128 | none | 1.120 / 2.200 | 1.055 / 1.141 |
+| ThingDB | 1,000 | 128 | even | 1.143 / 1.957 | 1.153 / 1.301 |
+| ThingDB | 10,000 | 4 | none | 7.322 / 8.643 | 7.362 / 7.527 |
+| ThingDB | 10,000 | 4 | even | 7.331 / 9.016 | 7.399 / 7.635 |
+| ThingDB | 10,000 | 128 | none | 11.422 / 11.944 | 11.529 / 11.941 |
+| ThingDB | 10,000 | 128 | even | 11.838 / 13.178 | 11.672 / 12.152 |
+
+Reproduce with:
+
+```bash
+cargo run --release -p thingd --no-default-features --features persistent,vectors \
+  --example vector_search_profile
+```
+
+This single-host matrix is qualification evidence, not a portable throughput
+claim. The 10,000-candidate ThingDB cases take substantially longer because
+first-query samples reopen the persistent engine.
+
+### Persistent event-page growth profile
+
+On the same host and date, `event_page_profile` measured both persistent
+backends at 1,000, 10,000, and 100,000 events with a fixed 50-event page. Each
+first and continuation page had 30 samples; checks required newest-first order,
+older continuation sequences, a full page, and `hasMore=true`. Times below are
+per-page p50/p95 in milliseconds.
+
+| Backend | History | Page | p50 | p95 |
+| --- | ---: | --- | ---: | ---: |
+| RocksDB | 1,000 | first | 0.097 | 0.119 |
+| RocksDB | 1,000 | continuation | 0.062 | 0.085 |
+| RocksDB | 10,000 | first | 0.103 | 0.134 |
+| RocksDB | 10,000 | continuation | 0.063 | 0.064 |
+| RocksDB | 100,000 | first | 0.099 | 0.128 |
+| RocksDB | 100,000 | continuation | 0.064 | 0.065 |
+| ThingDB | 1,000 | first | 0.056 | 0.063 |
+| ThingDB | 1,000 | continuation | 0.049 | 0.050 |
+| ThingDB | 10,000 | first | 0.050 | 0.056 |
+| ThingDB | 10,000 | continuation | 0.039 | 0.040 |
+| ThingDB | 100,000 | first | 0.061 | 0.076 |
+| ThingDB | 100,000 | continuation | 0.041 | 0.041 |
+
+The output's `estimated_sequence_probes=51` and `scan_budget=3200` are labeled
+algorithmic estimates, not runtime counters. Reproduce with:
+
+```bash
+cargo run --release -p thingd --no-default-features --features persistent \
+  --example event_page_profile
+```
+
+The measured first page remains roughly flat across these synthetic histories,
+and continuation pages remain bounded at this page size on this host. The run
+does not exercise concurrent appends, large event payloads, retention gaps, or
+remote sidecar/network latency.
+
 The earlier structured run indicates that ThingDB's strongest current areas include point reads,
 full-text search, and the batched workload family. The main
 improvement targets remain synchronous isolated writes, queue claim/ack paths,
@@ -627,27 +776,59 @@ and should be retained as a workflow artifact or private local evidence.
 
 ## Persistent equality-filter profile
 
-The `list_filter_profile` example measures equality-filter reads against
-ThingDB persistent storage with 10,000 and 100,000 objects, 50-row pages, and
-offsets 0 and 50. Each case reports five cold samples and 15 warm samples. Its
-`records_examined` values are estimates derived from the fixture and execution
-path, rather than runtime counters.
+On 2026-12-21, the release `list_filter_profile` ran the full 32-case matrix on
+an Apple-Silicon macOS host: RocksDB and ThingDB, 10,000/100,000 objects, 1% or
+50% selectivity, indexed or unindexed equality field, and offsets 0/50. Every
+case returned the expected 50 object IDs. Each case measured 30 samples after
+index-cache invalidation and 30 warm samples. Times below are p50/p95 in
+milliseconds. “Post-invalidation” includes rebuilding the process-local lazy
+index cache where applicable; it is not an OS cold-cache measurement. The
+`estimated work` column is a fixture/algorithm estimate, not a runtime counter.
 
-On the development Apple-Silicon macOS host on 2026-12-20, the 100,000-object,
-1%-selective declared-index case took about 221–223 ms cold and 1.9–2.0 ms warm
-at both offsets. The estimate fell from about 101,000 cold records (building
-the lazy cache and reading candidates) to 1,000 warm candidates. The same
-selective filter without a declared index took about 99–105 ms warm and
-examined an estimated 4,901 records at offset 0 or 9,901 at offset 50.
+| Backend | Records | Field | Offset | Post-invalidation p50/p95 | Warm p50/p95 | Estimated work post-invalidation/warm |
+| --- | ---: | --- | ---: | ---: | ---: | ---: |
+| RocksDB | 10,000 | selective indexed | 0 | 14.745 / 15.057 | 0.195 / 0.218 | 10,100 / 100 |
+| RocksDB | 10,000 | selective indexed | 50 | 14.806 / 15.289 | 0.204 / 0.231 | 10,100 / 100 |
+| RocksDB | 10,000 | selective unindexed | 0 | 8.074 / 8.269 | 8.033 / 8.298 | 4,901 / 4,901 |
+| RocksDB | 10,000 | selective unindexed | 50 | 14.134 / 14.330 | 14.122 / 14.490 | 9,901 / 9,901 |
+| RocksDB | 10,000 | broad indexed | 0 | 16.974 / 17.416 | 2.405 / 2.580 | 10,099 / 99 |
+| RocksDB | 10,000 | broad indexed | 50 | 17.099 / 17.574 | 2.571 / 2.690 | 10,199 / 199 |
+| RocksDB | 10,000 | broad unindexed | 0 | 2.231 / 2.379 | 2.191 / 2.319 | 99 / 99 |
+| RocksDB | 10,000 | broad unindexed | 50 | 2.337 / 2.457 | 2.318 / 2.474 | 199 / 199 |
+| RocksDB | 100,000 | selective indexed | 0 | 149.323 / 153.019 | 2.146 / 2.472 | 101,000 / 1,000 |
+| RocksDB | 100,000 | selective indexed | 50 | 149.948 / 152.377 | 2.366 / 3.153 | 101,000 / 1,000 |
+| RocksDB | 100,000 | selective unindexed | 0 | 28.599 / 31.085 | 28.231 / 28.815 | 4,901 / 4,901 |
+| RocksDB | 100,000 | selective unindexed | 50 | 34.045 / 34.749 | 34.069 / 35.019 | 9,901 / 9,901 |
+| RocksDB | 100,000 | broad indexed | 0 | 170.444 / 171.867 | 24.630 / 25.403 | 100,099 / 99 |
+| RocksDB | 100,000 | broad indexed | 50 | 170.416 / 173.761 | 24.792 / 32.954 | 100,199 / 199 |
+| RocksDB | 100,000 | broad unindexed | 0 | 22.362 / 23.090 | 22.320 / 23.180 | 99 / 99 |
+| RocksDB | 100,000 | broad unindexed | 50 | 22.532 / 23.613 | 22.355 / 23.155 | 199 / 199 |
+| ThingDB | 10,000 | selective indexed | 0 | 21.121 / 21.794 | 0.160 / 0.173 | 10,100 / 100 |
+| ThingDB | 10,000 | selective indexed | 50 | 21.275 / 22.986 | 0.163 / 0.180 | 10,100 / 100 |
+| ThingDB | 10,000 | selective unindexed | 0 | 14.286 / 14.725 | 14.297 / 15.103 | 4,901 / 4,901 |
+| ThingDB | 10,000 | selective unindexed | 50 | 20.487 / 21.053 | 20.410 / 20.858 | 9,901 / 9,901 |
+| ThingDB | 10,000 | broad indexed | 0 | 30.132 / 31.346 | 8.617 / 8.881 | 10,099 / 99 |
+| ThingDB | 10,000 | broad indexed | 50 | 30.043 / 30.859 | 8.773 / 9.085 | 10,199 / 199 |
+| ThingDB | 10,000 | broad unindexed | 0 | 8.382 / 8.802 | 8.422 / 8.748 | 99 / 99 |
+| ThingDB | 10,000 | broad unindexed | 50 | 8.535 / 8.746 | 8.440 / 8.816 | 199 / 199 |
+| ThingDB | 100,000 | selective indexed | 0 | 222.371 / 233.125 | 2.056 / 2.556 | 101,000 / 1,000 |
+| ThingDB | 100,000 | selective indexed | 50 | 225.058 / 239.507 | 1.959 / 2.337 | 101,000 / 1,000 |
+| ThingDB | 100,000 | selective unindexed | 0 | 100.155 / 101.471 | 100.453 / 102.260 | 4,901 / 4,901 |
+| ThingDB | 100,000 | selective unindexed | 50 | 106.599 / 108.347 | 106.922 / 111.947 | 9,901 / 9,901 |
+| ThingDB | 100,000 | broad indexed | 0 | 331.588 / 381.174 | 104.001 / 105.271 | 100,099 / 99 |
+| ThingDB | 100,000 | broad indexed | 50 | 331.718 / 335.066 | 103.903 / 105.084 | 100,199 / 199 |
+| ThingDB | 100,000 | broad unindexed | 0 | 101.243 / 102.009 | 101.259 / 103.180 | 99 / 99 |
+| ThingDB | 100,000 | broad unindexed | 50 | 101.292 / 102.596 | 100.818 / 102.724 | 199 / 199 |
 
-At 50% selectivity, the declared index falls back to the natural scan; its
-first request also pays the cache-build cost. This is a local directional
-profile on one host and ThingDB backend, not a RocksDB comparison or a general
-performance claim. The lazy postings cache is process-local, rebuilt after
-object/index mutations and on first use after reopen. Run it with:
+The declared selective index stays fast after its lazy cache is rebuilt, while
+the unindexed selective predicate checks more rows and gets slower with offset.
+At 50% selectivity, indexed fields fall back to scans; rebuilding that cache
+adds cost without improving the result. The lazy postings cache is
+process-local and rebuilt after object/index mutations and on first use after
+reopen. This is local directional evidence, not a performance guarantee. Run:
 
 ```bash
-cargo run --release --no-default-features --features thingdb-backend \
+cargo run --release -p thingd --no-default-features --features persistent \
   --example list_filter_profile
 ```
 

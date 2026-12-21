@@ -761,6 +761,18 @@ Persistent storage bounds sequence probes per request; if retention has left a
 large gap, a page may contain no events while `hasMore` is true. Continue with
 `nextCursor` until `hasMore` is false.
 
+For the next page, pass the returned cursor unchanged and keep the same stream,
+page size, and `since` filter:
+
+```bash
+curl "http://localhost:8757/v1/events/page?stream=audit&limit=10&cursor=<nextCursor>"
+```
+
+The response shape is `{ "data": { "events": [], "hasMore": true,
+"nextCursor": "..." } }` while another page is available. Start a new
+traversal without `cursor` to include events appended since the prior traversal
+began.
+
 ---
 
 ## Queues

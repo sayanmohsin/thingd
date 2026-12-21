@@ -76,7 +76,7 @@ async function seed(store, adapter) {
       category: offset % 8,
       payload: "x".repeat(256),
     }));
-    await store.putBatch(collection, objects);
+    await putSeedBatchWithMaintenanceRetry(store, collection, objects);
   }
 
   const needsQueueSeed =
@@ -90,6 +90,21 @@ async function seed(store, adapter) {
           store.pushJob(`${queue}-${adapter}`, { sequence: offset + i, payload: "x".repeat(64) })
         )
       );
+    }
+  }
+}
+
+async function putSeedBatchWithMaintenanceRetry(store, collection, objects) {
+  const retryDeadline = performance.now() + 120_000;
+  while (true) {
+    try {
+      await store.putBatch(collection, objects);
+      return;
+    } catch (error) {
+      if (!error.message.includes("storage maintenance is active") || performance.now() >= retryDeadline) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
 }

@@ -118,6 +118,14 @@ await client.events.append("audit", {
   text: "Alice logged in",
 });
 const events = await client.events.list("audit", { limit: 10 });
+const page = await client.events.listPage("audit", { limit: 100 });
+if (page.hasMore && page.nextCursor) {
+  const nextPage = await client.events.listPage("audit", {
+    limit: 100,
+    cursor: page.nextCursor,
+  });
+  console.log(nextPage.events);
+}
 ```
 
 ### Queues
@@ -177,6 +185,7 @@ const result = await client.nlq.query("What were total sales by region?");
 | `search(query, opts)` | Full-text search |
 | `events.append(stream, event)` | Append an event |
 | `events.list(stream?, opts)` | List events |
+| `events.listPage(stream, opts)` | Page newest events with a cursor and `hasMore` |
 | `queue(name).push(payload, opts)` | Push a queue job |
 | `queue(name).claim(opts)` | Claim a job |
 | `queue(name).claimMany(limit, opts)` | Atomically claim up to 1000 jobs |

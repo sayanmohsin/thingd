@@ -1,10 +1,13 @@
+// Keep the tenant fallback branch explicit for easier review of path construction.
+#![allow(clippy::option_if_let_else)]
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Default)]
-pub struct Config {
+pub(crate) struct Config {
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -27,7 +30,7 @@ pub struct Config {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SyncConfig {
+pub(crate) struct SyncConfig {
     /// Stable identifier for this Thingd instance's replication source.
     #[serde(default = "default_sync_source_id")]
     pub source_id: String,
@@ -66,9 +69,9 @@ impl Default for SyncConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
-pub enum SyncRole {
+pub(crate) enum SyncRole {
     #[default]
     Source,
     Replica,
@@ -84,7 +87,7 @@ fn default_sync_provider() -> String {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ServerConfig {
+pub(crate) struct ServerConfig {
     #[serde(default = "default_host")]
     pub host: String,
     #[serde(default = "default_port")]
@@ -249,8 +252,8 @@ fn default_search_queue_max_keys() -> usize {
         .unwrap_or(10_000)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum SearchModeConfig {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum SearchModeConfig {
     #[default]
     #[serde(rename = "persistent")]
     Persistent,
@@ -265,7 +268,7 @@ pub enum SearchModeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Default)]
-pub struct AuthConfig {
+pub(crate) struct AuthConfig {
     #[serde(default)]
     pub mode: AuthMode,
     #[serde(default)]
@@ -289,8 +292,8 @@ pub struct AuthConfig {
     pub jwks_cache_secs: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum AuthMode {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum AuthMode {
     #[default]
     #[serde(rename = "bearer")]
     Bearer,
@@ -300,7 +303,7 @@ pub enum AuthMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TenantConfig {
+pub(crate) struct TenantConfig {
     #[serde(default = "default_tenant_mode")]
     pub mode: TenantMode,
     #[serde(default = "default_tenant_header")]
@@ -309,8 +312,8 @@ pub struct TenantConfig {
     pub database_prefix: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum TenantMode {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum TenantMode {
     #[serde(rename = "single")]
     #[default]
     Single,
@@ -320,7 +323,7 @@ pub enum TenantMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct McpConfig {
+pub(crate) struct McpConfig {
     #[serde(default = "default_mcp_path")]
     pub path: String,
     #[serde(default)]
@@ -341,7 +344,7 @@ pub struct McpConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RestConfig {
+pub(crate) struct RestConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -349,7 +352,7 @@ pub struct RestConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[derive(Default)]
-pub struct NlqConfig {
+pub(crate) struct NlqConfig {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default = "default_nlq_model")]
@@ -372,15 +375,15 @@ fn default_nlq_model() -> String {
 fn default_nlq_endpoint() -> String {
     "http://localhost:11434/v1".to_string()
 }
-fn default_nlq_max_tokens() -> u32 {
+const fn default_nlq_max_tokens() -> u32 {
     1024
 }
-fn default_nlq_sample_size() -> usize {
+const fn default_nlq_sample_size() -> usize {
     50
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
-pub enum ClusterMode {
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub(crate) enum ClusterMode {
     #[serde(rename = "single")]
     #[default]
     Single,
@@ -392,7 +395,7 @@ pub enum ClusterMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ClusterConfig {
+pub(crate) struct ClusterConfig {
     #[serde(default = "default_cluster_mode")]
     pub mode: ClusterMode,
     #[serde(default)]
@@ -415,7 +418,7 @@ pub struct ClusterConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct HardeningConfig {
+pub(crate) struct HardeningConfig {
     #[serde(default = "default_payload_limit")]
     pub max_payload_bytes: usize,
     #[serde(default = "default_snapshot_import_bytes")]
@@ -470,7 +473,7 @@ impl Default for ServerConfig {
 }
 
 impl TenantConfig {
-    pub fn resolve_db_path(&self, tenant_id: Option<&str>) -> String {
+    pub(crate) fn resolve_db_path(&self, tenant_id: Option<&str>) -> String {
         match self.mode {
             TenantMode::Single => String::new(),
             TenantMode::MultiTenant => {
@@ -549,29 +552,29 @@ impl Default for HardeningConfig {
     }
 }
 
-fn default_snapshot_import_bytes() -> u64 {
+const fn default_snapshot_import_bytes() -> u64 {
     1024 * 1024 * 1024
 }
-fn default_snapshot_import_records() -> u64 {
+const fn default_snapshot_import_records() -> u64 {
     1_000_000
 }
 
 fn default_host() -> String {
     "127.0.0.1".into()
 }
-fn default_port() -> u16 {
+const fn default_port() -> u16 {
     8757
 }
 fn default_db() -> String {
     "/data/thingd.db".into()
 }
-fn default_request_timeout() -> u64 {
+const fn default_request_timeout() -> u64 {
     30
 }
-fn default_max_connections() -> u32 {
+const fn default_max_connections() -> u32 {
     256
 }
-fn default_tenant_mode() -> TenantMode {
+const fn default_tenant_mode() -> TenantMode {
     TenantMode::Single
 }
 fn default_tenant_header() -> String {
@@ -585,16 +588,16 @@ fn default_auth_tenant_claim() -> String {
     "tenant_id".into()
 }
 
-fn default_auth_jwks_cache_secs() -> u64 {
+const fn default_auth_jwks_cache_secs() -> u64 {
     300
 }
 fn default_mcp_path() -> String {
     "/mcp".into()
 }
-fn default_payload_limit() -> usize {
+const fn default_payload_limit() -> usize {
     524_288
 }
-fn default_true() -> bool {
+const fn default_true() -> bool {
     true
 }
 fn default_mcp_audit_actor() -> String {
@@ -606,42 +609,42 @@ fn default_mcp_audit_source() -> String {
 fn default_mcp_audit_stream() -> String {
     "__thingd:mcp:audit".into()
 }
-fn default_cluster_mode() -> ClusterMode {
+const fn default_cluster_mode() -> ClusterMode {
     ClusterMode::Single
 }
 fn default_discovery() -> String {
     "static".into()
 }
-fn default_election_failures() -> u32 {
+const fn default_election_failures() -> u32 {
     3
 }
-fn default_cors_origins() -> Vec<String> {
+const fn default_cors_origins() -> Vec<String> {
     vec![]
 }
-fn default_cors_max_age() -> u64 {
+const fn default_cors_max_age() -> u64 {
     86400
 }
-fn default_rate_limit_enabled() -> bool {
+const fn default_rate_limit_enabled() -> bool {
     true
 }
-fn default_rate_limit_rpm() -> u64 {
+const fn default_rate_limit_rpm() -> u64 {
     300
 }
-fn default_connector_file_bytes() -> u64 {
+const fn default_connector_file_bytes() -> u64 {
     64 * 1024 * 1024
 }
-fn default_connector_require_tls() -> bool {
+const fn default_connector_require_tls() -> bool {
     true
 }
 
 impl Config {
-    pub fn load(path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub(crate) fn load(path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config = if let Some(p) = path {
             let content = std::fs::read_to_string(p)
-                .map_err(|e| format!("Failed to read config file {}: {}", p, e))?;
+                .map_err(|e| format!("Failed to read config file {p}: {e}"))?;
             serde_saphyr::from_str(&content)?
         } else {
-            Config::default()
+            Self::default()
         };
 
         config.apply_env_overrides();
@@ -935,8 +938,8 @@ impl Config {
         if self.server.production_mode
             && std::env::var("THINGD_AUTH_TOKEN")
                 .ok()
-                .filter(|t| !t.is_empty())
-                .is_none()
+                .as_ref()
+                .is_none_or(String::is_empty)
             && self.auth.token.is_empty()
         {
             return Err("auth.token is required when server.production_mode is true".into());
@@ -1039,7 +1042,7 @@ mod tests {
     fn allows_empty_token() {
         let mut config = Config::default();
         config.auth.allow_unauthenticated = false;
-        config.auth.token = "".to_string();
+        config.auth.token = String::new();
         assert!(
             config.validate().is_ok(),
             "expected ok for empty token, got: {:?}",
@@ -1051,7 +1054,7 @@ mod tests {
     fn allows_empty_token_when_unauthenticated() {
         let mut config = Config::default();
         config.auth.allow_unauthenticated = true;
-        config.auth.token = "".to_string();
+        config.auth.token = String::new();
         assert!(config.validate().is_ok());
     }
 
@@ -1126,7 +1129,7 @@ mod tests {
     fn requires_follower_leader_url() {
         let mut config = Config::default();
         config.cluster.mode = ClusterMode::Follower;
-        config.cluster.leader_url = "".to_string();
+        config.cluster.leader_url = String::new();
         assert!(config.validate().is_err());
         assert!(
             config
@@ -1141,7 +1144,7 @@ mod tests {
     fn requires_leader_advertise_url() {
         let mut config = Config::default();
         config.cluster.mode = ClusterMode::Leader;
-        config.cluster.advertise_url = "".to_string();
+        config.cluster.advertise_url = String::new();
         assert!(config.validate().is_err());
         assert!(
             config

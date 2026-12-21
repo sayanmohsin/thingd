@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::config::ClusterMode;
 use crate::server::AppState;
 
-pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub(crate) async fn cluster_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     let cfg = &state.cluster_config;
     let mode_str = match cfg.mode {
         ClusterMode::Single => "single",
@@ -23,7 +23,7 @@ pub async fn cluster_status(State(state): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
-pub async fn cluster_peers(State(state): State<Arc<AppState>>) -> Json<Value> {
+pub(crate) async fn cluster_peers(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({
         "peers": state.cluster_config.peers,
         "discovery": state.cluster_config.discovery,

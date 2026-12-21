@@ -158,7 +158,7 @@ impl NativeThingStore {
             .map_err(napi_error)?;
         #[cfg(feature = "shadow-postgres")]
         {
-            return PersistentEngine::restore_shadow_from_provider(
+            PersistentEngine::restore_shadow_from_provider(
                 &provider,
                 &connection_string,
                 &instance_id,
@@ -167,7 +167,7 @@ impl NativeThingStore {
                 encryption,
             )
             .map(|cursor| cursor.to_string())
-            .map_err(napi_error);
+            .map_err(napi_error)
         }
         #[cfg(not(feature = "shadow-postgres"))]
         {
@@ -200,7 +200,7 @@ impl NativeThingStore {
                 thingd::ShadowState::RebuildRequired => "rebuild_required",
                 thingd::ShadowState::Failed => "failed",
             };
-            return serde_json::to_string(&serde_json::json!({
+            serde_json::to_string(&serde_json::json!({
                 "instanceId": status.instance_id,
                 "state": state,
                 "committedCursor": status.committed_cursor.map(|cursor| cursor.to_string()),
@@ -208,7 +208,7 @@ impl NativeThingStore {
                 "lastError": status.last_error,
             }))
             .map(Some)
-            .map_err(|error| Error::from_reason(error.to_string()));
+            .map_err(|error| Error::from_reason(error.to_string()))
         }
         #[cfg(not(feature = "shadow-postgres"))]
         {

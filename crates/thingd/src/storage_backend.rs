@@ -573,6 +573,7 @@ impl Database {
             consumed = next_size;
             entries.push(entry);
         }
+        drop(guard);
         Ok(ShadowJournalPage { head, entries })
     }
 

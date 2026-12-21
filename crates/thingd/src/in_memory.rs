@@ -548,7 +548,7 @@ impl EventLog for MemoryEngine {
             })
             .cloned()
             .collect::<Vec<_>>();
-        matching.sort_by(|left, right| right.sequence.cmp(&left.sequence));
+        matching.sort_by_key(|event| std::cmp::Reverse(event.sequence));
         let has_more = matching.len() > limit;
         matching.truncate(limit);
         let next_cursor = has_more.then(|| {

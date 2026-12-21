@@ -1,3 +1,8 @@
+// Blocking handlers intentionally keep guards through bounded storage work.
+#![allow(clippy::significant_drop_tightening)]
+// Handler matches make success/error response shapes and audit effects explicit.
+#![allow(clippy::option_if_let_else, clippy::items_after_statements)]
+
 use axum::{
     Json,
     body::Body,
@@ -13,7 +18,16 @@ use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicU64, Ordering},
 };
-use thingd::*;
+use thingd::{
+    AggregateFunction, AggregateOptions, ColumnType, Connector, ConnectorAuth, ConnectorConfig,
+    ExcelConnector, FileConnector, GoogleSheetsConnector, Link, LinkDirection, LinkQueryOptions,
+    ListEventsOptions, ListEventsPageOptions, ListObjectsOptions, MemoryEvent, MemoryObject,
+    MigrationRecord, MysqlConnector, PostgresConnector, QueueClaimOptions, QueueJob,
+    QueueNackOptions, ReplicationChange, ReplicationConfig, ReplicationRole, ReplicationService,
+    ReplicationSnapshot, RetentionOptions, SearchOptions, SortBy, SortDirection, SslMode,
+    StoredSchema, SyncStrategy, ThingStore, ThingdError, TimeBucket, TimeSeriesOptions,
+    VectorSearchOptions,
+};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
@@ -41,7 +55,7 @@ static BLOCKING_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static BLOCKING_ACTIVE: AtomicU64 = AtomicU64::new(0);
 static BLOCKING_REJECTED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn blocking_permit() -> Result<OwnedSemaphorePermit, AppError> {
+pub fn blocking_permit() -> Result<OwnedSemaphorePermit, AppError> {
     BLOCKING_GATE
         .get_or_init(|| Arc::new(Semaphore::new(MAX_BLOCKING_WORKERS)))
         .clone()
@@ -57,7 +71,7 @@ pub(crate) fn blocking_permit() -> Result<OwnedSemaphorePermit, AppError> {
         })
 }
 
-pub(crate) fn finish_blocking() {
+pub fn finish_blocking() {
     BLOCKING_ACTIVE.fetch_sub(1, Ordering::Relaxed);
 }
 
@@ -157,17 +171,18 @@ fn get_engine<'a>(
     Ok(state.pool.get_reader(&db_path))
 }
 
+#[allow(clippy::unnecessary_wraps)] // Keeps successful handlers aligned with fallible response helpers.
 fn ok<T: serde::Serialize>(data: T) -> Result<Json<Value>, AppError> {
     Ok(Json(json!({ "data": data })))
 }
 
 // ─── Health ─────────────────────────────────────────────────────
 
-pub async fn health() -> Json<Value> {
+pub(crate) async fn health() -> Json<Value> {
     Json(json!({ "data": { "status": "ok" } }))
 }
 
-pub async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let Ok(engine) = get_engine(&state, &headers) else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -180,6 +195,7 @@ pub async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     let guard = engine.lock();
     let search = guard.search_rebuild_status();
     let maintenance = guard.storage_maintenance_status();
+    drop(guard);
     if maintenance.state != "idle" {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -205,7 +221,7 @@ pub async fn ready(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Re
     .into_response()
 }
 
-pub async fn diagnostics(
+pub(crate) async fn diagnostics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -243,7 +259,7 @@ pub async fn diagnostics(
     }))
 }
 
-pub async fn retention(
+pub(crate) async fn retention(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -275,7 +291,7 @@ pub async fn retention(
     ok(report)
 }
 
-pub async fn clear_default_db(
+pub(crate) async fn clear_default_db(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -294,7 +310,7 @@ pub async fn clear_default_db(
     ))
 }
 
-pub async fn metrics(
+pub(crate) async fn metrics(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
@@ -365,7 +381,7 @@ pub async fn metrics(
 
 // ─── Counts ─────────────────────────────────────────────────────
 
-pub async fn count_objects(
+pub(crate) async fn count_objects(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -374,7 +390,7 @@ pub async fn count_objects(
     ok(json!({ "count": g.count_objects().map_err(|e| AppError::internal(e.to_string()))? }))
 }
 
-pub async fn count_objects_in_collection(
+pub(crate) async fn count_objects_in_collection(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(collection): Path<String>,
@@ -386,7 +402,7 @@ pub async fn count_objects_in_collection(
     )
 }
 
-pub async fn count_events(
+pub(crate) async fn count_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -395,7 +411,7 @@ pub async fn count_events(
     ok(json!({ "count": g.count_events().map_err(|e| AppError::internal(e.to_string()))? }))
 }
 
-pub async fn count_links(
+pub(crate) async fn count_links(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -406,7 +422,7 @@ pub async fn count_links(
 
 // ─── Listings ───────────────────────────────────────────────────
 
-pub async fn list_collections(
+pub(crate) async fn list_collections(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -416,7 +432,7 @@ pub async fn list_collections(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn list_streams(
+pub(crate) async fn list_streams(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -426,7 +442,7 @@ pub async fn list_streams(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn list_queues(
+pub(crate) async fn list_queues(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -436,7 +452,7 @@ pub async fn list_queues(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn list_indexes(
+pub(crate) async fn list_indexes(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -446,7 +462,7 @@ pub async fn list_indexes(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn create_index(
+pub(crate) async fn create_index(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -467,10 +483,11 @@ pub async fn create_index(
         unique,
     })
     .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     ok(json!({ "created": true }))
 }
 
-pub async fn delete_index(
+pub(crate) async fn delete_index(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -487,12 +504,13 @@ pub async fn delete_index(
     let deleted = g
         .delete_index(collection, field)
         .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     ok(json!({ "deleted": deleted }))
 }
 
 // ─── Objects ────────────────────────────────────────────────────
 
-pub async fn list_objects(
+pub(crate) async fn list_objects(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -548,7 +566,7 @@ pub async fn list_objects(
     ok(items)
 }
 
-pub async fn put_object(
+pub(crate) async fn put_object(
     State(state): State<Arc<AppState>>,
     Path((collection, id)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
@@ -603,13 +621,14 @@ pub async fn put_object(
                 "updatedAt": r.updated_at,
             })),
         )?;
+        drop(g);
     }
     ok(
         json!({ "id": r.key.id, "collection": r.key.collection, "version": r.version, "createdAt": r.created_at, "updatedAt": r.updated_at }),
     )
 }
 
-pub async fn get_object(
+pub(crate) async fn get_object(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((collection, id)): Path<(String, String)>,
@@ -630,7 +649,7 @@ pub async fn get_object(
     }
 }
 
-pub async fn delete_object(
+pub(crate) async fn delete_object(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path((collection, id)): Path<(String, String)>,
@@ -650,11 +669,12 @@ pub async fn delete_object(
             Some(&id),
             None,
         )?;
+        drop(g);
     }
     ok(json!({ "deleted": deleted }))
 }
 
-pub async fn put_batch(
+pub(crate) async fn put_batch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -694,7 +714,7 @@ pub async fn put_batch(
             };
             MemoryObject::new(
                 collection.to_string(),
-                v["id"].as_str().unwrap_or(&format!("b{}", i)),
+                v["id"].as_str().unwrap_or(&format!("b{i}")),
                 stored_body,
             )
         })
@@ -723,10 +743,11 @@ pub async fn put_batch(
             )?;
         }
     }
+    drop(g);
     ok(stored)
 }
 
-pub async fn get_batch(
+pub(crate) async fn get_batch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -761,10 +782,11 @@ pub async fn get_batch(
     let results = g
         .get_objects_batch(collection, &ids)
         .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     let items: Vec<Value> = results
         .into_iter()
         .map(|opt| {
-            opt.map(|obj| {
+            opt.map_or(Value::Null, |obj| {
                 let body_val: Value = serde_json::from_str(&obj.body).unwrap_or(Value::Null);
                 json!({
                     "id": obj.key.id,
@@ -775,13 +797,12 @@ pub async fn get_batch(
                     "updatedAt": obj.updated_at,
                 })
             })
-            .unwrap_or(Value::Null)
         })
         .collect();
     ok(items)
 }
 
-pub async fn delete_batch(
+pub(crate) async fn delete_batch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -833,12 +854,13 @@ pub async fn delete_batch(
             )?;
         }
     }
+    drop(g);
     ok(json!({ "deleted": deleted }))
 }
 
 // ─── Events ─────────────────────────────────────────────────────
 
-pub async fn append_event(
+pub(crate) async fn append_event(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(stream): Path<String>,
@@ -879,13 +901,14 @@ pub async fn append_event(
                 "idempotencyKey": r.idempotency_key,
             })),
         )?;
+        drop(g);
     }
     ok(
         json!({ "id": r.sequence.to_string(), "stream": r.stream, "type": r.event_type, "sequence": r.sequence, "createdAt": r.created_at }),
     )
 }
 
-pub async fn list_events(
+pub(crate) async fn list_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -904,11 +927,12 @@ pub async fn list_events(
     let events = g
         .list_events(stream, opts)
         .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     let items: Vec<Value> = events.iter().map(|r| json!({ "id": r.sequence.to_string(), "stream": r.stream, "type": r.event_type, "sequence": r.sequence, "createdAt": r.created_at })).collect();
     ok(items)
 }
 
-pub async fn list_events_page(
+pub(crate) async fn list_events_page(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -931,6 +955,7 @@ pub async fn list_events_page(
     let engine = get_engine(&state, &headers)?;
     let guard = engine.lock();
     let page = guard.list_events_page(stream, options)?;
+    drop(guard);
     ok(json!({
         "events": page.events.iter().map(stored_event_json).collect::<Vec<_>>(),
         "nextCursor": page.next_cursor,
@@ -954,7 +979,7 @@ fn stored_event_json(event: &thingd::MemoryEvent) -> Value {
     Value::Object(stored)
 }
 
-pub async fn replication_events(
+pub(crate) async fn replication_events(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -974,10 +999,11 @@ pub async fn replication_events(
             ThingdError::Conflict(message) => AppError::conflict(message),
             error => AppError::internal(error.to_string()),
         })?;
+    drop(g);
     ok(page)
 }
 
-pub async fn replication_apply(
+pub(crate) async fn replication_apply(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1011,6 +1037,7 @@ pub async fn replication_apply(
         ThingdError::InvalidInput(message) => AppError::bad_request(message),
         error => AppError::internal(error.to_string()),
     })?;
+    drop(g);
     ok(json!({
         "applied": result.applied,
         "skipped": result.skipped,
@@ -1019,7 +1046,7 @@ pub async fn replication_apply(
     }))
 }
 
-pub async fn replication_status(
+pub(crate) async fn replication_status(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -1042,6 +1069,7 @@ pub async fn replication_status(
     let status = ReplicationService::new(&mut **g, config)
         .status()
         .map_err(|error| AppError::internal(error.to_string()))?;
+    drop(g);
     ok(json!({
         "sourceId": status.source_id,
         "provider": state.sync_config.provider,
@@ -1057,7 +1085,7 @@ pub async fn replication_status(
 
 /// Inspect durable replication conflicts without exposing internal collections
 /// through the general object-listing API.
-pub async fn replication_conflicts(
+pub(crate) async fn replication_conflicts(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -1069,6 +1097,7 @@ pub async fn replication_conflicts(
     )
     .conflicts()
     .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     ok(json!({
         "sourceId": state.sync_config.source_id,
         "conflicts": conflicts,
@@ -1077,7 +1106,7 @@ pub async fn replication_conflicts(
 
 /// Return a provider-neutral bootstrap snapshot for replicas whose cursor has
 /// fallen out of the retained event window.
-pub async fn replication_snapshot(
+pub(crate) async fn replication_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -1091,6 +1120,7 @@ pub async fn replication_snapshot(
     let snapshot = ReplicationService::new(&mut **g, config)
         .snapshot()
         .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     let objects = snapshot
         .objects
         .into_iter()
@@ -1113,7 +1143,7 @@ pub async fn replication_snapshot(
     }))
 }
 
-pub async fn replication_snapshot_apply(
+pub(crate) async fn replication_snapshot_apply(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1218,6 +1248,7 @@ pub async fn replication_snapshot_apply(
         ThingdError::Conflict(message) => AppError::conflict(message),
         error => AppError::internal(error.to_string()),
     })?;
+    drop(g);
     ok(json!({
         "sourceId": source_id,
         "applied": result.applied,
@@ -1231,7 +1262,7 @@ pub async fn replication_snapshot_apply(
 
 /// Create a physical checkpoint for the authenticated tenant in the fixed backup root.
 /// The separate backup token keeps ordinary tenant clients from consuming snapshot storage.
-pub async fn physical_snapshot(
+pub(crate) async fn physical_snapshot(
     State(state): State<Arc<AppState>>,
     Path(run_id): Path<String>,
     headers: HeaderMap,
@@ -1297,7 +1328,10 @@ pub async fn physical_snapshot(
 /// Stream a complete logical snapshot as newline-delimited JSON. Each record
 /// is read in bounded pages so exporting a large store does not build one
 /// giant JSON value or hold the engine lock while the client is receiving it.
-pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+pub(crate) async fn snapshot_export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
     let e = match get_engine(&state, &headers) {
         Ok(engine) => engine,
         Err(error) => return error.into_response(),
@@ -1317,7 +1351,7 @@ pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: Header
                 "version": "2.1.0",
                 "format": "jsonl"
             }))
-            .map_err(|_| "snapshot client disconnected".to_string())?;
+            .map_err(|()| "snapshot client disconnected".to_string())?;
 
             let collections = e
                 .lock()
@@ -1342,7 +1376,7 @@ pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: Header
                     let page_len = page.len() as u64;
                     for object in page {
                         send_record(json!({ "type": "object", "object": object }))
-                            .map_err(|_| "snapshot client disconnected".to_string())?;
+                            .map_err(|()| "snapshot client disconnected".to_string())?;
                     }
                     if page_len < SNAPSHOT_PAGE_SIZE {
                         break;
@@ -1362,7 +1396,7 @@ pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: Header
                 let page_len = page.len();
                 for link in page {
                     send_record(json!({ "type": "link", "link": link }))
-                        .map_err(|_| "snapshot client disconnected".to_string())?;
+                        .map_err(|()| "snapshot client disconnected".to_string())?;
                 }
                 if page_len < SNAPSHOT_PAGE_SIZE as usize {
                     break;
@@ -1389,7 +1423,7 @@ pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: Header
                 for event in page {
                     from_sequence = event.sequence;
                     send_record(json!({ "type": "event", "event": event }))
-                        .map_err(|_| "snapshot client disconnected".to_string())?;
+                        .map_err(|()| "snapshot client disconnected".to_string())?;
                 }
                 if page_len < SNAPSHOT_PAGE_SIZE {
                     break;
@@ -1410,7 +1444,7 @@ pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: Header
                 };
                 for job in jobs {
                     send_record(json!({ "type": "queue", "job": job }))
-                        .map_err(|_| "snapshot client disconnected".to_string())?;
+                        .map_err(|()| "snapshot client disconnected".to_string())?;
                 }
             }
             Ok(())
@@ -1432,24 +1466,24 @@ pub async fn snapshot_export(State(state): State<Arc<AppState>>, headers: Header
 /// Import a logical JSONL snapshot incrementally. Objects and events are
 /// idempotent by their stable keys; queue records are written with their full
 /// stored state so completed and dead jobs remain terminal after restore.
-pub async fn snapshot_import(
+pub(crate) async fn snapshot_import(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<Value>, AppError> {
     ensure_source_writable(&state, &headers)?;
     let e = get_engine(&state, &headers)?;
-    let mut lines = body.into_data_stream();
+    let mut chunks = body.into_data_stream();
     let mut buffer = Vec::new();
     let mut header_seen = false;
     let mut records = 0u64;
     let mut total_bytes = 0u64;
     let mut objects = 0u64;
     let mut events = 0u64;
-    let mut links = 0u64;
+    let mut link_count = 0u64;
     let mut queues = 0u64;
 
-    while let Some(chunk) = lines.next().await {
+    while let Some(chunk) = chunks.next().await {
         let chunk = chunk
             .map_err(|error| AppError::bad_request(format!("Invalid snapshot body: {error}")))?;
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
@@ -1466,17 +1500,17 @@ pub async fn snapshot_import(
         }
 
         while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
-            let line = buffer.drain(..=newline).collect::<Vec<_>>();
-            let line = &line[..line.len().saturating_sub(1)];
-            if line.iter().all(u8::is_ascii_whitespace) {
+            let record_line = buffer.drain(..=newline).collect::<Vec<_>>();
+            let record_line = &record_line[..record_line.len().saturating_sub(1)];
+            if record_line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            if line.len() > SNAPSHOT_MAX_LINE_BYTES {
+            if record_line.len() > SNAPSHOT_MAX_LINE_BYTES {
                 return Err(AppError::bad_request(format!(
                     "Snapshot record exceeds {SNAPSHOT_MAX_LINE_BYTES} bytes"
                 )));
             }
-            let record: Value = serde_json::from_slice(line).map_err(|error| {
+            let record: Value = serde_json::from_slice(record_line).map_err(|error| {
                 AppError::bad_request(format!("Invalid snapshot record {records}: {error}"))
             })?;
             let record_type = record["type"].as_str().unwrap_or_default().to_string();
@@ -1525,10 +1559,10 @@ pub async fn snapshot_import(
                             .map_err(|error| error.to_string())
                     },
                     "link" => {
-                        let link: Link = serde_json::from_value(record["link"].clone())
+                        let snapshot_link: Link = serde_json::from_value(record["link"].clone())
                             .map_err(|error| format!("invalid link: {error}"))?;
                         guard
-                            .import_link(link)
+                            .import_link(snapshot_link)
                             .map(|_| ())
                             .map_err(|error| error.to_string())
                     },
@@ -1556,7 +1590,7 @@ pub async fn snapshot_import(
             match record_type.as_str() {
                 "object" => objects += 1,
                 "event" => events += 1,
-                "link" => links += 1,
+                "link" => link_count += 1,
                 "queue" => queues += 1,
                 _ => {},
             }
@@ -1572,23 +1606,23 @@ pub async fn snapshot_import(
         return Err(AppError::bad_request("Snapshot is missing its header"));
     }
     Ok(Json(
-        json!({ "data": { "records": records, "objects": objects, "events": events, "links": links, "queues": queues } }),
+        json!({ "data": { "records": records, "objects": objects, "events": events, "links": link_count, "queues": queues } }),
     ))
 }
 
 // ─── Queues ─────────────────────────────────────────────────────
 
-pub async fn push_job(
+pub(crate) async fn push_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     ensure_source_writable(&state, &headers)?;
-    let payload = body.get("payload").cloned().unwrap_or(body.clone());
+    let payload = body.get("payload").cloned().unwrap_or_else(|| body.clone());
     let max_at = body
         .get("maxAttempts")
-        .and_then(|v| v.as_u64())
+        .and_then(serde_json::Value::as_u64)
         .unwrap_or(3) as u32;
     let idempotency_key = match body.get("idempotencyKey") {
         None => None,
@@ -1599,9 +1633,7 @@ pub async fn push_job(
             ));
         },
     };
-    let job_id = idempotency_key
-        .map(str::to_string)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let job_id = idempotency_key.map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_string);
     let mut job = QueueJob::new(&queue, job_id, payload.to_string(), max_at);
     if let Some(delay_ms) = body.get("delayMs").and_then(Value::as_u64) {
         job = job.delay_by_ms(delay_ms);
@@ -1612,7 +1644,7 @@ pub async fn push_job(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn claim_job(
+pub(crate) async fn claim_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1622,7 +1654,7 @@ pub async fn claim_job(
     let opts = QueueClaimOptions {
         lease_ms: body
             .get("leaseMs")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(30000),
     };
     let e = get_engine(&state, &headers)?;
@@ -1636,7 +1668,7 @@ pub async fn claim_job(
     }
 }
 
-pub async fn claim_jobs_batch(
+pub(crate) async fn claim_jobs_batch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1668,10 +1700,11 @@ pub async fn claim_jobs_batch(
             ThingdError::Conflict(message) => AppError::conflict(message),
             error => AppError::internal(error.to_string()),
         })?;
+    drop(engine);
     ok(jobs)
 }
 
-pub async fn ack_job(
+pub(crate) async fn ack_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1692,7 +1725,7 @@ pub async fn ack_job(
     }
 }
 
-pub async fn ack_jobs_batch(
+pub(crate) async fn ack_jobs_batch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1726,10 +1759,11 @@ pub async fn ack_jobs_batch(
             ThingdError::Conflict(message) => AppError::conflict(message),
             error => AppError::internal(error.to_string()),
         })?;
+    drop(engine);
     ok(jobs)
 }
 
-pub async fn nack_job(
+pub(crate) async fn nack_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1740,7 +1774,10 @@ pub async fn nack_job(
         .as_str()
         .ok_or_else(|| AppError::bad_request("Missing jobId"))?;
     let opts = QueueNackOptions {
-        delay_ms: body.get("delayMs").and_then(|v| v.as_u64()).unwrap_or(0),
+        delay_ms: body
+            .get("delayMs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
         error: body
             .get("error")
             .and_then(|v| v.as_str())
@@ -1758,7 +1795,7 @@ pub async fn nack_job(
     }
 }
 
-pub async fn list_jobs(
+pub(crate) async fn list_jobs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1769,7 +1806,7 @@ pub async fn list_jobs(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn list_dead_jobs(
+pub(crate) async fn list_dead_jobs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(queue): Path<String>,
@@ -1782,7 +1819,7 @@ pub async fn list_dead_jobs(
 
 // ─── Links ──────────────────────────────────────────────────────
 
-pub async fn create_link(
+pub(crate) async fn create_link(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -1798,7 +1835,7 @@ pub async fn create_link(
         .as_str()
         .ok_or_else(|| AppError::bad_request("Missing toRef"))?;
     let mut link = Link::new(from_ref, link_type, to_ref);
-    if let Some(w) = body.get("weight").and_then(|v| v.as_f64()) {
+    if let Some(w) = body.get("weight").and_then(serde_json::Value::as_f64) {
         link.weight = Some(w);
     }
     if let Some(m) = body.get("metadataJson").and_then(|v| v.as_str()) {
@@ -1810,7 +1847,7 @@ pub async fn create_link(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn get_links(
+pub(crate) async fn get_links(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<Value>,
@@ -1832,7 +1869,7 @@ pub async fn get_links(
                 .map(String::from),
             limit: params
                 .get("limit")
-                .and_then(|v| v.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .map(|v| v as usize),
         };
         let e = get_engine(&state, &headers)?;
@@ -1844,7 +1881,7 @@ pub async fn get_links(
     Err(AppError::bad_request("Missing 'reference' or 'id'"))
 }
 
-pub async fn get_link_by_id(
+pub(crate) async fn get_link_by_id(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -1860,7 +1897,7 @@ pub async fn get_link_by_id(
     }
 }
 
-pub async fn delete_link(
+pub(crate) async fn delete_link(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(id): Path<String>,
@@ -1873,7 +1910,7 @@ pub async fn delete_link(
 
 // ─── Connectors ─────────────────────────────────────────────────
 
-pub async fn list_connectors() -> Result<Json<Value>, AppError> {
+pub(crate) async fn list_connectors() -> Result<Json<Value>, AppError> {
     let connectors: Vec<Value> = [
         Box::new(FileConnector) as Box<dyn Connector>,
         Box::new(ExcelConnector),
@@ -1926,7 +1963,7 @@ fn build_connector_config(connector_type: &str, body: &Value) -> ConnectorConfig
         query: body
             .get("query")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string()),
+            .map(std::string::ToString::to_string),
         column_mapping: body
             .get("columnMapping")
             .and_then(|v| v.as_object())
@@ -1938,7 +1975,7 @@ fn build_connector_config(connector_type: &str, body: &Value) -> ConnectorConfig
         auth: build_connector_auth(body),
         batch_size: body
             .get("batchSize")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .unwrap_or(1000) as usize,
         source_options: body.get("sourceOptions").cloned(),
     }
@@ -2017,9 +2054,10 @@ async fn prepare_remote_source(
     // Load the bundled PEM explicitly so HTTPS connector reads are stable in
     // scratch and still fail with an actionable configuration error when the
     // bundle is missing.
-    let ca_bundle = std::env::var_os("SSL_CERT_FILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/etc/ssl/certs/ca-certificates.crt"));
+    let ca_bundle = std::env::var_os("SSL_CERT_FILE").map_or_else(
+        || PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
+        PathBuf::from,
+    );
     let ca_pem = std::fs::read(&ca_bundle).map_err(|e| {
         AppError::internal(format!(
             "HTTPS connector client could not load CA bundle {}: {e}",
@@ -2227,7 +2265,7 @@ fn get_connector(connector_type: &str) -> Result<Box<dyn Connector>, AppError> {
     }
 }
 
-pub async fn discover_schema(
+pub(crate) async fn discover_schema(
     State(state): State<Arc<AppState>>,
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
@@ -2271,7 +2309,7 @@ pub async fn discover_schema(
     }))
 }
 
-pub async fn list_connector_tables(
+pub(crate) async fn list_connector_tables(
     State(state): State<Arc<AppState>>,
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
@@ -2290,7 +2328,7 @@ pub async fn list_connector_tables(
     ok(json!({ "tables": tables }))
 }
 
-pub async fn ping_connector(
+pub(crate) async fn ping_connector(
     State(state): State<Arc<AppState>>,
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
@@ -2311,7 +2349,7 @@ pub async fn ping_connector(
 }
 
 /// Preview a bounded sample from a connector without writing to Thingd.
-pub async fn preview_connector(
+pub(crate) async fn preview_connector(
     State(state): State<Arc<AppState>>,
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
@@ -2337,11 +2375,11 @@ pub async fn preview_connector(
     cleanup_remote_source(cleanup);
     let result =
         task_result.map_err(|e| AppError::internal(format!("Connector task failed: {e}")))?;
-    let rows = result.map_err(|e| AppError::bad_request(e.to_string()))?;
+    let rows = result.map_err(AppError::bad_request)?;
     ok(json!({ "rows": rows, "limit": limit }))
 }
 
-pub async fn pull_data(
+pub(crate) async fn pull_data(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(connector_type): Path<String>,
@@ -2359,7 +2397,7 @@ pub async fn pull_data(
     let batch_size = config.batch_size;
     let return_objects = body
         .get("returnObjects")
-        .and_then(|value| value.as_bool())
+        .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
 
     let e = match get_engine(&state, &headers) {
@@ -2391,18 +2429,17 @@ pub async fn pull_data(
 
             for row in stream {
                 let row = row.map_err(|error| AppError::internal(error.to_string()))?;
-                let id = row
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| {
+                let id = row.get("id").and_then(Value::as_str).map_or_else(
+                    || {
                         connector_row_id(
                             &connector_type,
                             &source_identity,
                             query_identity.as_deref(),
                             &row,
                         )
-                    });
+                    },
+                    str::to_string,
+                );
                 let body_str = serde_json::to_string(&row)
                     .map_err(|error| AppError::internal(error.to_string()))?;
                 let obj = MemoryObject::new(&collection, &id, &body_str);
@@ -2428,6 +2465,7 @@ pub async fn pull_data(
                 let count = batch.len();
                 g.put_objects_batch(batch)
                     .map_err(|error| AppError::internal(error.to_string()))?;
+                drop(g);
                 imported += count as u64;
             }
             Ok((imported, returned_objects, objects_truncated))
@@ -2450,7 +2488,7 @@ pub async fn pull_data(
 
 // ─── Search ─────────────────────────────────────────────────────
 
-pub async fn search(
+pub(crate) async fn search(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2467,7 +2505,7 @@ pub async fn search(
         }),
         limit: body
             .get("limit")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .map(|v| v as usize),
         filter: body.get("filter").cloned(),
     };
@@ -2488,7 +2526,7 @@ pub async fn search(
 }
 // ─── Vector Search ─────────────────────────────────────────────
 
-pub async fn vector_search(
+pub(crate) async fn vector_search(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2510,7 +2548,7 @@ pub async fn vector_search(
     let opts = VectorSearchOptions {
         top_k: body
             .get("topK")
-            .and_then(|v| v.as_u64())
+            .and_then(serde_json::Value::as_u64)
             .map(|v| v as usize),
         filter: body.get("filter").cloned(),
     };
@@ -2523,7 +2561,7 @@ pub async fn vector_search(
 
 // ─── NLQ ───────────────────────────────────────────────────────
 
-pub async fn nlq_query(
+pub(crate) async fn nlq_query(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2565,7 +2603,7 @@ pub async fn nlq_query(
 
 // ─── Aggregate ──────────────────────────────────────────────────
 
-pub async fn aggregate(
+pub(crate) async fn aggregate(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2611,7 +2649,7 @@ pub async fn aggregate(
         .map_err(|e| AppError::internal(e.to_string()))?)
 }
 
-pub async fn timeseries(
+pub(crate) async fn timeseries(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2668,7 +2706,7 @@ pub async fn timeseries(
 
 // ─── Schema ────────────────────────────────────────────────────
 
-pub async fn list_schemas(
+pub(crate) async fn list_schemas(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -2678,10 +2716,11 @@ pub async fn list_schemas(
     let schemas = g
         .schema(None, &SchemaOptions::default())
         .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     ok(schemas)
 }
 
-pub async fn get_schema(
+pub(crate) async fn get_schema(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(collection): Path<String>,
@@ -2692,6 +2731,7 @@ pub async fn get_schema(
     let schemas = g
         .schema(Some(&collection), &SchemaOptions::default())
         .map_err(|e| AppError::internal(e.to_string()))?;
+    drop(g);
     match schemas.into_iter().next() {
         Some(schema) => ok(schema),
         None => Err(AppError::not_found(format!(
@@ -2701,7 +2741,7 @@ pub async fn get_schema(
 }
 
 /// Parse and validate a schema source document without changing the engine.
-pub async fn validate_schema(Json(body): Json<Value>) -> Result<Json<Value>, AppError> {
+pub(crate) async fn validate_schema(Json(body): Json<Value>) -> Result<Json<Value>, AppError> {
     let source = body
         .get("source")
         .and_then(Value::as_str)
@@ -2718,7 +2758,7 @@ pub async fn validate_schema(Json(body): Json<Value>) -> Result<Json<Value>, App
 }
 
 /// Return the last applied canonical schema document.
-pub async fn current_schema(
+pub(crate) async fn current_schema(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -2729,7 +2769,7 @@ pub async fn current_schema(
 }
 
 /// Persist canonical schema metadata after an explicit migration approval.
-pub async fn put_schema_document(
+pub(crate) async fn put_schema_document(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2757,11 +2797,12 @@ pub async fn put_schema_document(
         updated_at: updated_at.to_string(),
     })
     .map_err(|error| AppError::internal(error.to_string()))?;
+    drop(g);
     ok(json!({ "stored": true, "hash": hash }))
 }
 
 /// Return durable migration records in application order.
-pub async fn list_migrations(
+pub(crate) async fn list_migrations(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
@@ -2772,7 +2813,7 @@ pub async fn list_migrations(
 }
 
 /// Record an explicitly approved schema migration.
-pub async fn record_migration(
+pub(crate) async fn record_migration(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(body): Json<Value>,
@@ -2798,6 +2839,7 @@ pub async fn record_migration(
         applied_at: applied_at.to_string(),
     })
     .map_err(|error| AppError::internal(error.to_string()))?;
+    drop(g);
     ok(json!({ "recorded": true, "id": id, "hash": hash }))
 }
 
@@ -2808,6 +2850,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use http_body_util::BodyExt;
     use std::sync::Barrier;
+    use thingd::{ObjectStore, PersistentEngine};
     use tower::ServiceExt;
 
     use crate::config::Config;
@@ -3541,7 +3584,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/search")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{}"#))
+                    .body(Body::from(r"{}"))
                     .unwrap(),
             )
             .await
@@ -4367,7 +4410,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/links")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{}"#))
+                    .body(Body::from(r"{}"))
                     .unwrap(),
             )
             .await
@@ -4894,7 +4937,7 @@ mod tests {
                     .method("POST")
                     .uri("/v1/queues/nackq/claim")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{}"#))
+                    .body(Body::from(r"{}"))
                     .unwrap(),
             )
             .await
@@ -4905,7 +4948,7 @@ mod tests {
         let job_id = json["data"]["id"].as_str().unwrap();
 
         // Nack it
-        let body = format!(r#"{{"jobId":"{}","error":"failed"}}"#, job_id);
+        let body = format!(r#"{{"jobId":"{job_id}","error":"failed"}}"#);
         let response = app
             .oneshot(
                 Request::builder()
@@ -4967,7 +5010,7 @@ mod tests {
         let response = app
             .oneshot(
                 Request::builder()
-                    .uri(format!("/v1/links/{}", link_id))
+                    .uri(format!("/v1/links/{link_id}"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5004,7 +5047,7 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .method("DELETE")
-                    .uri(format!("/v1/links/{}", link_id))
+                    .uri(format!("/v1/links/{link_id}"))
                     .body(Body::empty())
                     .unwrap(),
             )

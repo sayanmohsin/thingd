@@ -65,6 +65,23 @@ import { openMemoryThingD, InMemoryThingStore } from "@thingd/sdk/memory";
 import type { ThingDConnection } from "@thingd/sdk/types";
 ```
 
+## Newest-first event paging
+
+Use `events.listPage` to read a bounded newest-first page and continue with its
+opaque cursor. A traversal keeps the high-water sequence captured by its first
+request, so events appended later appear in a new traversal.
+
+```ts
+const firstPage = await db.events.listPage("audit", { limit: 100 });
+if (firstPage.hasMore && firstPage.nextCursor) {
+  const nextPage = await db.events.listPage("audit", {
+    limit: 100,
+    cursor: firstPage.nextCursor,
+  });
+  console.log(nextPage.events);
+}
+```
+
 ## Browser / Edge
 
 For browser, Cloudflare Workers, and other edge runtimes, use the standalone

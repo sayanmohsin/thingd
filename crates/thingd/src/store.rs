@@ -16,10 +16,14 @@ pub const MAX_QUEUE_BATCH_ITEMS: usize = 1_000;
 const EVENT_PAGE_CURSOR_VERSION: &str = "ep1";
 const MAX_EVENT_PAGE_SIZE: u64 = 1_000;
 
+/// Clamp an optional event-page limit to the supported range.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn event_page_limit(limit: Option<u64>) -> usize {
     usize::try_from(limit.unwrap_or(100).clamp(1, MAX_EVENT_PAGE_SIZE)).unwrap_or(100)
 }
 
+/// Encode an opaque cursor scoped to a stream and optional creation-time filter.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn encode_event_page_cursor(
     stream: &str,
     since: Option<&str>,
@@ -32,6 +36,8 @@ pub(crate) fn encode_event_page_cursor(
     )
 }
 
+/// Decode and validate a cursor for its stream and optional creation-time filter.
+#[allow(clippy::redundant_pub_crate)]
 pub(crate) fn decode_event_page_cursor(
     cursor: &str,
     stream: &str,
@@ -577,6 +583,10 @@ pub trait EventLog {
     ) -> ThingdResult<Vec<MemoryEvent>>;
 
     /// Read a stable bounded newest-first page from one stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream, cursor, or backing-store read is invalid.
     fn list_events_page(
         &self,
         stream: &str,

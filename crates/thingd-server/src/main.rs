@@ -1,3 +1,18 @@
+//! Thingd's self-hosted REST and MCP sidecar executable.
+
+// Axum handlers intentionally own extracted JSON/body values, and the sidecar
+// converts JSON numbers into the engine's narrower numeric types at its API boundary.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::needless_pass_by_value,
+    clippy::redundant_pub_crate,
+    clippy::too_many_lines,
+    unreachable_pub
+)]
+
 mod auth;
 mod cluster;
 mod config;
@@ -224,7 +239,7 @@ async fn main() {
 
     let config = config::Config::load(std::env::var("THINGD_CONFIG").ok().as_deref())
         .unwrap_or_else(|e| {
-            eprintln!("Config error: {}", e);
+            eprintln!("Config error: {e}");
             std::process::exit(1);
         });
 
@@ -283,9 +298,10 @@ async fn main() {
                 );
                 std::process::exit(2);
             };
-            let source_backend = value_from_args("--source-backend")
-                .map(|path| path.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "rocksdb".to_string());
+            let source_backend = value_from_args("--source-backend").map_or_else(
+                || "rocksdb".to_string(),
+                |path| path.to_string_lossy().into_owned(),
+            );
             let source_backend = parse_storage_backend(&source_backend).unwrap_or_else(|error| {
                 eprintln!("ERROR: {error}");
                 std::process::exit(2);
@@ -386,7 +402,7 @@ async fn main() {
         auth_verifier: match config.auth.mode {
             config::AuthMode::TenantJwt => Some(Arc::new(
                 auth::AuthVerifier::new(&config.auth).unwrap_or_else(|e| {
-                    eprintln!("Auth verifier error: {}", e);
+                    eprintln!("Auth verifier error: {e}");
                     std::process::exit(1);
                 }),
             )),
@@ -405,7 +421,7 @@ async fn main() {
         tokio::net::TcpListener::bind(format!("{}:{}", config.server.host, config.server.port))
             .await
             .unwrap_or_else(|e| {
-                eprintln!("Failed to bind: {}", e);
+                eprintln!("Failed to bind: {e}");
                 std::process::exit(1);
             });
 
@@ -414,7 +430,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .unwrap_or_else(|e| {
-            eprintln!("Server error: {}", e);
+            eprintln!("Server error: {e}");
             std::process::exit(1);
         });
 

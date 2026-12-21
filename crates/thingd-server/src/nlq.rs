@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NlqIntent {
+pub(crate) struct NlqIntent {
     pub action: String,
     pub collection: String,
     pub function: Option<String>,
@@ -18,7 +18,7 @@ pub struct NlqIntent {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct NlqResult {
+pub(crate) struct NlqResult {
     pub answer: String,
     pub data: Value,
     pub intent: NlqIntent,
@@ -90,10 +90,10 @@ async fn call_llm(
 
     let req = client.post(&url).json(&body);
 
-    let req = if !config.api_key.is_empty() {
-        req.header("Authorization", format!("Bearer {}", config.api_key))
-    } else {
+    let req = if config.api_key.is_empty() {
         req
+    } else {
+        req.header("Authorization", format!("Bearer {}", config.api_key))
     };
 
     let resp = req
@@ -125,15 +125,14 @@ fn parse_intent(text: &str) -> Result<NlqIntent, String> {
         .trim()
         .strip_prefix("```json")
         .or_else(|| text.trim().strip_prefix("```"))
-        .map(|s| s.trim_end_matches("```").trim())
-        .unwrap_or(text.trim());
+        .map_or_else(|| text.trim(), |s| s.trim_end_matches("```").trim());
 
     serde_json::from_str::<NlqIntent>(cleaned)
         .map_err(|e| format!("Failed to parse LLM response as intent: {e} — raw: {cleaned}"))
 }
 
 /// Execute an NLQ query: schema reflection → LLM call → intent → execution → result.
-pub async fn execute_nlq(
+pub(crate) async fn execute_nlq(
     pool: &EnginePool,
     db_path: &str,
     config: &NlqConfig,
@@ -282,7 +281,7 @@ fn format_intent_result(intent: &NlqIntent, data: &Value) -> String {
         "aggregate" => {
             let fn_name = intent.function.as_deref().unwrap_or("count");
             let total = data["total"].as_f64().unwrap_or(0.0);
-            let groups = data["groups"].as_array().map(|a| a.len()).unwrap_or(0);
+            let groups = data["groups"].as_array().map_or(0, std::vec::Vec::len);
             if groups > 0 {
                 format!(
                     "{fn_name} of {} = {total}, grouped by {} into {groups} groups",
@@ -297,11 +296,11 @@ fn format_intent_result(intent: &NlqIntent, data: &Value) -> String {
             }
         },
         "timeseries" => {
-            let buckets = data["buckets"].as_array().map(|a| a.len()).unwrap_or(0);
+            let buckets = data["buckets"].as_array().map_or(0, std::vec::Vec::len);
             format!("Time series with {buckets} buckets")
         },
         "search" => {
-            let hits = data.as_array().map(|a| a.len()).unwrap_or(0);
+            let hits = data.as_array().map_or(0, std::vec::Vec::len);
             format!("Found {hits} results")
         },
         _ => "Query executed.".to_string(),

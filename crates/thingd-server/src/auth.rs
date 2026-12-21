@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::server::AppState;
 
-pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -37,7 +37,7 @@ fn skip_auth_for_path(path: &str, tenant_mode: &crate::config::TenantMode) -> bo
 }
 
 #[derive(Clone)]
-pub struct AuthVerifier {
+pub(crate) struct AuthVerifier {
     client: reqwest::Client,
     jwks_url: String,
     issuer: String,
@@ -66,7 +66,7 @@ struct JsonWebKey {
 }
 
 impl AuthVerifier {
-    pub fn new(config: &AuthConfig) -> Result<Self, String> {
+    pub(crate) fn new(config: &AuthConfig) -> Result<Self, String> {
         if config.mode != AuthMode::TenantJwt {
             return Err("JWT verifier requires tenant-jwt auth mode".into());
         }
@@ -124,6 +124,7 @@ impl AuthVerifier {
             .map_err(|_| AppError::unauthorized("Runtime signing-key cache unavailable"))?;
         cache.keys = keys;
         cache.fetched_at = Some(Instant::now());
+        drop(cache);
         Ok(())
     }
 
@@ -139,8 +140,7 @@ impl AuthVerifier {
             let has_key = self
                 .cache
                 .read()
-                .ok()
-                .is_some_and(|cache| cache.keys.contains_key(kid));
+                .is_ok_and(|cache| cache.keys.contains_key(kid));
             if !has_key {
                 self.fetch_keys().await?;
             }
@@ -164,7 +164,7 @@ impl AuthVerifier {
             .ok_or_else(|| AppError::unauthorized("Unknown runtime signing key"))
     }
 
-    pub async fn tenant_id(&self, token: &str) -> Result<String, AppError> {
+    pub(crate) async fn tenant_id(&self, token: &str) -> Result<String, AppError> {
         let header =
             decode_header(token).map_err(|_| AppError::unauthorized("Invalid runtime token"))?;
         if header.alg != Algorithm::RS256 {
@@ -190,7 +190,7 @@ impl AuthVerifier {
     }
 }
 
-pub async fn auth_middleware(
+pub(crate) async fn auth_middleware(
     State(state): State<Arc<AppState>>,
     mut req: Request,
     next: Next,
@@ -208,7 +208,7 @@ pub async fn auth_middleware(
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|s| s.to_string());
+        .map(std::string::ToString::to_string);
 
     if state.tenant_config.mode == crate::config::TenantMode::MultiTenant
         && let Some(verifier) = state.auth_verifier.as_ref()
@@ -260,7 +260,7 @@ pub async fn auth_middleware(
     Ok(next.run(req).await)
 }
 
-pub fn extract_tenant_id(
+pub(crate) fn extract_tenant_id(
     headers: &HeaderMap,
     config: &TenantConfig,
 ) -> Result<Option<String>, AppError> {
