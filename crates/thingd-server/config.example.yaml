@@ -15,6 +15,7 @@ server:
   shadow_postgres_url: null
   shadow_instance_id: "thingd-default"
   shadow_poll_interval_ms: 200
+  # Maximum local backlog and remote per-generation journal bytes.
   shadow_max_backlog_bytes: 67108864
   # Optional 64-character hexadecimal key; prefer THINGD_ENCRYPTION_KEY.
   encryption_key: null

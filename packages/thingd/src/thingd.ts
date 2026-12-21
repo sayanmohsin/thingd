@@ -66,7 +66,7 @@ export type ThingDShadowOptions = {
   instanceId: string;
   /** Poll interval after the worker catches up. Defaults to 200 ms. */
   pollIntervalMs?: number;
-  /** Maximum unsynced local journal bytes. Defaults to 64 MiB. */
+  /** Maximum unsynced local and per-generation remote journal bytes. Defaults to 64 MiB. */
   maxBacklogBytes?: number;
 };
 

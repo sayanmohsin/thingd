@@ -52,6 +52,90 @@ use crate::{
 };
 use crate::{now_iso_string, unix_timestamp_millis};
 
+#[cfg(feature = "shadow-postgres")]
+static SHADOW_RESTORE_STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "shadow-postgres")]
+fn create_shadow_restore_staging_path(destination: &Path) -> ThingdResult<PathBuf> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|_| {
+        ThingdError::Storage("failed to prepare shadow restore directory".to_string())
+    })?;
+    let name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("restore");
+    for _ in 0..32 {
+        let sequence = SHADOW_RESTORE_STAGING_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staging = parent.join(format!(
+            ".{name}.thingd-restore-{}-{sequence}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&staging) {
+            Ok(()) => return Ok(staging),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+            Err(_) => {
+                return Err(ThingdError::Storage(
+                    "failed to create shadow restore staging directory".to_string(),
+                ));
+            },
+        }
+    }
+    Err(ThingdError::Storage(
+        "could not allocate a unique shadow restore directory".to_string(),
+    ))
+}
+
+#[cfg(all(
+    feature = "shadow-postgres",
+    any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    )
+))]
+fn publish_shadow_restore(staging: &Path, destination: &Path) -> ThingdResult<()> {
+    let parent = destination
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let parent_dir = std::fs::File::open(parent).map_err(|_| {
+        ThingdError::Storage("failed to open shadow restore destination directory".to_string())
+    })?;
+    let staging_name = staging
+        .file_name()
+        .ok_or_else(|| ThingdError::Storage("invalid shadow restore staging path".to_string()))?;
+    let destination_name = destination.file_name().ok_or_else(|| {
+        ThingdError::Storage("invalid shadow restore destination path".to_string())
+    })?;
+    rustix::fs::renameat_with(
+        &parent_dir,
+        staging_name,
+        &parent_dir,
+        destination_name,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(|error| ThingdError::Storage(format!("failed to publish shadow restore: {error}")))
+}
+
+#[cfg(all(
+    feature = "shadow-postgres",
+    not(any(
+        target_vendor = "apple",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "redox"
+    ))
+))]
+fn publish_shadow_restore(staging: &Path, destination: &Path) -> ThingdResult<()> {
+    std::fs::rename(staging, destination)
+        .map_err(|error| ThingdError::Storage(format!("failed to publish shadow restore: {error}")))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum QueueClaimMode {
     Claim,
@@ -850,7 +934,7 @@ pub struct ShadowConfig {
     pub instance_id: String,
     /// Delay between worker polls when the journal is caught up.
     pub poll_interval_ms: u64,
-    /// Maximum local bytes retained for unacknowledged shadow changes.
+    /// Maximum local backlog and remote per-generation journal bytes before checkpointing.
     pub max_backlog_bytes: u64,
 }
 
@@ -1054,13 +1138,16 @@ impl PersistentEngine {
         );
         if status.state != ShadowState::Disabled {
             let local_cursor = self.db.shadow_journal_sequence().ok();
+            let generation_required = self.db.shadow_generation_required().unwrap_or(true);
             let is_behind = local_cursor.is_none_or(|local_cursor| {
                 status
                     .committed_cursor
                     .is_none_or(|cursor| local_cursor > cursor)
-            });
+            }) || generation_required;
             status.unsynced_tail_at_risk = status.state != ShadowState::Ready || is_behind;
-            if status.state == ShadowState::Ready && is_behind {
+            if status.state == ShadowState::Ready && generation_required {
+                status.state = ShadowState::RebuildRequired;
+            } else if status.state == ShadowState::Ready && is_behind {
                 status.state = ShadowState::Syncing;
             }
         }
@@ -1345,11 +1432,12 @@ impl PersistentEngine {
         encryption: Option<EncryptionConfig>,
     ) -> ThingdResult<u64> {
         let destination = destination.as_ref();
-        if destination.exists() {
+        if std::fs::symlink_metadata(destination).is_ok() {
             return Err(ThingdError::Storage(
                 "restore destination already exists".to_string(),
             ));
         }
+        let staging = create_shadow_restore_staging_path(destination)?;
         let run_restore = || -> ThingdResult<u64> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1357,8 +1445,9 @@ impl PersistentEngine {
                 .map_err(|_| ThingdError::Storage("failed to start shadow restore".to_string()))?;
             runtime.block_on(async {
                 let config = ShadowConfig::postgres(connection_string, instance_id);
-                let store = crate::shadow_postgres::connect_shadow_provider(&config).await?;
-                store.restore_active(destination, backend).await
+                let store =
+                    crate::shadow_postgres::connect_shadow_restore_provider(&config).await?;
+                store.restore_active(&staging, backend).await
             })
         };
         let restored_cursor = if tokio::runtime::Handle::try_current().is_ok() {
@@ -1374,12 +1463,12 @@ impl PersistentEngine {
         let restored_cursor = match restored_cursor {
             Ok(cursor) => cursor,
             Err(error) => {
-                let _ = std::fs::remove_dir_all(destination);
+                let _ = std::fs::remove_dir_all(&staging);
                 return Err(error);
             },
         };
         match Self::open_with_options(
-            destination,
+            &staging,
             PersistentOpenOptions {
                 backend,
                 encryption,
@@ -1388,9 +1477,13 @@ impl PersistentEngine {
         ) {
             Ok(engine) => drop(engine),
             Err(error) => {
-                let _ = std::fs::remove_dir_all(destination);
+                let _ = std::fs::remove_dir_all(&staging);
                 return Err(error);
             },
+        }
+        if let Err(error) = publish_shadow_restore(&staging, destination) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
         }
         Ok(restored_cursor)
     }
@@ -7439,6 +7532,48 @@ mod tests {
         assert!(dir.path().join(STORAGE_MANIFEST_FILE).is_file());
     }
 
+    #[cfg(feature = "shadow-postgres")]
+    #[test]
+    fn shadow_restore_publication_does_not_replace_an_existing_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join(".restore-staging");
+        let destination = dir.path().join("restored");
+        std::fs::create_dir(&staging).unwrap();
+        std::fs::write(staging.join("data"), b"verified").unwrap();
+        std::fs::create_dir(&destination).unwrap();
+
+        assert!(publish_shadow_restore(&staging, &destination).is_err());
+        assert!(destination.is_dir());
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 0);
+        assert_eq!(std::fs::read(staging.join("data")).unwrap(), b"verified");
+    }
+
+    #[cfg(feature = "shadow-postgres")]
+    #[test]
+    fn shadow_status_reports_backlog_overflow_before_worker_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = PersistentEngine::open(dir.path()).unwrap();
+        engine.db.enable_shadow_journal_with_limit(1).unwrap();
+        {
+            let mut status = engine.shadow_status.lock().unwrap();
+            status.instance_id = Some("status-test".to_string());
+            status.state = ShadowState::Ready;
+            status.committed_cursor = Some(0);
+        }
+
+        engine
+            .put_object(MemoryObject::new(
+                "status-test",
+                "overflow",
+                r#"{"value":"captured locally"}"#,
+            ))
+            .unwrap();
+
+        let status = engine.shadow_status();
+        assert_eq!(status.state, ShadowState::RebuildRequired);
+        assert!(status.unsynced_tail_at_risk);
+    }
+
     #[test]
     fn physical_backup_is_a_consistent_point_in_time_snapshot_while_source_is_open() {
         let source_dir = tempfile::tempdir().unwrap();
@@ -8393,7 +8528,7 @@ mod tests {
             ("a", r#"{"status":"active"}"#),
             ("b", r#"{"status":"active"}"#),
             ("c", r#"{"status":null}"#),
-            ("d", r#"{}"#),
+            ("d", "{}"),
         ] {
             engine
                 .put_object(MemoryObject::new("indexed", id, body))

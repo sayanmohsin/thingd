@@ -25,7 +25,7 @@ dedicated database or schema and a least-privilege account for the Thingd
 shadow tables.
 
 ```bash
-export THINGD_SHADOW_POSTGRES_URL='postgresql://thingd_shadow:...@db.example/thingd?sslmode=require'
+export THINGD_SHADOW_POSTGRES_URL='postgresql://thingd_shadow:...@db.example/thingd?sslmode=verify-full'
 export THINGD_SHADOW_INSTANCE_ID='orders-prod-a'
 export THINGD_SHADOW_POLL_INTERVAL_MS=200
 export THINGD_SHADOW_MAX_BACKLOG_BYTES=67108864
@@ -40,9 +40,24 @@ creates versioned `thingd_shadow_*` tables. PostgreSQL must be reachable from
 the Thingd process. Backlog pressure does not stop local writes; when the
 bounded change journal reaches its configured limit (64 MiB by default), the
 worker builds and uploads a new checkpoint generation and reports its committed
-cursor.
+cursor. The same limit also bounds the change history retained in the active
+PostgreSQL generation. Thingd periodically checkpoints and removes older
+generation rows in bounded batches.
 The worker reuses a bounded PostgreSQL connection pool and backs off transient
 connection failures up to 30 seconds while local writes continue.
+
+Thingd holds a PostgreSQL advisory lock for each active writer identity, so a
+second Thingd worker using the same effective instance ID cannot synchronize
+concurrently. Stop the old worker before starting a replacement. This lock is
+session scoped: stopping the old worker closes the lock, after which an
+operator can start a replacement with the same ID and shadow data. Thingd does
+not automatically fail over or select a replacement. This lock is not tenant
+isolation: use separate PostgreSQL databases or schemas and roles
+when tenants must not read or modify one another's shadow data. For remote
+PostgreSQL, use TLS with certificate and hostname verification (for example,
+`sslmode=verify-full`) and grant the role only the required shadow table access.
+Do not log or print the connection string; Thingd redacts it from server
+configuration debug output.
 
 ## Enable the Node SDK
 
@@ -80,18 +95,24 @@ the same backend as the shadowed database. For encrypted databases, provide
 the original Thingd encryption key through `THINGD_ENCRYPTION_KEY`.
 
 ```bash
-export THINGD_SHADOW_POSTGRES_URL='postgresql://thingd_shadow:...@db.example/thingd?sslmode=require'
+export THINGD_SHADOW_POSTGRES_URL='postgresql://thingd_shadow:...@db.example/thingd?sslmode=verify-full'
 export THINGD_SHADOW_INSTANCE_ID='orders-prod-a'
 thingd db restore-shadow --instance '<instanceId-from-diagnostics>' --destination ./thingd-data-restored --backend rocksdb
 ```
 
-The command restores the active generation, verifies every checkpoint file's
-size and checksum, replays the committed journal, and opens the result with
-Thingd before returning success. Its result includes the restored cursor and
+The command restores the active generation, verifies the checkpoint manifest
+count and every file's size and checksum, replays the committed journal, and
+opens the result with Thingd before returning success. Its result includes the restored cursor and
 `unsyncedTailAtRisk: true`; the unavailable local tail may not be present.
 `ThingD.restoreShadow(options)` returns the same warning in the SDK. Point the
 application at the new path only after you review the result. Keep the original
 local directory until the recovered instance has been checked.
+
+Restore is assembled in a unique sibling staging directory and published only
+after Thingd opens it successfully. The PostgreSQL read uses one repeatable-read
+snapshot so a concurrent checkpoint promotion cannot remove files while restore
+is reading them. Keep the destination path reserved for this operation; if
+publication fails, Thingd leaves an existing destination untouched.
 
 ## Recovery limits
 
@@ -104,6 +125,9 @@ local directory until the recovered instance has been checked.
 - `rebuild_required` indicates the local bounded journal reached its capacity
   or needs a new checkpoint. During this interval, writes remain available;
   the unsynchronized tail is at risk until a new generation is committed.
+- `unsyncedTailAtRisk` is raised as soon as the durable local journal marks a
+  checkpoint rebuild as required, even if the worker has not yet published its
+  next status update.
 - Direct PostgreSQL edits are not applied back to Thingd. Use Thingd's Sync
   interfaces for application-level data changes.
 - Search indexes are derived from the recovered primary data and are rebuilt

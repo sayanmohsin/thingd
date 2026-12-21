@@ -82,7 +82,7 @@ fn default_sync_provider() -> String {
     std::env::var("THINGD_SYNC_PROVIDER").unwrap_or_else(|_| "self-hosted".to_string())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     #[serde(default = "default_host")]
@@ -145,6 +145,25 @@ pub struct ServerConfig {
     /// Maximum distinct document keys retained by the search queue.
     #[serde(default = "default_search_queue_max_keys")]
     pub search_queue_max_keys: usize,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ServerConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("storage_backend", &self.storage_backend)
+            .field(
+                "shadow_postgres_url",
+                &self.shadow_postgres_url.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("shadow_instance_id", &self.shadow_instance_id)
+            .field("shadow_poll_interval_ms", &self.shadow_poll_interval_ms)
+            .field("shadow_max_backlog_bytes", &self.shadow_max_backlog_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 fn default_journal_max_bytes() -> u64 {
@@ -985,6 +1004,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_config_debug_redacts_shadow_credentials() {
+        let mut config = Config::default();
+        config.server.shadow_postgres_url =
+            Some("postgresql://shadow-user:private-secret@db.example/shadow".to_string());
+
+        let rendered = format!("{:?}", config.server);
+
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("private-secret"));
+        assert!(!rendered.contains("shadow-user"));
+    }
 
     #[test]
     fn validates_port_range() {
