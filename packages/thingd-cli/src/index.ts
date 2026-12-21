@@ -734,7 +734,9 @@ async function runDbShadowRestore(context: CliContext): Promise<void> {
     throw new Error("--backend must be rocksdb or thingdb");
   }
   if (provider !== "postgres") {
-    throw new Error("--provider must be postgres; additional shadow providers are not available yet");
+    throw new Error(
+      "--provider must be postgres; additional shadow providers are not available yet"
+    );
   }
   const restored = await ThingD.restoreShadow({
     provider,
