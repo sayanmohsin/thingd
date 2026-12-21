@@ -337,14 +337,16 @@ pub fn test_contract_event_idempotency(engine: &mut impl ThingStore) {
 /// Verify newest-first event paging remains stable when a stream is appended.
 pub fn test_contract_event_pages(engine: &mut impl ThingStore) {
     let stream = "event-page-contract";
+    let mut sequences = Vec::with_capacity(4);
     for index in 0..4 {
-        engine
+        let event = engine
             .append_event(MemoryEvent::new(
                 stream,
                 "created",
                 format!(r#"{{"index":{index}}}"#),
             ))
             .unwrap();
+        sequences.push(event.sequence);
     }
     let first = engine
         .list_events_page(
@@ -361,7 +363,7 @@ pub fn test_contract_event_pages(engine: &mut impl ThingStore) {
             .iter()
             .map(|event| event.sequence)
             .collect::<Vec<_>>(),
-        vec![4, 3]
+        vec![sequences[3], sequences[2]]
     );
     assert!(first.has_more);
     let cursor = first.next_cursor.expect("continuation cursor");
@@ -385,7 +387,7 @@ pub fn test_contract_event_pages(engine: &mut impl ThingStore) {
             .iter()
             .map(|event| event.sequence)
             .collect::<Vec<_>>(),
-        vec![2, 1]
+        vec![sequences[1], sequences[0]]
     );
     assert!(!second.has_more);
     assert!(second.next_cursor.is_none());
