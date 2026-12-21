@@ -28,7 +28,7 @@ try {
     listener.close((error) => (error ? reject(error) : resolve()));
   });
 
-  const token = "local-sidecar-contract-test-token";
+  const token = "NOT_A_SECRET_LOCAL_TEST_FIXTURE";
   server = spawn(binary, [], {
     env: {
       ...process.env,
