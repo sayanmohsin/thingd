@@ -9,6 +9,24 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.94.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.11...thingd-v0.94.0) (2026-12-21)
+
+
+### Features
+
+* add event pagination and recovery shadow ([7e3e8d1](https://github.com/sayanmohsin/thingd/commit/7e3e8d15527b37b241d4a03f661f49dde7bbd44a))
+* add PostgreSQL shadow recovery mode ([aaac8f5](https://github.com/sayanmohsin/thingd/commit/aaac8f5a2de30129fd418abd0f03d205ff8c1084))
+* add stable event pages and indexed filters ([1e1b93d](https://github.com/sayanmohsin/thingd/commit/1e1b93d24cff79e7bafa4158e9cb464d42394bf2))
+* **shadow:** complete PostgreSQL recovery support ([8e8c8ff](https://github.com/sayanmohsin/thingd/commit/8e8c8fff777b3b715f585489d5e57b872aee2d30))
+
+
+### Bug Fixes
+
+* align sidecar contracts and compact vector records ([b0e2d8a](https://github.com/sayanmohsin/thingd/commit/b0e2d8a4c8d5914435c3525d77b1b53fec32e44a))
+* **native,server:** eliminate NAPI close() panics and harden shadow config ([#319](https://github.com/sayanmohsin/thingd/issues/319)) ([c8dfea1](https://github.com/sayanmohsin/thingd/commit/c8dfea1e3ab24bccbe89bc4ac13bddb2c5a969e2))
+* **shadow-postgres:** fix rebuild loop, drop join, and journal bugs ([#318](https://github.com/sayanmohsin/thingd/issues/318)) ([a0d2306](https://github.com/sayanmohsin/thingd/commit/a0d2306d8ff2755b2102f9446be2722fd884e982))
+* **shadow:** harden recovery and writer ownership ([49af914](https://github.com/sayanmohsin/thingd/commit/49af9147892925ffe11883b9d430c4740b5791fc))
+
 ## [0.93.11](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.10...thingd-v0.93.11) (2026-12-17)
 
 
