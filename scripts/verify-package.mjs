@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { chdir, cwd, env as processEnv } from "node:process";
@@ -67,8 +67,20 @@ const packageManagerEnv = {
 };
 
 try {
+  // The optional native companion may not be published yet during a release
+  // PR. Pack a temporary SDK copy without that dependency so pnpm never tries
+  // to resolve the not-yet-published version from the registry.
+  const packageStageDir = join(tempDir, "sdk-package");
+  await mkdir(packageStageDir);
+  const packageManifest = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
+  delete packageManifest.optionalDependencies?.["@thingd/native"];
+  delete packageManifest.scripts;
+  await writeFile(join(packageStageDir, "package.json"), JSON.stringify(packageManifest, null, 2));
+  await cp(join(packageDir, "dist"), join(packageStageDir, "dist"), { recursive: true });
+  await cp(join(packageDir, "README.md"), join(packageStageDir, "README.md"));
+
   const packOutput = runJson(["pack", "--json", "--pack-destination", tempDir], {
-    cwd: packageDir,
+    cwd: packageStageDir,
     env: packageManagerEnv,
   });
   const packedPackage = Array.isArray(packOutput) ? packOutput[0] : packOutput;
@@ -88,9 +100,7 @@ try {
     ),
   );
 
-  // The native binding is an optional companion package and may not be
-  // published yet while a release PR is being verified.
-  run(["add", tarball, "--ignore-scripts", "--no-optional"], {
+  run(["add", tarball, "--ignore-scripts"], {
     cwd: tempDir,
     env: packageManagerEnv,
   });
