@@ -9,6 +9,16 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.95.1](https://github.com/sayanmohsin/thingd/compare/thingd-v0.95.0...thingd-v0.95.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* avoid duplicate CI runs on development pushes ([f4f7dee](https://github.com/sayanmohsin/thingd/commit/f4f7dee8c7cc052cc99e28ec8d9744d2ff13efaa))
+* cross-compile macOS ARM release artifacts ([83f84c8](https://github.com/sayanmohsin/thingd/commit/83f84c8786f524f4e7a8d67e10ff9e428052ea9a))
+* resolve security and native CI findings ([e032c4c](https://github.com/sayanmohsin/thingd/commit/e032c4c8a9d0bcbcd75530d0cb2528a479eb19fb))
+* route CI around unavailable macOS ARM pool ([2b52e00](https://github.com/sayanmohsin/thingd/commit/2b52e009e84908d95b8e1e191d5cc2064e866926))
+
 ## [0.95.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.94.0...thingd-v0.95.0) (2026-12-23)
 
 
