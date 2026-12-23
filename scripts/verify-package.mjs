@@ -88,7 +88,9 @@ try {
     ),
   );
 
-  run(["add", tarball, "--ignore-scripts"], {
+  // The native binding is an optional companion package and may not be
+  // published yet while a release PR is being verified.
+  run(["add", tarball, "--ignore-scripts", "--no-optional"], {
     cwd: tempDir,
     env: packageManagerEnv,
   });
