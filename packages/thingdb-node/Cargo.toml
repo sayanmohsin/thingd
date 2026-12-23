@@ -14,11 +14,11 @@ path = "native/src/lib.rs"
 
 [dependencies]
 thingdb = { path = "../../crates/thingdb", version = "0.94" } # x-release-please-version
-napi = { version = "3.17.0", default-features = false, features = ["napi8"] }
-napi-derive = "3.8.0"
+napi = { version = "3.18.0", default-features = false, features = ["napi8"] }
+napi-derive = "3.9.0"
 
 [build-dependencies]
-napi-build = "2.7.0"
+napi-build = "2.8.0"
 
 [lints.rust]
 unsafe_code = "allow"

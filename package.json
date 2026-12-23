@@ -4,7 +4,7 @@
   "private": true,
   "author": "Sayan Mohsin",
   "license": "Apache-2.0",
-  "packageManager": "pnpm@12.29.0",
+  "packageManager": "pnpm@12.30.1",
   "scripts": {
     "postinstall": "lefthook install 2>/dev/null || true",
     "build": "pnpm -r --if-present build",
@@ -49,6 +49,9 @@
     "test:mcp": "pnpm test:cli",
     "test:tenant": "cargo build -p thingd-server && bash scripts/test-tenant-isolation.sh ./target/debug/thingd-server",
     "test:node": "pnpm --filter @thingd/sdk --filter @thingd/client test && node --test packages/thingd-native/scripts/*.test.mjs packages/thingdb-node/scripts/*.test.mjs",
+    "check:bun": "pnpm --filter thingd-bun-native-example check",
+    "test:bun": "pnpm --filter thingd-bun-native-example test",
+    "build:bun:aot": "pnpm --filter thingd-bun-native-example compile:aot",
     "verify:publish": "node scripts/verify-publish-artifacts.mjs",
     "test:publish-manifests": "node --test scripts/publish-manifest.test.mjs",
     "test:thingdb-package": "node scripts/test-thingdb-package.mjs && node scripts/test-thingdb-node.mjs",
@@ -72,15 +75,15 @@
     "test:cli:portable:built": "node --test --test-concurrency=1 packages/thingd-cli/test/cli.test.mjs packages/thingd-cli/test/dashboard.test.mjs"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.11",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "@playwright/test": "1.66.0",
+    "@biomejs/biome": "2.6.12",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "@playwright/test": "1.66.1",
     "@sayanmohsin/nice-code": "0.4.1",
     "@thingd/native": "file:packages/thingd-native",
     "@types/node": "26.6.12",
     "cross-spawn": "^8.0.0",
     "lefthook": "^2.3.3",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "description": "[![npm downloads (SDK)](https://img.shields.io/npm/dm/@thingd/sdk?label=SDK&logo=npm&color=ff6a00)](https://www.npmjs.com/package/@thingd/sdk) [![npm downloads (CLI)](https://img.shields.io/npm/dm/@thingd/cli?label=CLI&logo=npm&color=ff6a00)](https://www.npmjs.com/package/@thingd/cli) [![Crates.io](https://img.shields.io/crates/v/thingd?label=engine&logo=rust&color=ff6a00)](https://crates.io/crates/thingd) [![ThingDB](https://img.shields.io/crates/v/thingdb?label=ThingDB&logo=rust&color=ff6a00)](https://crates.io/crates/thingdb) [![Docker pulls](https://img.shields.io/docker/pulls/sayanmohsin/thingd?label=Docker&logo=docker&color=ff6a00)](https://hub.docker.com/r/sayanmohsin/thingd) [![GitHub stars](https://img.shields.io/github/stars/sayanmohsin/thingd?label=Stars&logo=github&color=ff6a00)](https://github.com/sayanmohsin/thingd)",
   "main": "index.js",

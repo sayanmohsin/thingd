@@ -67,7 +67,7 @@
     "README.md"
   ],
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "zod": "^4.6.7"
   },
   "optionalDependencies": {
@@ -80,7 +80,8 @@
     "test:built": "node --test test/*.test.mjs"
   },
   "engines": {
-    "node": ">=24.0.0"
+    "node": ">=24.0.0",
+    "bun": ">=1.5.0"
   },
   "publishConfig": {
     "access": "public"

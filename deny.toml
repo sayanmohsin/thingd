@@ -46,8 +46,16 @@ skip = [
     { name = "syn", version = "3" },
     { name = "tower-http", version = "0.6" },
     { name = "tower-http", version = "0.7" },
+    # Ring and rustix require distinct Windows API crate generations; these
+    # versions cannot be unified across their current upstream constraints.
+    { name = "windows-sys", version = "0.52" },
     { name = "windows-sys", version = "0.59" },
     { name = "windows-sys", version = "0.61" },
+    { name = "windows-sys", version = "0.101" },
+    # Its Windows API generations follow those windows-sys constraints.
+    { name = "windows-link", version = "0.2" },
+    { name = "windows-link", version = "0.100" },
+    { name = "windows-link", version = "0.101" },
     # reqwest 0.13's Hyper stack requires base64 0.23 while jsonwebtoken,
     # SQLx, and Tantivy currently require the incompatible 0.22 series.
     { name = "base64", version = "0.23" },

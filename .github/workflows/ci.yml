@@ -235,6 +235,28 @@ jobs:
           started=$SECONDS
           pnpm build:node
           echo "- Node build: $((SECONDS - started))s" >> "$GITHUB_STEP_SUMMARY"
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+      - name: Verify Bun native SDK and AOT example
+        working-directory: examples/bun-native
+        env:
+          THINGD_EXAMPLE_DATA_PATH: ${{ runner.temp }}/thingd-bun-native-aot
+        run: |
+          bun --version
+          bun check --no-script -p tsconfig.json
+          bun test
+          bun compile --aot --aot-allow-code-from-disk --asset ../../packages/thingd-native/dist/thingd_native.node src/index.ts --outfile dist/thingd-bun-native
+          native_addon=../../packages/thingd-native/dist/thingd_native.node
+          backup_addon="${RUNNER_TEMP}/thingd_native.node"
+          mv "$native_addon" "$backup_addon"
+          restore_native_addon() {
+            mv "$backup_addon" "$native_addon"
+          }
+          trap restore_native_addon EXIT
+          ./dist/thingd-bun-native
+          restore_native_addon
+          trap - EXIT
       - name: Check examples
         run: |
           started=$SECONDS

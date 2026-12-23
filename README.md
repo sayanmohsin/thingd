@@ -58,7 +58,7 @@ RocksDB remains the default durable backend; durable ThingDB is opt-in for
 evaluation and uses a separate format. Thingd's semantic layer supplies
 objects, events, queues, links, vectors, and search above its storage engines.
 The crate's `MemoryCache` is a separate bounded TTL/LRU cache, not the full
-Thingd RAM database. In the Node SDK, the native addon uses ThingDB RAM for
+Thingd RAM database. In the Node.js and Bun SDKs, the native addon uses ThingDB RAM for
 `:memory:` when available; the portable TypeScript driver is used when it is
 not, and browser/edge runtimes use that portable implementation.
 
@@ -83,7 +83,7 @@ See the [public documentation index](https://github.com/sayanmohsin/thingd/blob/
 ### Shipped
 
 - **Rust engine** (`thingd` — crates.io) — memory + persistent adapters, opt-in authenticated persistent encryption, Tantivy FTS, cosine vector search, queue lifecycle, graph links, aggregate analytics, NLQ
-- **Node.js SDK** (`@thingd/sdk`) — three drivers: memory (explicit pure-TS reference store), native (napi-rs Rust engine with ThingDB RAM for `:memory:` and RocksDB durable storage by default), cloud (remote HTTP REST)
+- **Node.js and Bun 1.5 SDK** (`@thingd/sdk`) — three drivers: memory (explicit pure-TS reference store), native (in-process napi-rs Rust engine with ThingDB RAM for `:memory:` and RocksDB durable storage by default), cloud (remote HTTP REST)
 - **Browser/Edge client** (`@thingd/client`) — zero-dependency REST client for browsers, Cloudflare Workers, AWS Lambda, Bun, Deno
 - **App backend client** (`createThingdAppClient`) — project-user auth and canonical `actions` for hosted mobile/web apps
 - **CLI** (`@thingd/cli`) — TUI dashboard, 30+ subcommands (search, objects, events, queues, export/import/snapshot/backup, doctor, bench, db maintenance). Support for importing from Postgres/MySQL via sidecar REST.
@@ -113,14 +113,14 @@ compatibility `functions` alias, routes, and headers.
 
 | Entry point | Driver | Protocol |
 | --- | --- | --- |
-| `ThingD.open()` (Node.js) | memory / native / cloud | In-process / napi / HTTP REST |
+| `ThingD.open()` (Node.js or Bun 1.5) | memory / native / cloud | In-process / napi / HTTP REST |
 | `@thingd/client` (browser/edge) | cloud | HTTP REST |
 | `thingd mcp` / `mcp-http` | native | stdio MCP / Streamable HTTP |
 
 ## Technology stack
 
 - **Rust** — core engine, durable runtime, and sidecar server
-- **TypeScript / Node.js** — SDK, browser client, and CLI
+- **TypeScript / Node.js / Bun 1.5** — SDK, browser client, and CLI
 - **RocksDB** — default durable storage backend
 - **ThingDB** — experimental Rust-native RAM and opt-in durable backend under validation
 - **Tantivy** — persistent full-text search with BM25 ranking
@@ -157,7 +157,7 @@ cases, and when to skip.
 - an event log for timelines and audit trails
 - a search layer across text, metadata, and vectors
 - an MCP server for controlled programmatic access
-- a Rust core with a friendly TypeScript/Node.js SDK
+- a Rust core with a friendly TypeScript SDK for Node.js and Bun
 - a sidecar/server runtime shape for Kubernetes-style deployments
 
 ## What thingd is not
@@ -221,7 +221,7 @@ thingd = { version = "0.93", features = ["persistent", "search"] } # x-release-p
 ### Subpath imports
 
 ```typescript
-// Full SDK (Node.js: MCP + REST + stores + native binding)
+// Full SDK (Node.js and Bun 1.5: MCP + REST + stores + native binding)
 import { ThingD } from "@thingd/sdk";
 
 // HTTP REST client (Node.js, Bun, Deno)
@@ -667,14 +667,15 @@ crates/
   thingd-server/     Rust sidecar binary (REST + MCP + cluster)
 
 packages/
-  thingd/            Node.js SDK (@thingd/sdk)
+  thingd/            Node.js and Bun 1.5 SDK (@thingd/sdk)
   thingd-client/     Zero-dep REST client (@thingd/client)
-  thingd-native/     Native Node.js binding (napi-rs to Rust engine)
+  thingd-native/     Native Node.js and Bun binding (napi-rs to Rust engine)
   thingd-cli/        Interactive Dashboard, JSON CLI, & MCP servers
 
 examples/
   node-basic/         Minimal Node.js example
   nestjs-basic/       NestJS API example
+  bun-native/         Bun 1.5 + in-process Rust native SDK example
   bun-hono/           Bun + Hono + HTTP REST example
 ```
 

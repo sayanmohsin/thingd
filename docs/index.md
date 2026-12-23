@@ -40,7 +40,8 @@ features:
   <section class="home-section home-paths" aria-labelledby="paths-title">
     <div><p class="home-eyebrow">START WHERE YOU ARE</p><h2 id="paths-title">Choose your way in.</h2><p class="home-lede">Try the portable in-memory SDK first, embed a durable local store, or run a server beside your application.</p></div>
     <div class="home-path-list">
-      <a href="/quickstart.html"><strong>Embed in Node.js</strong><span>Write your first object and explore the SDK</span><b aria-hidden="true">↗</b></a>
+      <a href="/quickstart.html"><strong>Embed in Node.js</strong><span>Start with memory, then choose your local storage</span><b aria-hidden="true">↗</b></a>
+      <a href="/bun-native.html"><strong>Use Bun 1.5</strong><span>Run the Rust native engine in your Bun process</span><b aria-hidden="true">↗</b></a>
       <a href="/docker-runtime.html"><strong>Run a sidecar</strong><span>Use the self-hosted REST and MCP server</span><b aria-hidden="true">↗</b></a>
       <a href="/agent-setup.html"><strong>Connect your agent</strong><span>Set up an MCP client and discover tools</span><b aria-hidden="true">↗</b></a>
     </div>
