@@ -155,10 +155,10 @@ jobs:
             platform: linux
             arch: arm64
             rust_target: ""
-          - os: macos-15
+          - os: macos-15-intel
             platform: darwin
             arch: arm64
-            rust_target: ""
+            rust_target: aarch64-apple-darwin
           - os: macos-15-intel
             platform: darwin
             arch: x64
@@ -244,7 +244,7 @@ jobs:
           NATIVE_TARGET: ${{ matrix.rust_target }}
         run: node packages/thingd-native/scripts/copy-prebuild.mjs
       - name: Test native filter
-        if: ${{ !(matrix.platform == 'darwin' && matrix.arch == 'x64') }}
+        if: ${{ matrix.rust_target != 'aarch64-apple-darwin' }}
         shell: bash
         run: |
           node <<'EOF'
@@ -282,10 +282,10 @@ jobs:
             platform: linux
             arch: arm64
             rust_target: ""
-          - os: macos-15
+          - os: macos-15-intel
             platform: darwin
             arch: arm64
-            rust_target: ""
+            rust_target: aarch64-apple-darwin
           - os: macos-15-intel
             platform: darwin
             arch: x64
