@@ -41,7 +41,7 @@
     "url": "git+https://github.com/sayanmohsin/thingd.git"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@thingd/client": "workspace:^",
     "@thingd/sdk": "workspace:^",
     "picocolors": "^1.1.1",
