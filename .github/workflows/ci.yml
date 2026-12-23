@@ -337,7 +337,7 @@ jobs:
           cache-scope: root
       - uses: dtolnay/rust-toolchain@stable
         if: matrix.platform == 'darwin'
-      - name: Configure preinstalled LLVM and verify macOS native toolchain
+      - name: Configure preinstalled LLVM for macOS native checks
         if: matrix.platform == 'darwin'
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@18)"
@@ -359,10 +359,13 @@ jobs:
             exit 1
           fi
           {
-            echo "PATH=$LLVM_ALIAS/bin:$PATH" >> "$GITHUB_ENV"
-            echo "LLVM_CONFIG_PATH=$LLVM_ALIAS/bin/llvm-config" >> "$GITHUB_ENV"
-            echo "LIBCLANG_PATH=$LLVM_ALIAS/lib" >> "$GITHUB_ENV"
-          }
+            echo "PATH=$LLVM_ALIAS/bin:$PATH"
+            echo "LLVM_CONFIG_PATH=$LLVM_ALIAS/bin/llvm-config"
+            echo "LIBCLANG_PATH=$LLVM_ALIAS/lib"
+          } >> "$GITHUB_ENV"
+      - name: Verify macOS native toolchain
+        if: matrix.platform == 'darwin'
+        run: |
           node --test scripts/check-native-toolchain.test.mjs
           pnpm check:native-toolchain -- --json --strict
       - name: Verify runner architecture
