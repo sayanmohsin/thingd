@@ -5,7 +5,7 @@ on:
     branches: [main, development]
     # Run required checks for history-only synchronization PRs as well as code PRs.
   push:
-    branches: [main, development]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
