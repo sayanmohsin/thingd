@@ -9,6 +9,15 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.95.2](https://github.com/sayanmohsin/thingd/compare/thingd-v0.95.1...thingd-v0.95.2) (2026-12-23)
+
+
+### Bug Fixes
+
+* consolidate macOS CI toolchain checks ([7b8646e](https://github.com/sayanmohsin/thingd/commit/7b8646ef04806bc4894098b99021c37a4649850f))
+* consolidate macOS CI toolchain checks ([da4aea7](https://github.com/sayanmohsin/thingd/commit/da4aea79ee33ee67e0339740d6a5bbca403c38fd))
+* load macOS LLVM before diagnostics ([7dffea1](https://github.com/sayanmohsin/thingd/commit/7dffea176e794db77f9e2b7cd096ff39faf1c650))
+
 ## [0.95.1](https://github.com/sayanmohsin/thingd/compare/thingd-v0.95.0...thingd-v0.95.1) (2026-12-23)
 
 
