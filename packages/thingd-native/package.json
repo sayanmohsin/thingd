@@ -1,6 +1,6 @@
 {
   "name": "@thingd/native",
-  "version": "0.94.0",
+  "version": "0.95.0",
   "description": "Native Node.js and Bun 1.5 binding for thingd — a fast object-first data engine for applications and AI agents.",
   "type": "module",
   "engines": {
