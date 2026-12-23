@@ -9,6 +9,14 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.95.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.94.0...thingd-v0.95.0) (2026-12-23)
+
+
+### Features
+
+* add Bun 1.5 support and upgrade dependencies ([c21b4f2](https://github.com/sayanmohsin/thingd/commit/c21b4f25e3f62d061af3a3ccd4ccef18486c8640))
+* support Bun 1.5 native SDK ([0dfedde](https://github.com/sayanmohsin/thingd/commit/0dfedde71f60b72e4597eae83a6a073ee1dd3bf8))
+
 ## [0.94.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.93.11...thingd-v0.94.0) (2026-12-21)
 
 
