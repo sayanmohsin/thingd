@@ -6,12 +6,13 @@
 use axum::{
     Json,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::{
@@ -42,6 +43,20 @@ const SNAPSHOT_PAGE_SIZE: u64 = 250;
 const SNAPSHOT_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONNECTOR_RETURN_OBJECTS: usize = 1_000;
 const BACKUP_TOKEN_HEADER: &str = "x-thingd-backup-token";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetentionRequest {
+    before_unix_ms: i64,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    include_replication: bool,
+    #[serde(default)]
+    confirm: bool,
+}
 
 fn query_u64(params: &Value, key: &str) -> Option<u64> {
     params.get(key).and_then(|value| {
@@ -262,19 +277,23 @@ pub(crate) async fn diagnostics(
 pub(crate) async fn retention(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    request: Result<Json<RetentionRequest>, JsonRejection>,
 ) -> Result<Json<Value>, AppError> {
     ensure_source_writable(&state, &headers)?;
-    let options: RetentionOptions = serde_json::from_value(body.clone())
-        .map_err(|error| AppError::bad_request(format!("invalid retention options: {error}")))?;
-    if !options.dry_run
-        && (body.get("dryRun").and_then(Value::as_bool) != Some(false)
-            || body.get("confirm").and_then(Value::as_bool) != Some(true))
-    {
+    let Json(request) = request.map_err(|error| {
+        AppError::bad_request(format!("invalid retention options: {}", error.body_text()))
+    })?;
+    if request.dry_run != Some(true) && (request.dry_run != Some(false) || !request.confirm) {
         return Err(AppError::bad_request(
             "retention deletion requires dryRun=false and confirm=true; use dryRun=true to preview",
         ));
     }
+    let options = RetentionOptions {
+        before_unix_ms: request.before_unix_ms,
+        dry_run: request.dry_run.unwrap_or_default(),
+        compact: request.compact,
+        include_replication: request.include_replication,
+    };
     let e = get_engine(&state, &headers)?;
     let permit = blocking_permit()?;
     let report = tokio::task::spawn_blocking(move || {
@@ -3704,6 +3723,19 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
+        let malformed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/retention")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"beforeUnixMs":"invalid"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
         for body in [
             r#"{"beforeUnixMs":1,"dryRun":true}"#,
             r#"{"beforeUnixMs":1,"dryRun":false,"confirm":true}"#,

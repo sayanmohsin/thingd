@@ -251,13 +251,10 @@ impl StorageCrypto {
 
     fn from_key(key: [u8; 32]) -> Self {
         let key = Zeroizing::new(key);
-        let hk = Hkdf::<Sha256>::new(None, key.as_ref());
-        let mut data_key = [0; 32];
-        let mut index_key = [0; 32];
-        hk.expand(b"thingd/data/v1", &mut data_key)
-            .expect("fixed HKDF output");
-        hk.expand(b"thingd/index/v1", &mut index_key)
-            .expect("fixed HKDF output");
+        let (prk, _) = Hkdf::<Sha256>::extract(None, key.as_ref());
+        let prk = Zeroizing::new(<[u8; 32]>::from(prk));
+        let data_key = derive_subkey(&*prk, b"thingd/data/v1");
+        let index_key = derive_subkey(&*prk, b"thingd/index/v1");
         Self {
             data_key,
             index_key,
@@ -327,9 +324,28 @@ impl StorageCrypto {
     }
 }
 
+/// HKDF-Expand for one SHA-256 output block, which is exactly 32 bytes.
+fn derive_subkey(prk: &[u8], info: &[u8]) -> [u8; 32] {
+    let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(prk)
+        .expect("HKDF pseudorandom key is a valid HMAC key");
+    mac.update(info);
+    mac.update(&[1]);
+    mac.finalize().into_bytes().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subkey_derivation_matches_hkdf_expand() {
+        let key = Zeroizing::new([7; 32]);
+        let (prk, hk) = Hkdf::<Sha256>::extract(None, key.as_ref());
+        let derived = derive_subkey(&prk, b"thingd/data/v1");
+        let mut expected = [0; 32];
+        hk.expand(b"thingd/data/v1", &mut expected).unwrap();
+        assert_eq!(derived, expected);
+    }
 
     #[test]
     fn encryption_request_rejects_nonempty_unmarked_directory() {
