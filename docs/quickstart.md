@@ -4,6 +4,9 @@ Store and search your first objects with the Node.js SDK, then choose whether to
 persist your data, use the CLI, or connect an AI agent. The first example uses
 disposable memory and does not need a server.
 
+Bun 1.5 can use the same SDK with the in-process Rust native driver. See the
+[Bun native SDK guide](./bun-native.md) for a Bun-first setup and AOT example.
+
 ## Choose your starting point
 
 - **Build with Node.js:** follow the SDK example below.

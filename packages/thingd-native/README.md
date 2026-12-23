@@ -2,9 +2,9 @@
 
 [![npm](https://img.shields.io/npm/v/@thingd/native?label=@thingd/native&logo=npm&color=ff6a00)](https://www.npmjs.com/package/@thingd/native)
 
-Native Node.js binding for [thingd](https://github.com/sayanmohsin/thingd) — wraps `crates/thingd` (published on crates.io as `thingd`).
+Native Node.js and Bun binding for [thingd](https://github.com/sayanmohsin/thingd) — wraps `crates/thingd` (published on crates.io as `thingd`).
 
-This package is an internal dependency of `@thingd/sdk` and provides the native persistent store via napi-rs. You don't need to install it directly — `@thingd/sdk` pulls it in automatically when using `driver: "native"`.
+This package is an internal dependency of `@thingd/sdk` and provides the native persistent store via Node-API (napi-rs) for Node.js and Bun 1.5. You don't need to install it directly — `@thingd/sdk` pulls it in automatically when using `driver: "native"`.
 
 The addon uses ThingDB RAM for `:memory:` and empty-path operation without
 creating temporary files. Real filesystem paths use the RocksDB durable backend

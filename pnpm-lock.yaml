@@ -233,6 +233,16 @@ importers:
         specifier: 7.0.2
         version: 7.0.2
 
+  examples/bun-native:
+    dependencies:
+      '@thingd/sdk':
+        specifier: workspace:*
+        version: link:../../packages/thingd
+    devDependencies:
+      '@types/bun':
+        specifier: ^1.4.5
+        version: 1.4.5
+
   examples/cursor-agent-memory:
     dependencies:
       '@thingd/sdk':

@@ -106,6 +106,7 @@ export default defineConfig({
           { text: "Embed locally", link: "/quickstart" },
           { text: "Run a sidecar", link: "/docker-runtime" },
           { text: "Connect an agent", link: "/agent-setup" },
+          { text: "Bun native SDK", link: "/bun-native" },
           { text: "Bun and Hono", link: "/bun-hono" },
           { text: "Queue Deep Dive", link: "/guides/queues" },
           { text: "Clipboard history", link: "/use-cases/clipbuf" },

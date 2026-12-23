@@ -2,7 +2,7 @@
 
 [![npm](https://img.shields.io/npm/v/@thingd/sdk?label=@thingd/sdk&logo=npm&color=ff6a00)](https://www.npmjs.com/package/@thingd/sdk)
 
-Node.js SDK for [thingd](https://github.com/sayanmohsin/thingd) — a fast object-first data engine for applications and AI agents.
+Node.js and Bun 1.5 SDK for [thingd](https://github.com/sayanmohsin/thingd) — a fast object-first data engine for applications and AI agents. Bun 1.5 can use the in-process Rust native driver on supported platforms.
 
 ## Install
 
@@ -20,6 +20,23 @@ await db.put("notes", { id: "hello", text: "Hello world" });
 const obj = await db.get("notes", "hello");
 console.log(obj); // { id: "hello", text: "Hello world", collection: "notes", version: 1, ... }
 ```
+
+## Bun 1.5 native runtime
+
+Bun 1.5 can use the same SDK package and run the Rust engine in process through
+the native Node-API addon. Select the `native` driver for durable local storage:
+
+```ts
+import { ThingD } from "@thingd/sdk";
+
+const db = await ThingD.open({ driver: "native", path: "./data/thingd" });
+await db.put("notes", { id: "bun", text: "Stored by Thingd's Rust engine." });
+console.log(await db.get("notes", "bun"));
+await db.close();
+```
+
+See the [Bun native SDK guide](https://github.com/sayanmohsin/thingd/blob/development/docs/bun-native.md)
+for Bun checks, tests, and the AOT example.
 
 ### Optional native storage encryption
 
@@ -52,7 +69,7 @@ separate ThingDB cache API. Both modes lose data when the process exits.
 ## Subpath imports
 
 ```typescript
-// Full SDK (Node.js: MCP + REST + stores + native binding)
+// Full SDK (Node.js and Bun 1.5: MCP + REST + stores + native binding)
 import { ThingD } from "@thingd/sdk";
 
 // Lightweight HTTP client (Node.js + Bun, works in browsers via @thingd/client)

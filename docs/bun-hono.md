@@ -1,21 +1,21 @@
 # thingd + Bun + Hono
 
-thingd's HTTP REST client works in any runtime with `fetch()` — Bun, Deno, Cloudflare Workers, browsers, and Node.js.
+Thingd supports Bun in two ways. For an in-process Rust engine, use the full `@thingd/sdk` with `driver: "native"` on Bun 1.5; see the [Bun native SDK guide](/bun-native). For a separately managed Rust sidecar, use the HTTP REST client described here.
 
-Bun users can access the full engine (objects, events, queues, search, links) via HTTP without needing the native Rust addon.
+Bun users can access the full engine (objects, events, queues, search, links) through HTTP without loading a native addon.
 
 ## Import Path
 
 | Import | Bun | What it gives you |
 |--------|-----|-------------------|
-| `@thingd/sdk` | ❌ | Bundles Express MCP server + Node `http` types |
+| `@thingd/sdk` | ✅ on Bun 1.5 | Full SDK, including the in-process Rust addon on supported platforms |
 | `@thingd/sdk/client` | ✅ | `HttpThingStore`, `InMemoryThingStore`, `openThingD` |
 | `@thingd/client` | ✅ | Standalone zero-dep REST client |
 | `@thingd/sdk/types` | ✅ | TypeScript types only |
 
 ## Architecture
 
-thingd runs as a **sidecar** — a separate Rust binary that you start once. Your Bun app connects to it over HTTP REST.
+This guide covers the sidecar option: a separate Rust binary that your Bun app connects to over HTTP REST. To run the Rust engine inside the Bun process, use the [native SDK guide](/bun-native).
 
 ```
 ┌──────────────┐         HTTP REST      ┌──────────────────┐
