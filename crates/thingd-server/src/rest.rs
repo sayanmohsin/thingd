@@ -752,7 +752,9 @@ pub(crate) async fn put_batch(
             };
             MemoryObject::new(
                 collection.to_string(),
-                v["id"].as_str().unwrap_or(&format!("b{i}")),
+                v["id"]
+                    .as_str()
+                    .map_or_else(|| format!("b{i}"), str::to_owned),
                 stored_body,
             )
         })
