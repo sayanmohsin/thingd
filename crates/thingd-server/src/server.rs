@@ -43,7 +43,10 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         .route("/v1/diagnostics", get(rest::diagnostics))
         .route("/v1/health", get(rest::health))
         .route("/v1/counts/objects", get(rest::count_objects))
-        .route("/v1/counts/objects/{collection}", get(rest::count_objects_in_collection))
+        .route(
+            "/v1/counts/objects/{collection}",
+            get(rest::count_objects_in_collection),
+        )
         .route("/v1/counts/events", get(rest::count_events))
         .route("/v1/counts/links", get(rest::count_links))
         // Collections / Streams / Queues
@@ -64,8 +67,19 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         // Objects
         .route("/v1/objects", get(rest::list_objects))
         .route("/v1/transactions/atomic", post(rest::atomic_write))
-        .route("/v1/objects/batch", get(rest::get_batch).post(rest::get_batch).put(rest::put_batch).delete(rest::delete_batch))
-        .route("/v1/objects/{collection}/{id}", put(rest::put_object).get(rest::get_object).delete(rest::delete_object))
+        .route(
+            "/v1/objects/batch",
+            get(rest::get_batch)
+                .post(rest::get_batch)
+                .put(rest::put_batch)
+                .delete(rest::delete_batch),
+        )
+        .route(
+            "/v1/objects/{collection}/{id}",
+            put(rest::put_object)
+                .get(rest::get_object)
+                .delete(rest::delete_object),
+        )
         // Search
         .route("/v1/search", post(rest::search))
         .route("/v1/search/vector", post(rest::vector_search))
@@ -80,8 +94,14 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         .route("/v1/replication/events", get(rest::replication_events))
         .route("/v1/replication/apply", post(rest::replication_apply))
         .route("/v1/replication/status", get(rest::replication_status))
-        .route("/v1/replication/conflicts", get(rest::replication_conflicts))
-        .route("/v1/replication/snapshot", get(rest::replication_snapshot).post(rest::replication_snapshot_apply))
+        .route(
+            "/v1/replication/conflicts",
+            get(rest::replication_conflicts),
+        )
+        .route(
+            "/v1/replication/snapshot",
+            get(rest::replication_snapshot).post(rest::replication_snapshot_apply),
+        )
         .route(
             "/v1/snapshot",
             get(rest::snapshot_export)
@@ -89,11 +109,17 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         // Requires runtime tenant auth plus a separate internal backup credential.
-        .route("/v1/internal/backup/{run_id}", post(rest::physical_snapshot))
+        .route(
+            "/v1/internal/backup/{run_id}",
+            post(rest::physical_snapshot),
+        )
         // Queues
         .route("/v1/queues/{queue}/push", post(rest::push_job))
         .route("/v1/queues/{queue}/claim", post(rest::claim_job))
-        .route("/v1/queues/{queue}/claim-batch", post(rest::claim_jobs_batch))
+        .route(
+            "/v1/queues/{queue}/claim-batch",
+            post(rest::claim_jobs_batch),
+        )
         .route("/v1/queues/{queue}/ack", post(rest::ack_job))
         .route("/v1/queues/{queue}/ack-batch", post(rest::ack_jobs_batch))
         .route("/v1/queues/{queue}/nack", post(rest::nack_job))
@@ -108,13 +134,22 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         )
         // Links
         .route("/v1/links", post(rest::create_link).get(rest::get_links))
-        .route("/v1/links/{id}", get(rest::get_link_by_id).delete(rest::delete_link))
+        .route(
+            "/v1/links/{id}",
+            get(rest::get_link_by_id).delete(rest::delete_link),
+        )
         // Connectors
         .route("/v1/connectors", get(rest::list_connectors))
         .route("/v1/connectors/{type}/ping", post(rest::ping_connector))
-        .route("/v1/connectors/{type}/tables", post(rest::list_connector_tables))
+        .route(
+            "/v1/connectors/{type}/tables",
+            post(rest::list_connector_tables),
+        )
         .route("/v1/connectors/{type}/schema", post(rest::discover_schema))
-        .route("/v1/connectors/{type}/preview", post(rest::preview_connector))
+        .route(
+            "/v1/connectors/{type}/preview",
+            post(rest::preview_connector),
+        )
         .route("/v1/connectors/{type}/pull", post(rest::pull_data))
         // MCP
         .route("/mcp", post(crate::mcp::handle_mcp_request))
