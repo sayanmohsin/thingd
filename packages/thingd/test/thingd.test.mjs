@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { ThingD } from "../dist/index.js";
+import { openMemoryThingD } from "../dist/memory/index.js";
 
 const nativeBinaryPath = fileURLToPath(
   new URL("../../thingd-native/dist/thingd_native.node", import.meta.url),
@@ -13,6 +14,36 @@ const nativeBinaryPath = fileURLToPath(
 const nativeAvailable = existsSync(nativeBinaryPath);
 
 runThingDBehaviorSuite("memory", () => ThingD.open({ driver: "memory" }));
+
+test("browser memory preserves a claimed job on duplicate push", async () => {
+  const store = await openMemoryThingD();
+  const options = { idempotencyKey: "stable-key" };
+  await store.pushJob("orders", { value: "original" }, options);
+  const claimed = await store.claimJob("orders");
+  const repeated = await store.pushJob("orders", { value: "replacement" }, options);
+  assert.equal(repeated.status, "leased");
+  assert.deepEqual(repeated.payload, { value: "original" });
+  await store.ackJob("orders", claimed.id);
+  assert.equal((await store.pushJob("orders", {}, options)).status, "completed");
+  assert.equal(await store.claimJob("orders"), null);
+});
+
+test("browser memory rejects a stale lease", async () => {
+  const store = await openMemoryThingD();
+  await store.pushJob("orders", { value: "original" });
+  const first = await store.claimJob("orders", { leaseMs: 0 });
+  const second = await store.claimJob("orders", { leaseMs: 30_000 });
+  assert.notEqual(first.leaseId, second.leaseId);
+  assert.deepEqual(await store.ackJob("orders", first.id, first.leaseId), {
+    ok: false,
+    reason: "lease_mismatch",
+  });
+  assert.deepEqual(await store.nackJob("orders", first.id, { leaseId: first.leaseId }), {
+    ok: false,
+    reason: "lease_mismatch",
+  });
+  assert.equal((await store.ackJob("orders", second.id, second.leaseId)).ok, true);
+});
 
 if (nativeAvailable) {
   runThingDBehaviorSuite("native", () =>
@@ -222,6 +253,41 @@ function runThingDBehaviorSuite(label, openDb) {
     assert.equal(claimedFirst?.id, first.id);
     assert.equal(claimedFirst?.status, "leased");
     assert.equal(claimedSecond?.id, second.id);
+  });
+
+  test(`${label}: duplicate pushes preserve leased and completed jobs`, async () => {
+    const db = await openDb();
+    const queue = db.queue("deduplicate");
+    const options = { idempotencyKey: "stable-key" };
+    await queue.push({ value: "original" }, options);
+    const claimed = await queue.claim();
+    const leased = await queue.push({ value: "replacement" }, options);
+    assert.equal(leased.status, "leased");
+    assert.deepEqual(leased.payload, { value: "original" });
+    await queue.ack(claimed.id);
+    const completed = await queue.push({ value: "replacement" }, options);
+    assert.equal(completed.status, "completed");
+    assert.equal(await queue.claim(), null);
+  });
+
+  test(`${label}: stale claims cannot settle a later lease`, async () => {
+    const db = await openDb();
+    const queue = db.queue("lease-fencing");
+    await queue.push({ value: "original" });
+    const first = await queue.claim({ leaseMs: 0 });
+    const second = await queue.claim({ leaseMs: 30_000 });
+    assert.ok(first.leaseId);
+    assert.ok(second.leaseId);
+    assert.notEqual(first.leaseId, second.leaseId);
+    assert.deepEqual(await queue.ack(first.id, first.leaseId), {
+      ok: false,
+      reason: "lease_mismatch",
+    });
+    assert.deepEqual(await queue.nack(first.id, { leaseId: first.leaseId }), {
+      ok: false,
+      reason: "lease_mismatch",
+    });
+    assert.equal((await queue.ack(second.id, second.leaseId)).ok, true);
   });
 
   test(`${label}: acks leased jobs as completed`, async () => {

@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { encodeAtomicWriteResult } from "../atomic-write.js";
 import type { ThingD } from "../thingd.js";
 import {
   appendMcpAuditEvent,
@@ -413,6 +414,7 @@ export function registerThingdTools(
       inputSchema: {
         queue: z.string().min(1),
         id: z.string().min(1),
+        leaseId: z.string().min(1).optional(),
         ...auditInputSchema,
       },
       annotations: {
@@ -422,9 +424,9 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async ({ queue, id, actor, source }) => {
+    async ({ queue, id, leaseId, actor, source }) => {
       assertWriteAllowed();
-      const result = await db.queue(queue).ack(id);
+      const result = await db.queue(queue).ack(id, leaseId);
       if (result.ok) {
         await appendMcpAuditEvent(db, audit, {
           action: "queue.ack",
@@ -488,6 +490,7 @@ export function registerThingdTools(
         id: z.string().min(1),
         delayMs: z.number().int().min(0).optional(),
         error: z.string().optional(),
+        leaseId: z.string().min(1).optional(),
         ...auditInputSchema,
       },
       annotations: {
@@ -497,9 +500,9 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async ({ queue, id, delayMs, error, actor, source }) => {
+    async ({ queue, id, delayMs, error, leaseId, actor, source }) => {
       assertWriteAllowed();
-      const result = await db.queue(queue).nack(id, { delayMs, error });
+      const result = await db.queue(queue).nack(id, { delayMs, error, leaseId });
       if (result.ok) {
         await appendMcpAuditEvent(db, audit, {
           action: "queue.nack",
@@ -794,6 +797,71 @@ export function registerThingdTools(
       },
     },
     async () => jsonResult(await db.listIndexes())
+  );
+
+  server.registerTool(
+    "thing_atomic_write",
+    {
+      title: "Atomic Write",
+      description: "Commit conditional object writes, deletions and events together.",
+      inputSchema: {
+        writes: z
+          .array(
+            z
+              .object({
+                collection: z.string().min(1),
+                id: z.string().min(1),
+                body: objectPayloadSchema,
+                expectedVersion: z.number().int().nonnegative(),
+              })
+              .strict()
+          )
+          .max(1000)
+          .optional(),
+        deletes: z
+          .array(
+            z
+              .object({
+                key: z.object({ collection: z.string().min(1), id: z.string().min(1) }).strict(),
+                expectedVersion: z.number().int().positive(),
+              })
+              .strict()
+          )
+          .max(1000)
+          .optional(),
+        events: z
+          .array(
+            z
+              .object({
+                stream: z.string().min(1),
+                type: z.string().min(1),
+                body: objectPayloadSchema,
+                idempotencyKey: z.string().optional(),
+              })
+              .strict()
+          )
+          .max(1000)
+          .optional(),
+      },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (request) => {
+      assertWriteAllowed();
+      for (const write of request.writes ?? []) {
+        assertCollectionAllowed(write.collection);
+      }
+      for (const deletion of request.deletes ?? []) {
+        assertCollectionAllowed(deletion.key.collection);
+      }
+      // MCP transports use the same engine response as the Rust sidecar.
+      const result = await db.atomicWrite(request);
+      return jsonResult(encodeAtomicWriteResult(result));
+    }
   );
 
   server.registerTool(

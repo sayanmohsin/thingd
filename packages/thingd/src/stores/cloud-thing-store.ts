@@ -1,7 +1,11 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { decodeAtomicWriteResult } from "../atomic-write.js";
+import { normalizeQueueJob } from "../queue-record.js";
 import type {
+  AtomicWriteRequest,
+  AtomicWriteResult,
   EventPage,
   ListEventsOptions,
   ListEventsPageOptions,
@@ -34,6 +38,10 @@ export type CloudThingStoreOptions = {
 };
 
 export class CloudThingStore implements ThingStore {
+  async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    // A lost response has an unknown outcome. Never replay a write automatically.
+    return decodeAtomicWriteResult(await this.callToolOnce("thing_atomic_write", request, false));
+  }
   static async open(urlOrOptions: string | CloudThingStoreOptions): Promise<CloudThingStore> {
     const options =
       typeof urlOrOptions === "string"
@@ -175,12 +183,12 @@ export class CloudThingStore implements ThingStore {
     });
   }
 
-  pushJob(
+  async pushJob(
     queue: string,
     payload: QueueJobPayload,
     options: QueueJobOptions = {}
   ): Promise<QueueJob> {
-    return this.callTool("thing_queue_push", {
+    const job = await this.callTool<QueueJob>("thing_queue_push", {
       queue,
       payload,
       idempotencyKey: options.idempotencyKey,
@@ -188,56 +196,74 @@ export class CloudThingStore implements ThingStore {
       delayMs: options.delayMs,
       priority: options.priority,
     });
+    return normalizeQueueJob(job);
   }
 
-  claimJob(queue: string, options: QueueClaimOptions = {}): Promise<QueueJob | null> {
-    return this.callTool("thing_queue_claim", {
+  async claimJob(queue: string, options: QueueClaimOptions = {}): Promise<QueueJob | null> {
+    const job = await this.callTool<QueueJob | null>("thing_queue_claim", {
       queue,
       leaseMs: options.leaseMs,
     });
+    return job ? normalizeQueueJob(job) : null;
   }
 
-  claimJobs(queue: string, limit: number, options: QueueClaimOptions = {}): Promise<QueueJob[]> {
-    return this.callTool("thing_queue_claim_batch", {
+  async claimJobs(
+    queue: string,
+    limit: number,
+    options: QueueClaimOptions = {}
+  ): Promise<QueueJob[]> {
+    const jobs = await this.callTool<QueueJob[]>("thing_queue_claim_batch", {
       queue,
       limit,
       leaseMs: options.leaseMs,
     });
+    return jobs.map(normalizeQueueJob);
   }
 
-  ackJob(queue: string, jobId: string): Promise<QueueJobResult> {
-    return this.callTool("thing_queue_ack", {
+  async ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult> {
+    const result = await this.callTool<QueueJob | QueueJobResult>("thing_queue_ack", {
       queue,
       id: jobId,
+      leaseId,
     });
+    return "ok" in result ? result : { ok: true, job: normalizeQueueJob(result) };
   }
 
-  ackJobs(queue: string, jobIds: string[]): Promise<QueueJob[]> {
-    return this.callTool("thing_queue_ack_batch", {
+  async ackJobs(queue: string, jobIds: string[]): Promise<QueueJob[]> {
+    const jobs = await this.callTool<QueueJob[]>("thing_queue_ack_batch", {
       queue,
       ids: jobIds,
     });
+    return jobs.map(normalizeQueueJob);
   }
 
-  nackJob(queue: string, jobId: string, options: QueueNackOptions = {}): Promise<QueueJobResult> {
-    return this.callTool("thing_queue_nack", {
+  async nackJob(
+    queue: string,
+    jobId: string,
+    options: QueueNackOptions = {}
+  ): Promise<QueueJobResult> {
+    const result = await this.callTool<QueueJob | QueueJobResult>("thing_queue_nack", {
       queue,
       id: jobId,
       delayMs: options.delayMs,
       error: options.error,
+      leaseId: options.leaseId,
     });
+    return "ok" in result ? result : { ok: true, job: normalizeQueueJob(result) };
   }
 
-  listJobs(queue: string): Promise<QueueJob[]> {
-    return this.callTool("thing_queue_list", {
+  async listJobs(queue: string): Promise<QueueJob[]> {
+    const jobs = await this.callTool<QueueJob[]>("thing_queue_list", {
       queue,
     });
+    return jobs.map(normalizeQueueJob);
   }
 
-  listDeadJobs(queue: string): Promise<QueueJob[]> {
-    return this.callTool("thing_queue_dead", {
+  async listDeadJobs(queue: string): Promise<QueueJob[]> {
+    const jobs = await this.callTool<QueueJob[]>("thing_queue_dead", {
       queue,
     });
+    return jobs.map(normalizeQueueJob);
   }
 
   search(query: string, options: MemorySearchOptions = {}): Promise<MemorySearchResult[]> {

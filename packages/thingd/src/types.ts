@@ -24,6 +24,28 @@ export type StoredMemoryEvent = MemoryEvent & {
   idempotencyKey?: string;
 };
 
+export type AtomicWriteRequest = {
+  writes?: Array<{
+    collection: string;
+    id: string;
+    body: Record<string, unknown>;
+    expectedVersion: number;
+  }>;
+  deletes?: Array<{ key: { collection: string; id: string }; expectedVersion: number }>;
+  events?: Array<{
+    stream: string;
+    type: string;
+    body: Record<string, unknown>;
+    idempotencyKey?: string;
+  }>;
+};
+
+export type AtomicWriteResult = {
+  objects: StoredMemoryObject[];
+  deleted: Array<{ collection: string; id: string }>;
+  events: StoredMemoryEvent[];
+};
+
 export type QueueJobPayload = Record<string, unknown>;
 
 export type QueueJobStatus = "ready" | "leased" | "completed" | "dead";
@@ -39,6 +61,8 @@ export type QueueJob = {
   availableAt: string;
   leasedAt?: string;
   leaseExpiresAt?: string;
+  /** Opaque identifier for the active lease. Pass it when acknowledging or rejecting. */
+  leaseId?: string;
   completedAt?: string;
   deadAt?: string;
   lastError?: string;
@@ -61,6 +85,7 @@ export type QueueClaimOptions = {
 export type QueueNackOptions = {
   delayMs?: number;
   error?: string;
+  leaseId?: string;
 };
 
 export type QueueJobResult =
@@ -70,7 +95,7 @@ export type QueueJobResult =
     }
   | {
       ok: false;
-      reason: "not_found" | "not_leased" | "terminal";
+      reason: "not_found" | "not_leased" | "terminal" | "lease_mismatch";
     };
 
 export type ThingDeleteResult = {
@@ -187,7 +212,7 @@ export type MemoryQueue = {
   claim(options?: QueueClaimOptions): Promise<QueueJob | null>;
   /** Claim up to `limit` jobs in one atomic storage batch. */
   claimMany(limit: number, options?: QueueClaimOptions): Promise<QueueJob[]>;
-  ack(jobId: string): Promise<QueueJobResult>;
+  ack(jobId: string, leaseId?: string): Promise<QueueJobResult>;
   /** Atomically acknowledge a set of leased jobs; the whole call fails if any ID is invalid. */
   ackMany(jobIds: string[]): Promise<QueueJob[]>;
   nack(jobId: string, options?: QueueNackOptions): Promise<QueueJobResult>;
@@ -536,6 +561,8 @@ export interface LocalThingDConnection extends ThingDConnection {
 }
 
 export interface ThingStore {
+  /** Commit conditional object mutations and events together. Unsupported stores must reject. */
+  atomicWrite?(request: AtomicWriteRequest): Promise<AtomicWriteResult>;
   shadowStatus?(): Promise<import("./thingd.js").ThingDShadowStatus | null>;
   put(collection: string, object: MemoryObject, options?: PutOptions): Promise<StoredMemoryObject>;
   get<T = StoredMemoryObject>(collection: string, id: string): Promise<T | null>;
@@ -553,7 +580,7 @@ export interface ThingStore {
   pushJob(queue: string, payload: QueueJobPayload, options?: QueueJobOptions): Promise<QueueJob>;
   claimJob(queue: string, options?: QueueClaimOptions): Promise<QueueJob | null>;
   claimJobs(queue: string, limit: number, options?: QueueClaimOptions): Promise<QueueJob[]>;
-  ackJob(queue: string, jobId: string): Promise<QueueJobResult>;
+  ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult>;
   ackJobs(queue: string, jobIds: string[]): Promise<QueueJob[]>;
   nackJob(queue: string, jobId: string, options?: QueueNackOptions): Promise<QueueJobResult>;
   listJobs(queue: string): Promise<QueueJob[]>;

@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
+  type AtomicWriteRequest,
   type ListObjectsOptions,
   type MemoryEvent,
   type MemoryObject,
@@ -128,6 +129,7 @@ Usage:
   thingd objects put <collection> <id> --text <text>
   thingd objects put <collection> <id> --data '{"field":"value"}'
   thingd objects put-batch <collection> --file <path>
+  thingd atomic-write --file <path>
   thingd objects delete <collection> <id>
   thingd objects delete-batch <collection> <id1> [id2] ...
   thingd events streams
@@ -364,6 +366,15 @@ async function runCommand(context: CliContext): Promise<void> {
   if (command === "sync") {
     const { runSyncCommand } = await import("./commands/sync.js");
     await runSyncCommand(context);
+    return;
+  }
+
+  if (command === "atomic-write") {
+    const file = requiredFlag(context.parsed, "file");
+    const request = JSON.parse(readFileSync(resolve(file), "utf8")) as AtomicWriteRequest;
+    await withDb(context, async (db) => {
+      writeJson(context.stdout, await db.atomicWrite(request), context.pretty);
+    });
     return;
   }
 

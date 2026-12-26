@@ -6,6 +6,8 @@ import { NativeThingStore } from "./stores/native-thing-store.js";
 import type {
   AggregateOptions,
   AggregateResult,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   CollectionSchema,
   ConnectorAuth,
   ConnectorSchema,
@@ -151,6 +153,14 @@ export class ThingD implements LocalThingDConnection {
     this.scheduler = new Scheduler(store);
   }
 
+  atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    this.ensureWritable();
+    if (!this.store.atomicWrite) {
+      return Promise.reject(new Error("Atomic writes are not supported by this driver"));
+    }
+    return this.store.atomicWrite(request);
+  }
+
   put(collection: string, object: MemoryObject, options?: PutOptions): Promise<StoredMemoryObject> {
     this.ensureWritable();
     return this.store.put(collection, object, options);
@@ -257,9 +267,9 @@ export class ThingD implements LocalThingDConnection {
       claim: (options?: QueueClaimOptions) => this.store.claimJob(name, options),
       claimMany: (limit: number, options?: QueueClaimOptions) =>
         this.store.claimJobs(name, limit, options),
-      ack: (jobId: string) => {
+      ack: (jobId: string, leaseId?: string) => {
         this.ensureWritable();
-        return this.store.ackJob(name, jobId);
+        return this.store.ackJob(name, jobId, leaseId);
       },
       ackMany: (jobIds: string[]) => {
         this.ensureWritable();

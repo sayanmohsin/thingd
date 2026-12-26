@@ -1,10 +1,11 @@
 {
   "generatedFrom": ["packages/thingd/src/mcp/tools.ts", "crates/thingd-server/src/mcp.rs"],
-  "sdkToolCount": 52,
-  "sidecarToolCount": 42,
+  "sdkToolCount": 53,
+  "sidecarToolCount": 43,
   "schedulerToolCount": 10,
   "sdkTools": [
     "thing_aggregate",
+    "thing_atomic_write",
     "thing_count_active_jobs",
     "thing_count_dead_jobs",
     "thing_count_events",
@@ -59,6 +60,7 @@
   ],
   "sidecarTools": [
     "thing_aggregate",
+    "thing_atomic_write",
     "thing_count_active_jobs",
     "thing_count_dead_jobs",
     "thing_count_events",

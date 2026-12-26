@@ -1,17 +1,17 @@
 # MCP Tools Reference
 
-The Node SDK/stdio MCP server exposes 52 SDK tools, including 10 SDK-level scheduler tools. The Rust sidecar exposes 42 engine tools; scheduler tools are not part of the sidecar surface.
+The Node SDK/stdio MCP server exposes 53 SDK tools, including 10 SDK-level scheduler tools. The Rust sidecar exposes 43 engine tools; scheduler tools are not part of the sidecar surface.
 
 | Runtime | Connection | MCP surface |
 | --- | --- | --- |
-| Node CLI / SDK | stdio or Streamable HTTP | 52 tools, including scheduler tools |
-| Rust sidecar | Streamable HTTP | 42 engine tools; no SDK scheduler tools |
+| Node CLI / SDK | stdio or Streamable HTTP | 53 tools, including scheduler tools |
+| Rust sidecar | Streamable HTTP | 43 engine tools; no SDK scheduler tools |
 | Thingd Cloud | Hosted MCP endpoint | See [Cloud setup](../agent-setup.md) for connection details and available access. |
 
 Choose the Node server when you need the SDK scheduler tools. For deployment
 and authentication details, see [MCP server setup](../mcp-server.md).
 
-**Tool count:** 52 Node SDK tools (37 read-only, 15 write — 4 of which are destructive); the Rust sidecar exposes 42 core tools.
+**Tool count:** 53 SDK tools (37 read-only, 16 write, 5 destructive); the Rust sidecar exposes 43 core tools.
 
 ## Encrypted storage and MCP
 
@@ -141,6 +141,15 @@ List objects in a collection with filter, sort, limit, and offset.
 **Returns:** `StoredMemoryObject[]`
 
 ---
+
+### `thing_atomic_write`
+
+Commit conditional writes, deletions and events together. Accepts the same
+`writes`, `deletes` and `events` request as
+[`POST /v1/transactions/atomic`](rest-api.md#post-v1-transactions-atomic-conditional-mutations-and-events).
+Returns engine records with serialized bodies. All collections in a request
+must pass the MCP collection allowlist. An uncertain response must be resolved
+using a receipt before retrying.
 
 ### `thing_objects_put_batch`
 
@@ -282,6 +291,7 @@ Lease up to 1000 ready jobs in a single atomic storage batch. Jobs remain leased
 ### `thing_queue_ack`
 
 Mark a leased job as completed. Emits audit event `queue.ack`.
+Supply the `leaseId` returned by claim to reject an expired or replaced lease.
 
 ```json
 { "queue": "email-queue", "id": "job-uuid", "actor": "optional", "source": "optional" }
@@ -304,6 +314,7 @@ Returns the completed jobs in input order.
 ### `thing_queue_nack`
 
 Reject a leased job for retry or dead-letter routing. Emits audit event `queue.nack`.
+Supply the `leaseId` returned by claim to reject an expired or replaced lease.
 
 ```json
 {

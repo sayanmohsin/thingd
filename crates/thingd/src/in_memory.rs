@@ -30,7 +30,7 @@ use crate::{
 /// assert_eq!(engine.count_objects().unwrap(), 1);
 /// assert_eq!(engine.count_events().unwrap(), 1);
 /// ```
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MemoryEngine {
     objects: BTreeMap<ObjectKey, MemoryObject>,
     events: Vec<MemoryEvent>,
@@ -49,6 +49,64 @@ impl MemoryEngine {
     /// Create a new empty in-memory engine.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl crate::ThingStore for MemoryEngine {
+    fn atomic_write(
+        &mut self,
+        writes: Vec<crate::ConditionalObjectWrite>,
+        deletions: Vec<crate::ConditionalObjectDelete>,
+        events: Vec<MemoryEvent>,
+        replication: Option<&crate::ReplicationConfig>,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        crate::store::validate_atomic_write(&writes, &deletions, &events)?;
+        for event in &events {
+            if !event.idempotency_key.is_empty()
+                && self
+                    .event_idempotency_keys
+                    .contains_key(&(event.stream.clone(), event.idempotency_key.clone()))
+            {
+                return Err(ThingdError::Conflict(
+                    "event idempotency key already exists".into(),
+                ));
+            }
+        }
+        // Stage on a private copy so validation failures cannot expose partial writes.
+        let mut staged = self.clone();
+        let mut deleted = Vec::with_capacity(deletions.len());
+        for delete in deletions {
+            let current = staged.get_object(&delete.key.collection, &delete.key.id)?;
+            if current.as_ref().map(|object| object.version) != Some(delete.expected_version) {
+                return Err(ThingdError::Conflict("delete version mismatch".into()));
+            }
+            staged.delete_object(&delete.key.collection, &delete.key.id)?;
+            deleted.push(delete.key);
+        }
+        let objects = writes
+            .into_iter()
+            .map(|write| {
+                staged.put_object_with_options(
+                    write.object,
+                    crate::PutObjectOptions {
+                        expected_version: Some(write.expected_version),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<ThingdResult<Vec<_>>>()?;
+        let events = staged.append_events_batch(events)?;
+        if let Some(config) = replication {
+            let changes =
+                crate::store::atomic_replication_events(config, &objects, &deleted, &events)?;
+            staged.append_events_batch(changes)?;
+        }
+        *self = staged;
+        Ok(crate::AtomicWriteResult {
+            objects,
+            deleted,
+            events,
+        })
     }
 }
 
@@ -460,7 +518,11 @@ impl EventLog for MemoryEngine {
                 .get(&(event.stream.clone(), event.idempotency_key.clone()))
         {
             // Find and return the existing event with this sequence
-            if let Some(existing) = self.events.iter().find(|e| e.sequence == existing_seq) {
+            if let Some(existing) = self
+                .events
+                .iter()
+                .find(|e| e.stream == event.stream && e.sequence == existing_seq)
+            {
                 return Ok(existing.clone());
             }
         }
@@ -609,6 +671,27 @@ impl EventLog for MemoryEngine {
 }
 
 impl QueueStore for MemoryEngine {
+    fn ack_job_with_lease(
+        &mut self,
+        queue: &str,
+        id: &str,
+        lease_id: &str,
+    ) -> ThingdResult<Option<QueueJob>> {
+        self.check_queue_lease(queue, id, lease_id)?;
+        self.ack_job(queue, id)
+    }
+
+    fn nack_job_with_lease(
+        &mut self,
+        queue: &str,
+        id: &str,
+        lease_id: &str,
+        options: QueueNackOptions,
+    ) -> ThingdResult<Option<QueueJob>> {
+        self.check_queue_lease(queue, id, lease_id)?;
+        self.nack_job_with_options(queue, id, options)
+    }
+
     fn push_job(&mut self, job: QueueJob) -> ThingdResult<QueueJob> {
         let jobs = self.queues.entry(job.queue.clone()).or_default();
 
@@ -644,6 +727,7 @@ impl QueueStore for MemoryEngine {
         job.attempts += 1;
         job.leased_at_ms = Some(now);
         job.lease_expires_at_ms = Some(now.saturating_add(u64_to_i64(options.lease_ms)));
+        job.lease_id = Some(uuid::Uuid::new_v4().to_string());
 
         Ok(Some(job.clone()))
     }
@@ -680,6 +764,7 @@ impl QueueStore for MemoryEngine {
                 job.attempts = job.attempts.saturating_add(1);
                 job.leased_at_ms = Some(now);
                 job.lease_expires_at_ms = Some(now.saturating_add(u64_to_i64(options.lease_ms)));
+                job.lease_id = Some(uuid::Uuid::new_v4().to_string());
                 job.clone()
             })
             .collect())
@@ -769,6 +854,7 @@ impl QueueStore for MemoryEngine {
         let now = unix_timestamp_millis();
         job.leased_at_ms = None;
         job.lease_expires_at_ms = None;
+        job.lease_id = None;
         if !options.error.is_empty() {
             job.last_error = options.error;
         }
@@ -848,6 +934,7 @@ impl MemoryEngine {
                 job.status = QueueJobStatus::Ready;
                 job.leased_at_ms = None;
                 job.lease_expires_at_ms = None;
+                job.lease_id = None;
             }
         }
     }
@@ -2334,6 +2421,7 @@ mod tests {
     #[test]
     fn contract_object_lifecycle() {
         let mut engine = MemoryEngine::new();
+        crate::contract_tests::test_contract_atomic_write(&mut engine);
         crate::contract_tests::test_contract_object_lifecycle(&mut engine);
         crate::contract_tests::test_contract_object_create_only_cas(&mut engine);
         crate::contract_tests::test_contract_object_batches_and_ordering(&mut engine);

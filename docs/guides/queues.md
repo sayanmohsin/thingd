@@ -42,6 +42,9 @@ await db.queue("embed").push(
 The `idempotencyKey` ensures the same job isn't pushed twice. If a push
 succeeds but the client times out before receiving the response, retrying
 with the same key returns the existing job instead of creating a duplicate.
+The key is scoped to the queue and remains reserved while that job is retained,
+including after it has completed or moved to the dead-letter queue. A retry does
+not change the existing payload, lease, or status.
 
 ### Delayed jobs
 
@@ -68,21 +71,19 @@ thingd queue claim embed
 ```ts
 const queue = db.queue("embed");
 const jobs = await queue.claimMany(5, { leaseMs: 30_000 });
-const completedIds = [];
 
 for (const job of jobs) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   try {
     await processJob(job.payload);
-    completedIds.push(job.id);
   } catch {
-    // Mark failed (will retry)
-    await queue.nack(job.id);
+    // Mark failed (will retry).
+    const rejected = await queue.nack(job.id, { leaseId: job.leaseId });
+    if (!rejected.ok) throw new Error(`Reject failed: ${rejected.reason}`);
+    continue;
   }
-}
-
-// One atomic acknowledgement batch after successful processing.
-if (completedIds.length > 0) {
-  await queue.ackMany(completedIds);
+  const completed = await queue.ack(job.id, job.leaseId);
+  if (!completed.ok) throw new Error(`Acknowledgement failed: ${completed.reason}`);
 }
 ```
 
@@ -91,6 +92,29 @@ if (completedIds.length > 0) {
 When a job is claimed, it gets a lease duration (default 30 seconds). The
 worker must ack or nack before the lease expires. If the worker crashes, the
 lease expires and the job becomes available for other workers.
+
+Use the returned `leaseId` when acknowledging or rejecting a job. The store
+rejects a lease that has expired or has been replaced by another claim.
+ID-only acknowledgement remains available for compatibility and cannot
+distinguish an old worker from a newer claim. Handlers should be idempotent
+because jobs can be processed more than once.
+
+The SDK also provides `runQueueWorker` to poll a queue, run an async handler
+and acknowledge with the claim's lease ID:
+
+```ts
+import { runQueueWorker } from "@thingd/sdk";
+
+const controller = new AbortController();
+await runQueueWorker(db.queue("embed"), async (job) => {
+  await processJob(job.payload);
+}, { signal: controller.signal });
+```
+
+Handler failures reject the job for retry. Queue errors and stale lease results
+stop the worker. Aborting stops polling after any current handler finishes.
+For the browser-compatible store, pass `{ store, name: "embed" }` as the
+first argument instead of a queue facade.
 
 You can extend the lease for long-running jobs:
 

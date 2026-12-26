@@ -1,3 +1,13 @@
+export {
+  type EventListenerOptions,
+  type EventListenerSource,
+  listenEvents,
+} from "../event-listener.js";
+export {
+  type QueueWorkerOptions,
+  type QueueWorkerSource,
+  runQueueWorker,
+} from "../queue-worker.js";
 export type {
   AggregateFunction,
   AggregateGroupResult,

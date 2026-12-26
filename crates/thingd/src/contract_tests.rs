@@ -12,6 +12,114 @@ use crate::{
     MemoryObject, MigrationRecord, PutObjectOptions, QueueClaimOptions, QueueJob, QueueJobStatus,
     QueueNackOptions, SearchOptions, StoredSchema,
 };
+
+/// Verify that conditional mutations, application events and replication commit together.
+pub fn test_contract_atomic_write(engine: &mut impl ThingStore) {
+    use serde_json::json;
+    let config = crate::ReplicationConfig::source("atomic-test");
+    let request: crate::AtomicWriteRequest = serde_json::from_value(json!({
+        "writes": [{"collection":"orders","id":"one","body":{"total":10},"expectedVersion":0}],
+        "events": [{"stream":"orders","type":"created","body":{"orderId":"one"},"idempotencyKey":"create-one"}]
+    })).unwrap();
+    let result = engine
+        .execute_atomic_write_with_replication(request.clone(), Some(&config))
+        .unwrap();
+    assert_eq!(result.objects[0].version, 1);
+    assert_eq!(result.events.len(), 1);
+    assert!(matches!(
+        engine.execute_atomic_write_with_replication(request, Some(&config)),
+        Err(crate::ThingdError::Conflict(_))
+    ));
+    assert_eq!(
+        engine
+            .list_events(Some("orders"), crate::ListEventsOptions::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .list_events(
+                Some(crate::REPLICATION_STREAM),
+                crate::ListEventsOptions::default()
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A late conflict must leave earlier writes, deletes and events untouched.
+    let conflicting: crate::AtomicWriteRequest = serde_json::from_value(json!({
+        "writes": [
+            {"collection":"orders","id":"two","body":{},"expectedVersion":0},
+            {"collection":"orders","id":"one","body":{},"expectedVersion":9}
+        ],
+        "events": [{"stream":"orders","type":"changed","body":{}}]
+    }))
+    .unwrap();
+    assert!(
+        engine
+            .execute_atomic_write_with_replication(conflicting, Some(&config))
+            .is_err()
+    );
+    assert!(engine.get_object("orders", "two").unwrap().is_none());
+    assert_eq!(
+        engine.get_object("orders", "one").unwrap().unwrap().version,
+        1
+    );
+    assert_eq!(
+        engine
+            .list_events(Some("orders"), crate::ListEventsOptions::default())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .list_events(
+                Some(crate::REPLICATION_STREAM),
+                crate::ListEventsOptions::default()
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let duplicate_event: crate::AtomicWriteRequest = serde_json::from_value(json!({
+        "deletes":[{"key":{"collection":"orders","id":"one"},"expectedVersion":1}],
+        "events":[{"stream":"orders","type":"deleted","body":{},"idempotencyKey":"create-one"}]
+    }))
+    .unwrap();
+    assert!(engine.execute_atomic_write(duplicate_event).is_err());
+    assert!(engine.get_object("orders", "one").unwrap().is_some());
+    let deletion: crate::AtomicWriteRequest = serde_json::from_value(json!({
+        "deletes":[{"key":{"collection":"orders","id":"one"},"expectedVersion":1}],
+        "events":[{"stream":"orders","type":"deleted","body":{"orderId":"one"}}]
+    }))
+    .unwrap();
+    let result = engine
+        .execute_atomic_write_with_replication(deletion, Some(&config))
+        .unwrap();
+    assert_eq!(result.deleted.len(), 1);
+    assert!(engine.get_object("orders", "one").unwrap().is_none());
+    assert_eq!(
+        engine
+            .list_events(Some("orders"), crate::ListEventsOptions::default())
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        engine
+            .list_events(
+                Some(crate::REPLICATION_STREAM),
+                crate::ListEventsOptions::default()
+            )
+            .unwrap()
+            .len(),
+        4
+    );
+}
 #[cfg(feature = "vectors")]
 use crate::{VectorSearchHit, VectorSearchOptions};
 

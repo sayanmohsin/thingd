@@ -518,6 +518,29 @@ curl -X DELETE http://localhost:8757/v1/objects/users/user-001
 
 Returns `deleted: true` even if the object didn't exist (idempotent).
 
+### `POST /v1/transactions/atomic` — Conditional mutations and events
+
+Commit object writes, deletions and application events in one storage transaction.
+Each write requires `expectedVersion` and zero means create only. Deletions require
+the current positive version. A conflict leaves the entire transaction unchanged.
+The combined item limit is 1,000. Duplicate object keys, reserved collections,
+protected streams and reused event idempotency keys are rejected.
+
+```json
+{
+  "writes": [{"collection":"orders","id":"o1","body":{"total":42},"expectedVersion":0}],
+  "events": [{"stream":"orders","type":"order.created","body":{"orderId":"o1"},"idempotencyKey":"create-o1"}]
+}
+```
+
+An optional `deletes` array contains `{"key":{"collection":"orders","id":"o1"},"expectedVersion":1}`.
+The response `data` contains `objects` (engine records with `key`, serialized
+`body`, version and timestamps), `deleted` (keys), and `events` (engine records
+with `stream`, `eventType`, serialized `body`, sequence and timestamps).
+The source replication feed is committed in the same transaction. A lost response
+leaves the outcome unknown. Use a create-only receipt object in the transaction
+and read it before retrying. External side effects require their own deduplication.
+
 ### `PUT /v1/objects/batch` — Batch upsert
 
 **Query parameters:**
@@ -828,6 +851,7 @@ curl -X POST http://localhost:8757/v1/queues/email-queue/claim \
 ```
 
 Returns the claimed job, or `null` if no jobs are available.
+The claim includes a `leaseId` to use for lease-safe acknowledgement.
 
 ### `POST /v1/queues/:queue/claim-batch` — Claim jobs atomically
 
@@ -856,6 +880,11 @@ Every ID must refer to a currently leased job. If any ID is missing or not lease
 | Field | Required | Description |
 |-------|----------|-------------|
 | `jobId` | yes | ID of the job to ack |
+| `leaseId` | no | Current claim ID. An expired or replaced lease returns HTTP 409. |
+
+Pass `leaseId` to prevent a stale worker from acknowledging a newer claim.
+ID-only acknowledgement is supported for compatibility and does not fence stale
+workers. Batch acknowledgement currently accepts only job IDs.
 
 ```bash
 curl -X POST http://localhost:8757/v1/queues/email-queue/ack \
@@ -876,6 +905,7 @@ Returns 400 with `not_found`, `not_leased`, or `terminal` error code on failure.
 | Field | Required | Description |
 |-------|----------|-------------|
 | `jobId` | yes | ID of the job to nack |
+| `leaseId` | no | Current claim ID. An expired or replaced lease returns HTTP 409. |
 | `delayMs` | no | Delay before retry |
 | `error` | no | Error message |
 

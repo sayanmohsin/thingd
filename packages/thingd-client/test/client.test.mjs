@@ -2,6 +2,27 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ThingdClient } from "../dist/client.js";
 
+test("atomic writes use one request and decode committed records", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = originalFetch; });
+  const request = {
+    writes: [{ collection: "orders", id: "one", body: { total: 42 }, expectedVersion: 0 }],
+    events: [{ stream: "orders", type: "created", body: { orderId: "one" } }],
+  };
+  globalThis.fetch = async (url, init) => {
+    assert.equal(String(url), "https://thingd.example/v1/transactions/atomic");
+    assert.deepEqual(JSON.parse(init.body), request);
+    return Response.json({ data: {
+      objects: [{ key: { collection: "orders", id: "one" }, body: '{"total":42}', version: 1, createdAt: "now", updatedAt: "now" }],
+      deleted: [],
+      events: [{ stream: "orders", eventType: "created", body: '{"orderId":"one"}', sequence: 1, createdAt: "now", idempotencyKey: "" }],
+    } });
+  };
+  const result = await new ThingdClient({ url: "https://thingd.example" }).atomicWrite(request);
+  assert.equal(result.objects[0].total, 42);
+  assert.equal(result.events[0].orderId, "one");
+});
+
 test("queue batch methods call the atomic REST endpoints", async (t) => {
   const requests = [];
   const originalFetch = globalThis.fetch;

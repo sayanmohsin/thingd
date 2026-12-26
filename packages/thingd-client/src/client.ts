@@ -1,6 +1,8 @@
 import type {
   AggregateOptions,
   AggregateResult,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   CollectionSchema,
   EventPage,
   Link,
@@ -72,6 +74,47 @@ function trimTrailingSlashes(s: string): string {
  */
 export class ThingdClient {
   private readonly base: string;
+
+  /** Commit conditional object mutations and events in a single transaction. */
+  async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    const result = await this.request<{
+      objects: Array<{
+        key: { collection: string; id: string };
+        body: string;
+        version: number;
+        createdAt: string;
+        updatedAt: string;
+      }>;
+      deleted: Array<{ collection: string; id: string }>;
+      events: Array<{
+        stream: string;
+        eventType: string;
+        body: string;
+        sequence: number;
+        createdAt: string;
+        idempotencyKey: string;
+      }>;
+    }>("POST", "/transactions/atomic", request);
+    return {
+      objects: result.objects.map((object) => ({
+        ...JSON.parse(object.body),
+        ...object.key,
+        version: object.version,
+        createdAt: object.createdAt,
+        updatedAt: object.updatedAt,
+      })),
+      deleted: result.deleted,
+      events: result.events.map((event) => ({
+        ...JSON.parse(event.body),
+        type: event.eventType,
+        stream: event.stream,
+        id: String(event.sequence),
+        sequence: event.sequence,
+        createdAt: event.createdAt,
+        ...(event.idempotencyKey ? { idempotencyKey: event.idempotencyKey } : {}),
+      })),
+    };
+  }
 
   constructor(private readonly options: ThingdClientOptions) {
     const base = trimTrailingSlashes(options.url);

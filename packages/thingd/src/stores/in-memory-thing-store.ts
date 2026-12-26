@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { prepareAtomicWrite } from "../atomic-write.js";
 import type {
   AggregateOptions,
   AggregateResult,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   CollectionSchema,
   EventPage,
   ListEventsOptions,
@@ -67,6 +70,31 @@ export class InMemoryThingStore implements ThingStore {
   private readonly links = new Map<string, import("../types.js").Link>();
   private readonly mutex = new Mutex();
   private readonly eventIdempotencyKeys = new Map<string, number>();
+
+  async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    return this.withLock(() => {
+      const result = prepareAtomicWrite(
+        request,
+        (collection, id) => this.collections.get(collection)?.get(id),
+        (stream, key) =>
+          this.events.some((event) => event.stream === stream && event.idempotencyKey === key),
+        () => ++this.nextEventSequence
+      );
+      for (const key of result.deleted) {
+        this.collections.get(key.collection)?.delete(key.id);
+      }
+      for (const object of result.objects) {
+        this.getCollection(object.collection).set(object.id, object);
+      }
+      for (const event of result.events) {
+        this.events.push(event);
+        if (event.idempotencyKey) {
+          this.eventIdempotencyKeys.set(`${event.stream}:${event.idempotencyKey}`, event.sequence);
+        }
+      }
+      return result;
+    });
+  }
 
   private async withLock<T>(fn: () => T): Promise<T> {
     const release = await this.mutex.acquire();
@@ -286,6 +314,7 @@ export class InMemoryThingStore implements ThingStore {
       job.leaseExpiresAt = new Date(
         now.getTime() + (options.leaseMs ?? DEFAULT_LEASE_MS)
       ).toISOString();
+      job.leaseId = randomUUID();
 
       return this.cloneJob(job);
     });
@@ -312,12 +341,13 @@ export class InMemoryThingStore implements ThingStore {
         job.leaseExpiresAt = new Date(
           now.getTime() + (options.leaseMs ?? DEFAULT_LEASE_MS)
         ).toISOString();
+        job.leaseId = randomUUID();
       }
       return candidates.map((job) => this.cloneJob(job));
     });
   }
 
-  async ackJob(queue: string, jobId: string): Promise<QueueJobResult> {
+  async ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult> {
     return this.withLock(() => {
       const job = this.findJob(queue, jobId);
 
@@ -331,6 +361,14 @@ export class InMemoryThingStore implements ThingStore {
 
       if (job.status !== "leased") {
         return { ok: false, reason: "not_leased" } as QueueJobResult;
+      }
+      if (
+        leaseId !== undefined &&
+        (job.leaseId !== leaseId ||
+          !job.leaseExpiresAt ||
+          job.leaseExpiresAt <= new Date().toISOString())
+      ) {
+        return { ok: false, reason: "lease_mismatch" } as QueueJobResult;
       }
 
       job.status = "completed";
@@ -378,10 +416,19 @@ export class InMemoryThingStore implements ThingStore {
       if (job.status !== "leased") {
         return { ok: false, reason: "not_leased" } as QueueJobResult;
       }
+      if (
+        options.leaseId !== undefined &&
+        (job.leaseId !== options.leaseId ||
+          !job.leaseExpiresAt ||
+          job.leaseExpiresAt <= new Date().toISOString())
+      ) {
+        return { ok: false, reason: "lease_mismatch" } as QueueJobResult;
+      }
 
       job.lastError = options.error;
       job.leasedAt = undefined;
       job.leaseExpiresAt = undefined;
+      job.leaseId = undefined;
 
       if (job.attempts >= job.maxAttempts) {
         job.status = "dead";
@@ -958,6 +1005,7 @@ export class InMemoryThingStore implements ThingStore {
         job.status = "ready";
         job.leasedAt = undefined;
         job.leaseExpiresAt = undefined;
+        job.leaseId = undefined;
       }
     }
   }

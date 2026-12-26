@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { encodeAtomicWriteResult } from "../atomic-write.js";
 import type { ThingD } from "../thingd.js";
 import { SDK_VERSION } from "../version.js";
 import {
@@ -51,6 +52,25 @@ export async function handleRestRequest(
   const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
   try {
+    if (pathname === "/v1/transactions/atomic" && method === "POST") {
+      try {
+        const request = JSON.parse(await readBody(req)) as import("../types.js").AtomicWriteRequest;
+        sendData(res, encodeAtomicWriteResult(await db.atomicWrite(request)));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "";
+        if (/conflict|version mismatch|idempotency key already exists/i.test(message)) {
+          sendError(res, 409, "conflict", "Atomic write precondition failed");
+        } else if (
+          error instanceof SyntaxError ||
+          /invalid|duplicate|must contain|requires an existing version/i.test(message)
+        ) {
+          sendError(res, 400, "bad_request", "Invalid atomic write request");
+        } else {
+          throw error;
+        }
+      }
+      return;
+    }
     // ─── Health ──────────────────────────────────────────────────
     if (pathname === "/v1/health" && method === "GET") {
       const [objects, events, links, queues, collections, streams] = await Promise.all([
@@ -523,9 +543,14 @@ export async function handleRestRequest(
     const ackMatch = matchRoute(pathname, "/v1/queues/:queue/ack");
     if (ackMatch?.queue && method === "POST") {
       const body = JSON.parse(await readBody(req));
-      const result = await db.queue(ackMatch.queue).ack(body.jobId);
+      const result = await db.queue(ackMatch.queue).ack(body.jobId, body.leaseId);
       if (!result.ok) {
-        sendError(res, 400, result.reason, `Ack failed: ${result.reason}`);
+        sendError(
+          res,
+          result.reason === "lease_mismatch" ? 409 : 400,
+          result.reason,
+          `Ack failed: ${result.reason}`
+        );
         return;
       }
       sendData(res, result.job);
@@ -539,9 +564,15 @@ export async function handleRestRequest(
       const result = await db.queue(nackMatch.queue).nack(body.jobId, {
         delayMs: body.delayMs,
         error: body.error,
+        leaseId: body.leaseId,
       });
       if (!result.ok) {
-        sendError(res, 400, result.reason, `Nack failed: ${result.reason}`);
+        sendError(
+          res,
+          result.reason === "lease_mismatch" ? 409 : 400,
+          result.reason,
+          `Nack failed: ${result.reason}`
+        );
         return;
       }
       sendData(res, result.job);

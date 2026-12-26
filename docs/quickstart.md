@@ -64,6 +64,39 @@ await db.close();
 
 Run it with `node quickstart.mjs`. You should see the saved note and search results containing it (the exact output includes additional fields).
 
+To follow a stream, use the SDK's polling listener:
+
+```ts
+import { listenEvents } from "@thingd/sdk";
+
+const controller = new AbortController();
+for await (const event of listenEvents(db.events, "audit:notes", {
+  fromSequence: lastProcessedSequence,
+  signal: controller.signal,
+})) {
+  await processEvent(event);
+  // Persist event.sequence only after processing succeeds.
+}
+```
+
+For an object change and event that must succeed together, use an atomic write.
+
+```ts
+await db.atomicWrite({
+  writes: [{ collection: "notes", id: "n2", body: { text: "Hello" }, expectedVersion: 0 }],
+  events: [{ stream: "notes", type: "note.created", body: { noteId: "n2" } }],
+});
+```
+
+An expected version of zero creates an object only if it is absent. A conflict
+leaves all mutations and events unchanged. Include a create-only receipt object
+when retries must be resolved after a lost response. See the
+[atomic write contract](api-spec/rest-api.md#post-v1-transactions-atomic-conditional-mutations-and-events).
+
+The listener polls for events after the given sequence. It stops when aborted
+and propagates read errors. The caller owns checkpoint storage and must handle
+repeated events after a restart.
+
 That's object storage, search, events, and queues in one script.
 The explicit `memory` driver is the portable TypeScript/reference store. In
 Node.js, `ThingD.open(":memory:")` uses the ThingDB RAM engine when the native

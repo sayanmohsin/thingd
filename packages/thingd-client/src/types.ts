@@ -16,6 +16,28 @@ export type PutOptions = {
   expectedVersion?: number;
 };
 
+export type AtomicWriteRequest = {
+  writes?: Array<{
+    collection: string;
+    id: string;
+    body: Record<string, unknown>;
+    expectedVersion: number;
+  }>;
+  deletes?: Array<{ key: { collection: string; id: string }; expectedVersion: number }>;
+  events?: Array<{
+    stream: string;
+    type: string;
+    body: Record<string, unknown>;
+    idempotencyKey?: string;
+  }>;
+};
+
+export type AtomicWriteResult = {
+  objects: StoredMemoryObject[];
+  deleted: Array<{ collection: string; id: string }>;
+  events: StoredMemoryEvent[];
+};
+
 export type ThingDeleteResult = {
   deleted: boolean;
 };
