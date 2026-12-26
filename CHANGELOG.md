@@ -9,6 +9,20 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.96.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.95.2...thingd-v0.96.0) (2026-12-26)
+
+
+### Features
+
+* add atomic object and event writes with safe queue listeners ([8864516](https://github.com/sayanmohsin/thingd/commit/88645167902d6457d7ffa99a4aa1294f003d29e4))
+
+
+### Bug Fixes
+
+* avoid eager batch object id fallback ([9fa67a4](https://github.com/sayanmohsin/thingd/commit/9fa67a4725e60850ee6a5e2eb4c98538960747ae))
+* document atomic writes and fence edge queue acknowledgements ([0812561](https://github.com/sayanmohsin/thingd/commit/08125611818fa86a7864e4b2ea10d7fce34293f7))
+* format sidecar routes with current stable rustfmt ([ae864fa](https://github.com/sayanmohsin/thingd/commit/ae864fadef715b797b0e3be7ce9c9da5288a84c7))
+
 ## [0.95.2](https://github.com/sayanmohsin/thingd/compare/thingd-v0.95.1...thingd-v0.95.2) (2026-12-23)
 
 
