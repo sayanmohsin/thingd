@@ -13,6 +13,128 @@ use crate::{
 /// Maximum number of jobs accepted by a single queue batch operation.
 pub const MAX_QUEUE_BATCH_ITEMS: usize = 1_000;
 
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn validate_atomic_write(
+    writes: &[crate::ConditionalObjectWrite],
+    deletes: &[crate::ConditionalObjectDelete],
+    events: &[MemoryEvent],
+) -> ThingdResult<()> {
+    let count = writes
+        .len()
+        .saturating_add(deletes.len())
+        .saturating_add(events.len());
+    if count == 0 || count > 1_000 {
+        return Err(ThingdError::InvalidInput(
+            "atomic write must contain 1 to 1000 items".into(),
+        ));
+    }
+    let mut keys = std::collections::HashSet::new();
+    for write in writes {
+        if write.object.key.collection.is_empty()
+            || write.object.key.collection.starts_with("__thingd")
+            || write.object.key.id.is_empty()
+            || !keys.insert(write.object.key.clone())
+        {
+            return Err(ThingdError::InvalidInput(
+                "empty or duplicate object key".into(),
+            ));
+        }
+    }
+    for delete in deletes {
+        if delete.key.collection.is_empty()
+            || delete.key.collection.starts_with("__thingd")
+            || delete.key.id.is_empty()
+            || delete.expected_version == 0
+            || !keys.insert(delete.key.clone())
+        {
+            return Err(ThingdError::InvalidInput(
+                "invalid or duplicate object deletion".into(),
+            ));
+        }
+    }
+    let mut event_keys = std::collections::HashSet::new();
+    for event in events {
+        if event.stream.is_empty()
+            || event.stream.starts_with("__thingd")
+            || event.event_type.is_empty()
+        {
+            return Err(ThingdError::InvalidInput(
+                "invalid or protected event stream or type".into(),
+            ));
+        }
+        if !event.idempotency_key.is_empty()
+            && !event_keys.insert((event.stream.clone(), event.idempotency_key.clone()))
+        {
+            return Err(ThingdError::InvalidInput(
+                "duplicate event idempotency key".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn atomic_replication_events(
+    config: &crate::ReplicationConfig,
+    objects: &[MemoryObject],
+    deleted: &[crate::ObjectKey],
+    events: &[MemoryEvent],
+) -> ThingdResult<Vec<MemoryEvent>> {
+    use serde_json::json;
+    if config.role != crate::ReplicationRole::Source {
+        return Err(ThingdError::InvalidInput(
+            "atomic replication requires a source".into(),
+        ));
+    }
+    let mut changes = Vec::new();
+    let mut add = |operation: &str,
+                   collection: Option<&str>,
+                   id: Option<&str>,
+                   payload: serde_json::Value| {
+        let body = json!({"sourceId": config.source_id, "operation": operation,
+            "collection": collection, "id": id, "payload": payload});
+        changes.push(MemoryEvent::new(
+            crate::REPLICATION_STREAM,
+            operation,
+            body.to_string(),
+        ));
+    };
+    for object in objects
+        .iter()
+        .filter(|object| config.allowed(&object.key.collection))
+    {
+        add(
+            "object.upsert",
+            Some(&object.key.collection),
+            Some(&object.key.id),
+            json!({
+                "id": object.key.id, "collection": object.key.collection,
+                "body": serde_json::from_str::<serde_json::Value>(&object.body).unwrap_or(serde_json::Value::Null),
+                "version": object.version, "createdAt": object.created_at, "updatedAt": object.updated_at
+            }),
+        );
+    }
+    for key in deleted.iter().filter(|key| config.allowed(&key.collection)) {
+        add(
+            "object.delete",
+            Some(&key.collection),
+            Some(&key.id),
+            serde_json::Value::Null,
+        );
+    }
+    for event in events {
+        add(
+            "event.append",
+            None,
+            None,
+            json!({"stream": event.stream, "type": event.event_type,
+            "body": serde_json::from_str::<serde_json::Value>(&event.body).unwrap_or(serde_json::Value::Null),
+            "idempotencyKey": event.idempotency_key}),
+        );
+    }
+    Ok(changes)
+}
+
 const EVENT_PAGE_CURSOR_VERSION: &str = "ep1";
 const MAX_EVENT_PAGE_SIZE: u64 = 1_000;
 
@@ -742,6 +864,64 @@ pub trait QueueStore {
     /// Returns an error when the backing store cannot update the job.
     fn ack_job(&mut self, queue: &str, id: &str) -> ThingdResult<Option<QueueJob>>;
 
+    /// Complete a job only while the supplied claim still owns its lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict if the lease has expired or belongs to another claim.
+    fn ack_job_with_lease(
+        &mut self,
+        queue: &str,
+        id: &str,
+        lease_id: &str,
+    ) -> ThingdResult<Option<QueueJob>> {
+        let _ = (queue, id, lease_id);
+        Err(ThingdError::Storage(
+            "this store does not support lease-safe acknowledgements".to_string(),
+        ))
+    }
+
+    /// Reject a job only while the supplied claim still owns its lease.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict if the lease has expired or belongs to another claim.
+    fn nack_job_with_lease(
+        &mut self,
+        queue: &str,
+        id: &str,
+        lease_id: &str,
+        options: QueueNackOptions,
+    ) -> ThingdResult<Option<QueueJob>> {
+        let _ = (queue, id, lease_id, options);
+        Err(ThingdError::Storage(
+            "this store does not support lease-safe rejection".to_string(),
+        ))
+    }
+
+    /// Verify a claim before modifying its job.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict for missing, expired or mismatched leases.
+    fn check_queue_lease(&self, queue: &str, id: &str, lease_id: &str) -> ThingdResult<()> {
+        let valid = self.list_jobs(queue)?.iter().any(|job| {
+            job.id == id
+                && job.status == crate::QueueJobStatus::Leased
+                && job.lease_id.as_deref() == Some(lease_id)
+                && job
+                    .lease_expires_at_ms
+                    .is_some_and(|expiry| expiry > crate::unix_timestamp_millis())
+        });
+        if valid {
+            Ok(())
+        } else {
+            Err(ThingdError::Conflict(
+                "queue lease is no longer active".to_string(),
+            ))
+        }
+    }
+
     /// Acknowledge multiple leased jobs in one atomic storage batch.
     ///
     /// IDs must be unique. Every ID must identify a currently leased job; if
@@ -1036,6 +1216,71 @@ pub trait ThingStore:
     + VectorStore
     + SchemaStore
 {
+    /// Commit conditional object writes and events together, or commit nothing.
+    /// A zero expected version means the object must not exist. Duplicate object
+    /// keys, protected streams and reused event idempotency keys are rejected.
+    /// A caller can include a create-only receipt object to fence retries.
+    ///
+    /// # Errors
+    /// Returns a conflict on a failed precondition, or a storage error when the
+    /// backend cannot provide atomic writes. The default fails closed.
+    fn atomic_write(
+        &mut self,
+        _writes: Vec<crate::ConditionalObjectWrite>,
+        _deletes: Vec<crate::ConditionalObjectDelete>,
+        _events: Vec<MemoryEvent>,
+        _replication: Option<&crate::ReplicationConfig>,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        Err(ThingdError::Storage(
+            "atomic writes are unsupported by this backend".into(),
+        ))
+    }
+    /// Execute a JSON-compatible atomic write request.
+    ///
+    /// # Errors
+    /// Rejects non-object bodies, invalid input, conflicts and storage failures.
+    fn execute_atomic_write(
+        &mut self,
+        request: crate::AtomicWriteRequest,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        self.execute_atomic_write_with_replication(request, None)
+    }
+    /// Execute an atomic request with optional source replication in the same commit.
+    ///
+    /// # Errors
+    /// Returns an error for invalid input, conflicts or unsupported storage.
+    fn execute_atomic_write_with_replication(
+        &mut self,
+        request: crate::AtomicWriteRequest,
+        replication: Option<&crate::ReplicationConfig>,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        if request.writes.iter().any(|write| !write.body.is_object())
+            || request.events.iter().any(|event| !event.body.is_object())
+        {
+            return Err(ThingdError::InvalidInput(
+                "atomic write bodies must be JSON objects".into(),
+            ));
+        }
+        let writes = request
+            .writes
+            .into_iter()
+            .map(|write| crate::ConditionalObjectWrite {
+                object: MemoryObject::new(write.collection, write.id, write.body.to_string()),
+                expected_version: write.expected_version,
+            })
+            .collect();
+        let events = request
+            .events
+            .into_iter()
+            .map(|event| {
+                let mut stored =
+                    MemoryEvent::new(event.stream, event.event_type, event.body.to_string());
+                stored.idempotency_key = event.idempotency_key;
+                stored
+            })
+            .collect();
+        self.atomic_write(writes, request.deletes, events, replication)
+    }
     /// Return the optional background shadow state when this engine supports it.
     #[cfg(feature = "shadow-postgres")]
     fn shadow_status(&self) -> Option<crate::ShadowStatus> {
@@ -1140,10 +1385,17 @@ pub trait ThingStore:
     }
 }
 
-impl ThingStore for crate::MemoryEngine {}
-
 #[cfg(feature = "persistent-engine")]
 impl ThingStore for crate::PersistentEngine {
+    fn atomic_write(
+        &mut self,
+        writes: Vec<crate::ConditionalObjectWrite>,
+        deletes: Vec<crate::ConditionalObjectDelete>,
+        events: Vec<MemoryEvent>,
+        replication: Option<&crate::ReplicationConfig>,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        self.write_objects_and_events(writes, deletes, events, replication)
+    }
     #[cfg(feature = "shadow-postgres")]
     fn shadow_status(&self) -> Option<crate::ShadowStatus> {
         let status = self.shadow_status();

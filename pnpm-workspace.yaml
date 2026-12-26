@@ -7,6 +7,12 @@ overrides:
   minimatch: ^11.0.10
   cross-spawn@^7.0.0: ^7.1.2
 
+packageExtensions:
+  # Keep Nest schematics' optional watcher peer separate from the CLI's chokidar 5.
+  '@nestjs/schematics@12.1.0':
+    dependencies:
+      chokidar: ^6.0.1
+
 allowBuilds:
   '@nestjs/core': false
   esbuild: true

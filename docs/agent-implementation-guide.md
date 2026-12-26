@@ -177,22 +177,21 @@ await queue.push(
 const jobs = await queue.claimMany(32, {
   leaseMs: 30_000,
 });
-const completedIds = [];
-
 for (const job of jobs) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   try {
     await embedDocument(job.payload.object);
-    completedIds.push(job.id);
   } catch (error) {
-    await queue.nack(job.id, {
+    const rejected = await queue.nack(job.id, {
+      leaseId: job.leaseId,
       delayMs: 5_000,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (!rejected.ok) throw new Error(rejected.reason);
+    continue;
   }
-}
-
-if (completedIds.length > 0) {
-  await queue.ackMany(completedIds);
+  const completed = await queue.ack(job.id, job.leaseId);
+  if (!completed.ok) throw new Error(completed.reason);
 }
 ```
 

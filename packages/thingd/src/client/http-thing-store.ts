@@ -1,3 +1,5 @@
+import { decodeAtomicWriteResult } from "../atomic-write.js";
+import { normalizeQueueJob } from "../queue-record.js";
 import type {
   MigrationRecord,
   SchemaDocument,
@@ -7,6 +9,8 @@ import type { ThingDShadowStatus } from "../thingd.js";
 import type {
   AggregateOptions,
   AggregateResult,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   CollectionSchema,
   ConnectorAuth,
   ConnectorSchema,
@@ -65,6 +69,9 @@ function trimTrailingSlashes(s: string): string {
 }
 
 export class HttpThingStore implements ThingStore {
+  async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    return decodeAtomicWriteResult(await this.request("POST", "/transactions/atomic", request));
+  }
   static async open(urlOrOptions: string | HttpThingStoreOptions): Promise<HttpThingStore> {
     const options = typeof urlOrOptions === "string" ? { url: urlOrOptions } : urlOrOptions;
     return new HttpThingStore(options);
@@ -225,18 +232,21 @@ export class HttpThingStore implements ThingStore {
     payload: QueueJobPayload,
     options: QueueJobOptions = {}
   ): Promise<QueueJob> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/push`, {
-      payload,
-      ...options,
-    });
+    return normalizeQueueJob(
+      await this.request("POST", `/queues/${encodeURIComponent(queue)}/push`, {
+        payload,
+        ...options,
+      })
+    );
   }
 
   async claimJob(queue: string, options: QueueClaimOptions = {}): Promise<QueueJob | null> {
-    return this.request<QueueJob | null>(
+    const job = await this.request<QueueJob | null>(
       "POST",
       `/queues/${encodeURIComponent(queue)}/claim`,
       options
     );
+    return job ? normalizeQueueJob(job) : null;
   }
 
   async claimJobs(
@@ -244,18 +254,38 @@ export class HttpThingStore implements ThingStore {
     limit: number,
     options: QueueClaimOptions = {}
   ): Promise<QueueJob[]> {
-    return this.request<QueueJob[]>("POST", `/queues/${encodeURIComponent(queue)}/claim-batch`, {
-      ...options,
-      limit,
-    });
+    const jobs = await this.request<QueueJob[]>(
+      "POST",
+      `/queues/${encodeURIComponent(queue)}/claim-batch`,
+      {
+        ...options,
+        limit,
+      }
+    );
+    return jobs.map(normalizeQueueJob);
   }
 
-  async ackJob(queue: string, jobId: string): Promise<QueueJobResult> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/ack`, { jobId });
+  async ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult> {
+    try {
+      const job = await this.request<QueueJob>("POST", `/queues/${encodeURIComponent(queue)}/ack`, {
+        jobId,
+        ...(leaseId !== undefined ? { leaseId } : {}),
+      });
+      return { ok: true, job: normalizeQueueJob(job) };
+    } catch (error) {
+      if (leaseId !== undefined && error instanceof HttpResponseError && error.status === 409) {
+        return { ok: false, reason: "lease_mismatch" };
+      }
+      throw error;
+    }
   }
 
   async ackJobs(queue: string, jobIds: string[]): Promise<QueueJob[]> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/ack-batch`, { jobIds });
+    return (
+      await this.request<QueueJob[]>("POST", `/queues/${encodeURIComponent(queue)}/ack-batch`, {
+        jobIds,
+      })
+    ).map(normalizeQueueJob);
   }
 
   async nackJob(
@@ -263,15 +293,35 @@ export class HttpThingStore implements ThingStore {
     jobId: string,
     options: QueueNackOptions = {}
   ): Promise<QueueJobResult> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/nack`, { jobId, ...options });
+    try {
+      const job = await this.request<QueueJob>(
+        "POST",
+        `/queues/${encodeURIComponent(queue)}/nack`,
+        { jobId, ...options }
+      );
+      return { ok: true, job: normalizeQueueJob(job) };
+    } catch (error) {
+      if (
+        options.leaseId !== undefined &&
+        error instanceof HttpResponseError &&
+        error.status === 409
+      ) {
+        return { ok: false, reason: "lease_mismatch" };
+      }
+      throw error;
+    }
   }
 
   async listJobs(queue: string): Promise<QueueJob[]> {
-    return this.request("GET", `/queues/${encodeURIComponent(queue)}/jobs`);
+    return (await this.request<QueueJob[]>("GET", `/queues/${encodeURIComponent(queue)}/jobs`)).map(
+      normalizeQueueJob
+    );
   }
 
   async listDeadJobs(queue: string): Promise<QueueJob[]> {
-    return this.request("GET", `/queues/${encodeURIComponent(queue)}/dead`);
+    return (await this.request<QueueJob[]>("GET", `/queues/${encodeURIComponent(queue)}/dead`)).map(
+      normalizeQueueJob
+    );
   }
 
   async search(query: string, options: MemorySearchOptions = {}): Promise<MemorySearchResult[]> {

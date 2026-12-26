@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { runCli } from "../dist/index.js";
 
@@ -59,6 +62,24 @@ test("puts an object as JSON", async () => {
   assert.equal(object.collection, "decisions");
   assert.equal(object.id, "cli");
   assert.equal(object.text, "CLI stores objects.");
+});
+
+test("atomic-write commits a file containing an object and event", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "thingd-atomic-cli-"));
+  try {
+    const file = join(directory, "transaction.json");
+    await writeFile(file, JSON.stringify({
+      writes: [{ collection: "orders", id: "one", body: { total: 42 }, expectedVersion: 0 }],
+      events: [{ stream: "orders", type: "created", body: { orderId: "one" } }],
+    }));
+    const result = await run(["atomic-write", "--file", file]);
+    assert.equal(result.code, 0, result.stderr);
+    const committed = JSON.parse(result.stdout);
+    assert.equal(committed.objects[0].version, 1);
+    assert.equal(committed.events[0].type, "created");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("pushes a queue job", async () => {

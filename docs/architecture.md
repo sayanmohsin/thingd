@@ -155,7 +155,7 @@ source engine only implements the provider-neutral replication contract.
 
 ## MCP server
 
-The Node SDK MCP server ships **52 tools** across objects, events, queues, search, graph links, aggregation, schema, NLQ, vectors, indexing, and scheduling. The Rust sidecar ships 42 engine tools; every sidecar tool goes through the same `ThingStore` trait. Native persistence options, including encryption, are resolved before either MCP runtime starts.
+The Node SDK MCP server ships **53 tools** across objects, events, queues, search, graph links, aggregation, schema, NLQ, vectors, indexing, and scheduling. The Rust sidecar ships 43 engine tools; every sidecar tool goes through the same `ThingStore` trait. Native persistence options, including encryption, are resolved before either MCP runtime starts.
 
 ```
 Object CRUD:    thing_get, thing_put, thing_delete, thing_objects_list

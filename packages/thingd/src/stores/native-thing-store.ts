@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
+import { decodeAtomicWriteResult } from "../atomic-write.js";
 import type {
   ThingDShadowOptions,
   ThingDShadowRestoreOptions,
@@ -9,6 +10,8 @@ import type {
 import type {
   AggregateOptions,
   AggregateResult,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   CollectionSchema,
   EventPage,
   Link,
@@ -38,6 +41,7 @@ import type {
 } from "../types.js";
 
 type NativeThingStoreBinding = {
+  atomicWriteJson?(request: string): string;
   close(): void;
   shadowStatusJson?(): string | null;
   backupTo?(path: string): void;
@@ -69,9 +73,9 @@ type NativeThingStoreBinding = {
   ): string;
   claimJobJson(queue: string, leaseMs: number): string | null;
   claimJobsJson(queue: string, leaseMs: number, limit: number): string;
-  ackJobJson(queue: string, id: string): string;
+  ackJobJson(queue: string, id: string, leaseId?: string): string;
   ackJobsJson(queue: string, idsJson: string): string;
-  nackJobJson(queue: string, id: string, delayMs: number, error?: string): string;
+  nackJobJson(queue: string, id: string, delayMs: number, error?: string, leaseId?: string): string;
   listJobsJson(queue: string): string;
   listDeadJobsJson(queue: string): string;
   countObjectsJson(): Promise<number>;
@@ -221,6 +225,7 @@ type NativeQueueJobRecord = {
   availableAtMs: number;
   leasedAtMs?: number;
   leaseExpiresAtMs?: number;
+  leaseId?: string;
   completedAtMs?: number;
   deadAtMs?: number;
   createdAt: string;
@@ -245,7 +250,7 @@ type NativeQueueJobResult =
     }
   | {
       ok: false;
-      reason: "not_found" | "not_leased" | "terminal";
+      reason: "not_found" | "not_leased" | "terminal" | "lease_mismatch";
     };
 
 type NativeVectorValue = {
@@ -280,6 +285,14 @@ const DEFAULT_LEASE_MS = 30_000;
 const NATIVE_PACKAGE_NAME = "@thingd/native";
 
 export class NativeThingStore implements ThingStore {
+  async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    if (!this.binding.atomicWriteJson) {
+      throw new Error("Atomic writes require a newer native driver");
+    }
+    return decodeAtomicWriteResult(
+      parseJson(this.binding.atomicWriteJson(JSON.stringify(request)))
+    );
+  }
   static async restoreShadow(
     options: ThingDShadowRestoreOptions
   ): Promise<ThingDShadowRestoreResult> {
@@ -511,8 +524,10 @@ export class NativeThingStore implements ThingStore {
     ).map(jobFromNative);
   }
 
-  async ackJob(queue: string, jobId: string): Promise<QueueJobResult> {
-    return resultFromNative(parseJson<NativeQueueJobResult>(this.binding.ackJobJson(queue, jobId)));
+  async ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult> {
+    return resultFromNative(
+      parseJson<NativeQueueJobResult>(this.binding.ackJobJson(queue, jobId, leaseId))
+    );
   }
 
   async ackJobs(queue: string, jobIds: string[]): Promise<QueueJob[]> {
@@ -528,7 +543,7 @@ export class NativeThingStore implements ThingStore {
   ): Promise<QueueJobResult> {
     const result = resultFromNative(
       parseJson<NativeQueueJobResult>(
-        this.binding.nackJobJson(queue, jobId, options.delayMs ?? 0, options.error)
+        this.binding.nackJobJson(queue, jobId, options.delayMs ?? 0, options.error, options.leaseId)
       )
     );
 
@@ -946,6 +961,7 @@ function jobFromNative(record: NativeQueueJobRecord): QueueJob {
     availableAt: timestampToIso(record.availableAtMs),
     leasedAt: optionalTimestampToIso(record.leasedAtMs),
     leaseExpiresAt: optionalTimestampToIso(record.leaseExpiresAtMs),
+    leaseId: record.leaseId ?? undefined,
     completedAt: optionalTimestampToIso(record.completedAtMs),
     deadAt: optionalTimestampToIso(record.deadAtMs),
     lastError: record.lastError || undefined,

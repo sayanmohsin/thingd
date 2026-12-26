@@ -89,7 +89,7 @@ See the [public documentation index](https://github.com/sayanmohsin/thingd/blob/
 - **CLI** (`@thingd/cli`) — TUI dashboard, 30+ subcommands (search, objects, events, queues, export/import/snapshot/backup, doctor, bench, db maintenance). Support for importing from Postgres/MySQL via sidecar REST.
 - **Optional schema files** — custom `schema.thingd` syntax, Rust parsing, validation, canonical JSON, and stable schema hashes via `thingd schema check`.
 - **Provider-neutral replication** — synchronize one explicit Thingd source to one replica, including objects, deletes, tombstones, events, cursors, snapshots, provenance, and quarantined conflicts.
-- **MCP server** — 52 SDK tools, stdio + Streamable HTTP, audit events, collection allowlists, and read-only mode; the Rust sidecar exposes 42 core tools (scheduler tools are SDK-only)
+- **MCP server** — 53 SDK tools, stdio + Streamable HTTP, audit events, collection allowlists, and read-only mode; the Rust sidecar exposes 43 core tools (scheduler tools are SDK-only)
 - **Docker** — runtime image, compose + K8s for leader/follower cluster
 - **CI/tooling** — Release Please, biome, lefthook, doc tests, cargo audit, cargo deny, CodeQL
 
@@ -460,15 +460,20 @@ const job = await queue.claim({
 });
 
 if (job) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   try {
     await embedDocument(job.payload.object);
-    await queue.ack(job.id);
   } catch (error) {
-    await queue.nack(job.id, {
+    const rejected = await queue.nack(job.id, {
+      leaseId: job.leaseId,
       delayMs: 5_000,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (!rejected.ok) throw new Error(rejected.reason);
+    throw error;
   }
+  const completed = await queue.ack(job.id, job.leaseId);
+  if (!completed.ok) throw new Error(completed.reason);
 }
 
 const deadLetters = await queue.dead();
@@ -516,7 +521,7 @@ const hits = await db.search("customers who upgraded after a failed deployment",
 
 ## MCP-native access
 
-thingd ships with 52 SDK MCP tools (search,
+thingd ships with 53 SDK MCP tools (search,
 objects, events, queues, links, aggregate, schema, NLQ, vector). Every primitive is accessible through stdio
 or Streamable HTTP — see the [MCP tools reference](docs/api-spec/mcp-tools.md)
 for all tools with schemas and examples.

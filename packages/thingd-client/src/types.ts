@@ -16,6 +16,28 @@ export type PutOptions = {
   expectedVersion?: number;
 };
 
+export type AtomicWriteRequest = {
+  writes?: Array<{
+    collection: string;
+    id: string;
+    body: Record<string, unknown>;
+    expectedVersion: number;
+  }>;
+  deletes?: Array<{ key: { collection: string; id: string }; expectedVersion: number }>;
+  events?: Array<{
+    stream: string;
+    type: string;
+    body: Record<string, unknown>;
+    idempotencyKey?: string;
+  }>;
+};
+
+export type AtomicWriteResult = {
+  objects: StoredMemoryObject[];
+  deleted: Array<{ collection: string; id: string }>;
+  events: StoredMemoryEvent[];
+};
+
 export type ThingDeleteResult = {
   deleted: boolean;
 };
@@ -241,6 +263,7 @@ export type QueueJob = {
   availableAt: string;
   leasedAt?: string;
   leaseExpiresAt?: string;
+  leaseId?: string;
   completedAt?: string;
   deadAt?: string;
   lastError?: string;
@@ -259,16 +282,18 @@ export type QueueClaimOptions = {
 export type QueueNackOptions = {
   delayMs?: number;
   error?: string;
+  leaseId?: string;
 };
 
 export type QueueJobResult =
-  { ok: true; job: QueueJob } | { ok: false; reason: "not_found" | "not_leased" | "terminal" };
+  | { ok: true; job: QueueJob }
+  | { ok: false; reason: "not_found" | "not_leased" | "terminal" | "lease_mismatch" };
 
 export type MemoryQueue = {
   push(payload: QueueJobPayload, options?: QueueJobOptions): Promise<QueueJob>;
   claim(options?: QueueClaimOptions): Promise<QueueJob | null>;
   claimMany(limit: number, options?: QueueClaimOptions): Promise<QueueJob[]>;
-  ack(jobId: string): Promise<QueueJobResult>;
+  ack(jobId: string, leaseId?: string): Promise<QueueJobResult>;
   ackMany(jobIds: string[]): Promise<QueueJob[]>;
   nack(jobId: string, options?: QueueNackOptions): Promise<QueueJobResult>;
   list(): Promise<QueueJob[]>;

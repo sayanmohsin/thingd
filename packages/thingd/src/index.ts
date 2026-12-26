@@ -2,6 +2,11 @@
 
 export { MCP_TOOL_COUNT } from "./constants.js";
 export {
+  type EventListenerOptions,
+  type EventListenerSource,
+  listenEvents,
+} from "./event-listener.js";
+export {
   appendMcpAuditEvent,
   createThingdMcpServer,
   jsonResult,
@@ -16,6 +21,7 @@ export {
   type ThingdMcpHardeningOptions,
   type ThingdMcpServerOptions,
 } from "./mcp/index.js";
+export { type QueueWorkerOptions, type QueueWorkerSource, runQueueWorker } from "./queue-worker.js";
 // REST API (route handlers + helpers)
 export {
   handleRestRequest,
@@ -56,6 +62,8 @@ export type {
   AggregateGroupResult,
   AggregateOptions,
   AggregateResult,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   BackupCapableThingStore,
   CollectionSchema,
   ConnectorAuth,

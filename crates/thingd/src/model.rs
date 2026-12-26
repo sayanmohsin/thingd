@@ -145,6 +145,9 @@ pub struct QueueJob {
     pub leased_at_ms: Option<i64>,
     /// Unix timestamp in milliseconds when this job lease expires.
     pub lease_expires_at_ms: Option<i64>,
+    /// Opaque identifier for the current claim, used to reject stale workers.
+    #[serde(default)]
+    pub lease_id: Option<String>,
     /// Unix timestamp in milliseconds when this job completed.
     pub completed_at_ms: Option<i64>,
     /// Unix timestamp in milliseconds when this job moved to dead-letter state.
@@ -175,6 +178,7 @@ impl QueueJob {
             available_at_ms: 0,
             leased_at_ms: None,
             lease_expires_at_ms: None,
+            lease_id: None,
             completed_at_ms: None,
             dead_at_ms: None,
             created_at: String::new(),
@@ -308,6 +312,83 @@ pub struct PutObjectOptions {
     /// equals `v`. If the object does not exist, returns `Conflict`.
     /// When `None`, no version check is performed (default).
     pub expected_version: Option<u64>,
+}
+
+/// An object write guarded by its current version. Zero requires an absent object.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConditionalObjectWrite {
+    /// Object to insert or replace.
+    pub object: MemoryObject,
+    /// Version required at commit time, or zero to create only.
+    pub expected_version: u64,
+}
+
+/// Delete an existing object only if its version matches.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConditionalObjectDelete {
+    /// Object to delete.
+    pub key: ObjectKey,
+    /// Required existing version, greater than zero.
+    pub expected_version: u64,
+}
+
+/// The committed objects and events, in request order.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AtomicWriteResult {
+    /// Stored objects with their assigned versions.
+    pub objects: Vec<MemoryObject>,
+    /// Keys deleted by the transaction.
+    pub deleted: Vec<ObjectKey>,
+    /// Appended events with their assigned sequences.
+    pub events: Vec<MemoryEvent>,
+}
+
+/// JSON request accepted by the atomic write API.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AtomicWriteRequest {
+    /// Conditional object inserts or replacements.
+    #[serde(default)]
+    pub writes: Vec<AtomicPutInput>,
+    /// Conditional object deletions.
+    #[serde(default)]
+    pub deletes: Vec<ConditionalObjectDelete>,
+    /// Events to append in the same commit.
+    #[serde(default)]
+    pub events: Vec<AtomicEventInput>,
+}
+
+/// JSON representation of a conditional object write.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AtomicPutInput {
+    /// Target collection.
+    pub collection: String,
+    /// Object identifier.
+    pub id: String,
+    /// JSON object to store.
+    pub body: serde_json::Value,
+    /// Required version, or zero for a new object.
+    pub expected_version: u64,
+}
+
+/// JSON representation of an event to append atomically.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AtomicEventInput {
+    /// Target event stream.
+    pub stream: String,
+    /// Event type.
+    #[serde(rename = "type")]
+    pub event_type: String,
+    /// JSON object containing event details.
+    pub body: serde_json::Value,
+    /// Optional key that must not already exist in this stream.
+    #[serde(default)]
+    pub idempotency_key: String,
 }
 
 impl Default for PutObjectOptions {

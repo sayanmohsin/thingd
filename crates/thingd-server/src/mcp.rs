@@ -96,7 +96,7 @@ fn tool_def(entry: &ToolEntry) -> Value {
         "annotations": {
             "readOnlyHint": !entry.is_write,
             "destructiveHint": entry.destructive,
-            "idempotentHint": !entry.is_write || entry.destructive,
+            "idempotentHint": !entry.is_write || (entry.destructive && entry.name != "thing_atomic_write"),
             "openWorldHint": false,
         }
     })
@@ -472,6 +472,38 @@ fn handle_thing_objects_list(
     )
 }
 
+fn handle_thing_atomic_write(
+    state: &AppState,
+    tool_name: &str,
+    args: &Value,
+    db_path: &str,
+) -> Result<Value, AppError> {
+    let request: thingd::AtomicWriteRequest = serde_json::from_value(args.clone())
+        .map_err(|_| AppError::bad_request("Invalid atomic write request"))?;
+    if !state.mcp_config.collection_allowlist.is_empty()
+        && request
+            .writes
+            .iter()
+            .map(|write| &write.collection)
+            .chain(request.deletes.iter().map(|delete| &delete.key.collection))
+            .any(|collection| !state.mcp_config.collection_allowlist.contains(collection))
+    {
+        return Err(AppError::bad_request("Collection is not in the allowlist"));
+    }
+    let config = thingd::ReplicationConfig {
+        source_id: state.sync_config.source_id.clone(),
+        role: thingd::ReplicationRole::Source,
+        collections: state.sync_config.collections.clone(),
+    };
+    let engine = state.pool.get_reader(db_path);
+    let mut guard = engine.lock();
+    let result = guard.execute_atomic_write_with_replication(request, Some(&config))?;
+    emit_audit_event(state, &mut guard, tool_name, args, "success");
+    Ok(
+        json!({"content": [{"type": "text", "text": serde_json::to_string(&result).unwrap_or_default()}]}),
+    )
+}
+
 fn handle_thing_objects_put_batch(
     state: &AppState,
     tool_name: &str,
@@ -635,6 +667,7 @@ fn handle_thing_events_list(
         since: args.get("since").and_then(|v| v.as_str()).map(String::from),
     };
     let events = g.list_events(stream_opt, opts)?;
+    let events: Vec<Value> = events.iter().map(stored_event_json).collect();
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&events).unwrap_or_default() }] }),
     )
@@ -784,7 +817,12 @@ fn handle_thing_queue_ack(
     let mut g = e.lock();
     let queue = arg_str(args, "queue");
     let id = arg_str(args, "id");
-    match g.ack_job(&queue, &id)? {
+    let result = match args.get("leaseId") {
+        None => g.ack_job(&queue, &id),
+        Some(Value::String(lease)) if !lease.is_empty() => g.ack_job_with_lease(&queue, &id, lease),
+        Some(_) => return Err(AppError::bad_request("Invalid leaseId")),
+    };
+    match result? {
         Some(job) => {
             emit_audit_event(state, &mut g, tool_name, args, "success");
             Ok(
@@ -851,7 +889,14 @@ fn handle_thing_queue_nack(
             .unwrap_or(0),
         error: arg_str(args, "error"),
     };
-    match g.nack_job_with_options(&queue, &id, opts)? {
+    let result = match args.get("leaseId") {
+        None => g.nack_job_with_options(&queue, &id, opts),
+        Some(Value::String(lease)) if !lease.is_empty() => {
+            g.nack_job_with_lease(&queue, &id, lease, opts)
+        },
+        Some(_) => return Err(AppError::bad_request("Invalid leaseId")),
+    };
+    match result? {
         Some(job) => {
             emit_audit_event(state, &mut g, tool_name, args, "success");
             Ok(
@@ -1509,6 +1554,18 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
             needs_collection: true,
         },
         ToolEntry {
+            name: "thing_atomic_write",
+            description: "Commit conditional object writes, deletions and events atomically",
+            properties: json!({"writes": arr_prop("Conditional writes: collection, id, body, expectedVersion"),
+                "deletes": arr_prop("Conditional deletes: key and expectedVersion"),
+                "events": arr_prop("Events: stream, type, body, optional idempotencyKey")}),
+            required: &[],
+            handler: handle_thing_atomic_write,
+            is_write: true,
+            destructive: true,
+            needs_collection: false,
+        },
+        ToolEntry {
             name: "thing_objects_put_batch",
             description: "Batch create or update up to 1000 objects",
             properties: json!({ "collection": str_prop("Collection name"), "objects": arr_prop("Array of objects (1-1000)") }),
@@ -1603,7 +1660,7 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
         ToolEntry {
             name: "thing_queue_ack",
             description: "Acknowledge a job as completed",
-            properties: json!({ "queue": str_prop("Queue name"), "id": str_prop("Job ID"), "actor": str_prop("Who performed the action"), "source": str_prop("Where the action originated") }),
+            properties: json!({ "queue": str_prop("Queue name"), "id": str_prop("Job ID"), "leaseId": str_prop("Current lease ID"), "actor": str_prop("Who performed the action"), "source": str_prop("Where the action originated") }),
             required: &["queue", "id"],
             handler: handle_thing_queue_ack,
             is_write: true,
@@ -1623,7 +1680,7 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
         ToolEntry {
             name: "thing_queue_nack",
             description: "Mark a job as failed (retry or dead letter)",
-            properties: json!({ "queue": str_prop("Queue name"), "id": str_prop("Job ID"), "delayMs": int_prop("Retry delay in ms"), "error": str_prop("Error description"), "actor": str_prop("Who performed the action"), "source": str_prop("Where the action originated") }),
+            properties: json!({ "queue": str_prop("Queue name"), "id": str_prop("Job ID"), "leaseId": str_prop("Current lease ID"), "delayMs": int_prop("Retry delay in ms"), "error": str_prop("Error description"), "actor": str_prop("Who performed the action"), "source": str_prop("Where the action originated") }),
             required: &["queue", "id"],
             handler: handle_thing_queue_nack,
             is_write: true,
@@ -2190,8 +2247,8 @@ mod tests {
         let tools = result["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            42,
-            "expected 42 MCP tools, got {}",
+            43,
+            "expected 43 MCP tools, got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2201,6 +2258,7 @@ mod tests {
             "thing_put",
             "thing_delete",
             "thing_objects_list",
+            "thing_atomic_write",
             "thing_objects_put_batch",
             "thing_objects_delete_batch",
             "thing_objects_get_batch",

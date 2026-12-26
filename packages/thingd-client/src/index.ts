@@ -30,6 +30,8 @@ export type {
   AppSearchResult,
   AppUser,
   AppView,
+  AtomicWriteRequest,
+  AtomicWriteResult,
   CollectionSchema,
   EventPage,
   Link,

@@ -1,7 +1,8 @@
 import { readFileSync } from "node:fs";
 import { defineConfig } from "vitepress";
 
-const mcpToolCount = 51;
+import { MCP_TOOL_COUNT as mcpToolCount } from "../../packages/thingd/src/constants";
+
 const packageVersion = JSON.parse(
   readFileSync(new URL("../../package.json", import.meta.url), "utf8")
 ).version as string;
@@ -108,6 +109,7 @@ export default defineConfig({
           { text: "Connect an agent", link: "/agent-setup" },
           { text: "Bun native SDK", link: "/bun-native" },
           { text: "Bun and Hono", link: "/bun-hono" },
+          { text: "Atomic Writes and Events", link: "/guides/atomic-writes" },
           { text: "Queue Deep Dive", link: "/guides/queues" },
           { text: "Clipboard history", link: "/use-cases/clipbuf" },
           { text: "Desktop agent", link: "/use-cases/desktop-agent" },

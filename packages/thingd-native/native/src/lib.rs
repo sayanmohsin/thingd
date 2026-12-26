@@ -20,8 +20,8 @@ use thingd::{
     ListEventsPageOptions, ListObjectsOptions, MemoryEvent, MemoryObject, MigrationRecord,
     ObjectStore, PersistentBackend, PersistentEngine, PersistentOpenOptions, PutObjectOptions,
     QueueClaimOptions, QueueJob, QueueJobStatus, QueueNackOptions, QueueStore, SchemaOptions,
-    SchemaStore, SearchOptions, Searcher, StoredSchema, TimeSeriesOptions, VectorSearchOptions,
-    VectorStore,
+    SchemaStore, SearchOptions, Searcher, StoredSchema, ThingStore, TimeSeriesOptions,
+    VectorSearchOptions, VectorStore,
 };
 use thingd_schema::parse as parse_schema_source;
 
@@ -558,8 +558,22 @@ impl NativeThingStore {
     }
 
     #[napi(js_name = "ackJobJson")]
-    pub fn ack_job_json(&self, queue: String, id: String) -> Result<String> {
+    pub fn ack_job_json(
+        &self,
+        queue: String,
+        id: String,
+        lease_id: Option<String>,
+    ) -> Result<String> {
         let mut store = self.lock_store()?;
+        if let Some(ref lease) = lease_id {
+            match store.check_queue_lease(&queue, &id, lease) {
+                Ok(()) => {},
+                Err(thingd::ThingdError::Conflict(_)) => {
+                    return to_json(&NativeQueueJobResult::failed("lease_mismatch"));
+                },
+                Err(error) => return Err(napi_error(error)),
+            }
+        }
         let result = match current_job_status(&store, &queue, &id)? {
             None => NativeQueueJobResult::failed("not_found"),
             Some(QueueJobStatus::Completed | QueueJobStatus::Dead) => {
@@ -596,8 +610,18 @@ impl NativeThingStore {
         id: String,
         delay_ms: i64,
         error: Option<String>,
+        lease_id: Option<String>,
     ) -> Result<String> {
         let mut store = self.lock_store()?;
+        if let Some(ref lease) = lease_id {
+            match store.check_queue_lease(&queue, &id, lease) {
+                Ok(()) => {},
+                Err(thingd::ThingdError::Conflict(_)) => {
+                    return to_json(&NativeQueueJobResult::failed("lease_mismatch"));
+                },
+                Err(error) => return Err(napi_error(error)),
+            }
+        }
         let result = match current_job_status(&store, &queue, &id)? {
             None => NativeQueueJobResult::failed("not_found"),
             Some(QueueJobStatus::Completed | QueueJobStatus::Dead) => {
@@ -654,6 +678,20 @@ impl NativeThingStore {
         let store = self.lock_store()?;
         let queues = store.list_queues().map_err(napi_error)?;
         to_json(&queues)
+    }
+
+    #[napi(js_name = "atomicWriteJson")]
+    pub fn atomic_write_json(&self, request_json: String) -> Result<String> {
+        enforce_native_payload_limit(&request_json, "atomic write")?;
+        let request: thingd::AtomicWriteRequest =
+            serde_json::from_str(&request_json).map_err(napi_error)?;
+        enforce_native_batch_limit(
+            request.writes.len() + request.deletes.len() + request.events.len(),
+            "atomic write",
+        )?;
+        let mut store = self.lock_store()?;
+        let result = store.execute_atomic_write(request).map_err(napi_error)?;
+        to_json(&result)
     }
 
     #[napi(js_name = "putObjectsBatchJson")]
@@ -1514,6 +1552,7 @@ struct NativeQueueJobRecord {
     available_at_ms: i64,
     leased_at_ms: Option<i64>,
     lease_expires_at_ms: Option<i64>,
+    lease_id: Option<String>,
     completed_at_ms: Option<i64>,
     dead_at_ms: Option<i64>,
     created_at: String,
@@ -1657,6 +1696,7 @@ fn job_record(job: QueueJob) -> NativeQueueJobRecord {
         available_at_ms: job.available_at_ms,
         leased_at_ms: job.leased_at_ms,
         lease_expires_at_ms: job.lease_expires_at_ms,
+        lease_id: job.lease_id,
         completed_at_ms: job.completed_at_ms,
         dead_at_ms: job.dead_at_ms,
         created_at: job.created_at,

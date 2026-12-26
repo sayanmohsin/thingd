@@ -18,11 +18,11 @@ const schedulerTools = new Set([...nodeTools].filter((name) => name.startsWith("
 const nodeOnly = [...nodeTools].filter((name) => !rustTools.has(name)).sort();
 const rustOnly = [...rustTools].filter((name) => !nodeTools.has(name)).sort();
 
-if (nodeTools.size !== 52) {
-  throw new Error(`Node SDK MCP tool count changed: expected 52, got ${nodeTools.size}`);
+if (nodeTools.size !== 53) {
+  throw new Error(`Node SDK MCP tool count changed: expected 53, got ${nodeTools.size}`);
 }
-if (rustTools.size !== 42) {
-  throw new Error(`Rust sidecar MCP tool count changed: expected 42, got ${rustTools.size}`);
+if (rustTools.size !== 43) {
+  throw new Error(`Rust sidecar MCP tool count changed: expected 43, got ${rustTools.size}`);
 }
 if (schedulerTools.size !== 10 || nodeOnly.join("\n") !== [...schedulerTools].sort().join("\n")) {
   throw new Error("Expected the ten scheduler tools to be the only Node-only MCP tools");

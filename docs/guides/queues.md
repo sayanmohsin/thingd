@@ -23,7 +23,7 @@ thingd queues are built into the engine — no Redis, no SQS, no sidekiq.
 Every queue is a named collection of jobs. Push a job with a payload:
 
 ```bash
-thingd queue push embed '{ "docId": "doc-1" }'
+thingd queues push embed --payload '{ "docId": "doc-1" }'
 ```
 
 Or with the Node.js SDK:
@@ -42,15 +42,18 @@ await db.queue("embed").push(
 The `idempotencyKey` ensures the same job isn't pushed twice. If a push
 succeeds but the client times out before receiving the response, retrying
 with the same key returns the existing job instead of creating a duplicate.
+The key is scoped to the queue and remains reserved while that job is retained,
+including after it has completed or moved to the dead-letter queue. A retry does
+not change the existing payload, lease, or status.
 
 ### Delayed jobs
 
-Set `availableAfter` to schedule a job for later:
+Set `delayMs` to schedule a job for later:
 
 ```ts
 await db.queue("email").push(
   { to: "user@example.com", template: "welcome" },
-  { availableAfter: new Date(Date.now() + 3600_000) }
+  { delayMs: 3_600_000 }
 );
 ```
 
@@ -62,27 +65,25 @@ Workers claim a batch of jobs. Each claimed job gets a lease — other workers
 won't see it until the lease expires.
 
 ```bash
-thingd queue claim embed
+thingd queues claim embed --lease-ms 30000
 ```
 
 ```ts
 const queue = db.queue("embed");
 const jobs = await queue.claimMany(5, { leaseMs: 30_000 });
-const completedIds = [];
 
 for (const job of jobs) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   try {
     await processJob(job.payload);
-    completedIds.push(job.id);
   } catch {
-    // Mark failed (will retry)
-    await queue.nack(job.id);
+    // Mark failed (will retry).
+    const rejected = await queue.nack(job.id, { leaseId: job.leaseId });
+    if (!rejected.ok) throw new Error(`Reject failed: ${rejected.reason}`);
+    continue;
   }
-}
-
-// One atomic acknowledgement batch after successful processing.
-if (completedIds.length > 0) {
-  await queue.ackMany(completedIds);
+  const completed = await queue.ack(job.id, job.leaseId);
+  if (!completed.ok) throw new Error(`Acknowledgement failed: ${completed.reason}`);
 }
 ```
 
@@ -92,11 +93,32 @@ When a job is claimed, it gets a lease duration (default 30 seconds). The
 worker must ack or nack before the lease expires. If the worker crashes, the
 lease expires and the job becomes available for other workers.
 
-You can extend the lease for long-running jobs:
+Use the returned `leaseId` when acknowledging or rejecting a job. The store
+rejects a lease that has expired or has been replaced by another claim.
+ID-only acknowledgement remains available for compatibility and cannot
+distinguish an old worker from a newer claim. Handlers should be idempotent
+because jobs can be processed more than once.
 
-```bash
-thingd queue ack embed <job-id> --extend-lease 60
+The SDK also provides `runQueueWorker` to poll a queue, run an async handler
+and acknowledge with the claim's lease ID:
+
+```ts
+import { runQueueWorker } from "@thingd/sdk";
+
+const controller = new AbortController();
+await runQueueWorker(db.queue("embed"), async (job) => {
+  await processJob(job.payload);
+}, { signal: controller.signal });
 ```
+
+Handler failures reject the job for retry. Queue errors and stale lease results
+stop the worker. Aborting stops polling after any current handler finishes.
+For the browser-compatible store, pass `{ store, name: "embed" }` as the
+first argument instead of a queue facade.
+
+Choose a lease duration long enough for the handler. The CLI's ID-only
+acknowledgement does not fence stale claims. Use the SDK, REST or MCP lease ID
+for workers that must safely settle a claim.
 
 ---
 
@@ -108,11 +130,14 @@ thingd queue ack embed <job-id> --extend-lease 60
 | `nack` | Mark job as failed. Increments attempt count. If attempts < max, requeues with optional delay. If attempts >= max, moves to dead-letter queue. |
 
 ```ts
-// Job succeeded
-await db.queue("embed").ack(job.id);
+// These are alternative outcomes for a claimed job with a lease ID.
+const queue = db.queue("embed");
+if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
+const completed = await queue.ack(job.id, job.leaseId);
+if (!completed.ok) throw new Error(completed.reason);
 
-// Job failed — retry after 10 seconds
-await db.queue("embed").nack(job.id, { delayMs: 10_000 });
+// On failure, use instead
+// await queue.nack(job.id, { leaseId: job.leaseId, delayMs: 10_000 });
 ```
 
 ### Retry behavior
@@ -134,13 +159,7 @@ dead-letter queue and requires manual intervention.
 Jobs that exceed `maxAttempts` land in the dead-letter queue. Inspect them:
 
 ```bash
-thingd queue dead embed
-```
-
-List dead jobs:
-
-```bash
-thingd queue dead-list embed
+thingd queues dead embed
 ```
 
 A dead-letter queue is a queue of last resort — you must review and decide
@@ -183,13 +202,13 @@ queue state in real time.
 
 | Command | Description |
 |---|---|
-| `thingd queue push <name> <payload>` | Push a job |
-| `thingd queue claim <name>` | Claim available jobs |
-| `thingd queue ack <name> <id>` | Complete a job |
-| `thingd queue nack <name> <id>` | Fail and retry a job |
-| `thingd queue list <name>` | List active jobs |
-| `thingd queue dead <name>` | List dead-letter jobs |
-| `thingd queues` | List all queues with counts |
+| `thingd queues push <name> --payload '<json>'` | Push a job |
+| `thingd queues claim <name> [--lease-ms <n>]` | Claim a job |
+| `thingd queues ack <name> <id>` | Complete a job without lease fencing |
+| `thingd queues nack <name> <id>` | Retry a job without lease fencing |
+| `thingd queues list <name>` | List active jobs |
+| `thingd queues dead <name>` | List dead-letter jobs |
+| `thingd queues list-all` | List all queues |
 
 ---
 

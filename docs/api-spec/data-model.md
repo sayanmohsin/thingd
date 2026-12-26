@@ -112,6 +112,7 @@ A durable unit of work in a named queue. Jobs flow through a lifecycle: ready â†
 | `availableAt` | string (ISO 8601) | auto | When the job becomes claimable |
 | `leasedAt` | string (ISO 8601) | auto | When the job was last claimed |
 | `leaseExpiresAt` | string (ISO 8601) | auto | When the current lease expires |
+| `leaseId` | string | auto | Identifier of the current claim for lease-safe acknowledgement |
 | `completedAt` | string (ISO 8601) | auto | When the job was completed |
 | `deadAt` | string (ISO 8601) | auto | When the job moved to dead-letter |
 | `lastError` | string | auto | Error message from last nack |
@@ -157,7 +158,9 @@ A durable unit of work in a named queue. Jobs flow through a lifecycle: ready â†
 **Semantics:**
 - At-least-once delivery â€” a job may be claimed more than once if the lease expires
 - Default lease duration: 30 seconds
-- Idempotency keys prevent duplicate pushes within a time window
+- Pass the claim's `leaseId` to reject expired or replaced claims. ID-only
+  acknowledgements remain supported and do not fence stale workers.
+- Idempotency keys prevent duplicate pushes while the existing job is retained
 - Delayed jobs become available after `delayMs` milliseconds
 
 ## QueueJobResult
@@ -442,7 +445,7 @@ Options for pushing a job.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `idempotencyKey` | string | â€” | Prevents duplicate pushes within a time window |
+| `idempotencyKey` | string | â€” | Returns the existing job with this ID in the same queue while it is retained |
 | `maxAttempts` | number | `3` | Maximum attempts before dead-letter |
 | `delayMs` | number | `0` | Delay before the job becomes claimable |
 

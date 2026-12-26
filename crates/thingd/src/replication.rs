@@ -67,7 +67,7 @@ impl ReplicationConfig {
         }
     }
 
-    fn allowed(&self, collection: &str) -> bool {
+    pub(crate) fn allowed(&self, collection: &str) -> bool {
         !collection.starts_with("__thingd")
             && (self.collections.is_empty()
                 || self.collections.iter().any(|allowed| allowed == collection))

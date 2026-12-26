@@ -36,10 +36,16 @@ thingd objects get <collection> <id>
 thingd objects put <collection> <id> --text <text>
 thingd objects put <collection> <id> --data '{"field":"value"}'
 thingd objects put-batch <collection> --file <path>
+thingd atomic-write --file <path>
 thingd objects delete <collection> <id>
 thingd objects delete-batch <collection> <id1> [id2] ...
 thingd objects list <collection> [--limit <n>] [--offset <n>] [--sort-by <field>] [--sort-dir <asc|desc>] [--filter <json>]
 ```
+
+The atomic-write file contains a JSON request with `writes`, `deletes` and/or
+`events`. Each object operation requires `expectedVersion`. See the
+[atomic write guide](./guides/atomic-writes.md) for a complete example and
+retry guidance.
 
 ### Events
 
@@ -61,6 +67,9 @@ thingd queues dead <queue>
 thingd queues stats <queue>
 thingd queues list-all
 ```
+
+The CLI's ID-only `ack` and `nack` do not fence stale claims. Use the
+[SDK, REST or MCP lease ID](./guides/queues.md) for lease-safe workers.
 
 ### Links
 

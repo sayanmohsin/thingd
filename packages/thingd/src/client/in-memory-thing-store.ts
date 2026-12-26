@@ -1,5 +1,8 @@
+import { prepareAtomicWrite } from "../atomic-write.js";
 import { createEventPage } from "../stores/event-page.js";
 import type {
+  AtomicWriteRequest,
+  AtomicWriteResult,
   EventPage,
   Link,
   LinkDirection,
@@ -35,6 +38,10 @@ function now(): string {
   return new Date().toISOString();
 }
 
+function objectKey(collection: string, id: string): string {
+  return JSON.stringify([collection, id]);
+}
+
 type Row = {
   collection: string;
   data: StoredMemoryObject;
@@ -52,8 +59,38 @@ export class InMemoryThingStore implements ThingStore {
   private jobs = new Map<string, JobRow[]>();
   private links = new Map<string, LinkRow>();
 
+  async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
+    const sequences = new Map<string, number>();
+    const result = prepareAtomicWrite(
+      request,
+      (collection, id) => this.objects.get(objectKey(collection, id))?.data,
+      (stream, key) =>
+        (this.events.get(stream) ?? []).some((event) => event.idempotencyKey === key),
+      (stream) => {
+        const next = (sequences.get(stream) ?? this.events.get(stream)?.length ?? 0) + 1;
+        sequences.set(stream, next);
+        return next;
+      }
+    );
+    for (const key of result.deleted) {
+      this.objects.delete(objectKey(key.collection, key.id));
+    }
+    for (const object of result.objects) {
+      this.objects.set(objectKey(object.collection, object.id), {
+        collection: object.collection,
+        data: object,
+      });
+    }
+    for (const event of result.events) {
+      const events = this.events.get(event.stream) ?? [];
+      events.push(event);
+      this.events.set(event.stream, events);
+    }
+    return result;
+  }
+
   async put(collection: string, object: MemoryObject): Promise<StoredMemoryObject> {
-    const key = `${collection}:${object.id}`;
+    const key = objectKey(collection, object.id);
     const existing = this.objects.get(key);
     const timestamp = now();
     const stored: StoredMemoryObject = {
@@ -69,7 +106,7 @@ export class InMemoryThingStore implements ThingStore {
   }
 
   async get<T = StoredMemoryObject>(collection: string, id: string): Promise<T | null> {
-    const row = this.objects.get(`${collection}:${id}`);
+    const row = this.objects.get(objectKey(collection, id));
     return row ? (row.data as T) : null;
   }
 
@@ -78,7 +115,7 @@ export class InMemoryThingStore implements ThingStore {
   }
 
   async delete(_collection: string, _id: string): Promise<ThingDeleteResult> {
-    const deleted = this.objects.delete(`${_collection}:${_id}`);
+    const deleted = this.objects.delete(objectKey(_collection, _id));
     return { deleted };
   }
 
@@ -130,6 +167,12 @@ export class InMemoryThingStore implements ThingStore {
 
   async appendEvent(stream: string, event: MemoryEvent): Promise<StoredMemoryEvent> {
     const streamEvents = this.events.get(stream) ?? [];
+    if (event.idempotencyKey) {
+      const existing = streamEvents.find((item) => item.idempotencyKey === event.idempotencyKey);
+      if (existing) {
+        return existing;
+      }
+    }
     const sequence = streamEvents.length + 1;
     const stored: StoredMemoryEvent = {
       ...event,
@@ -180,6 +223,13 @@ export class InMemoryThingStore implements ThingStore {
     payload: QueueJobPayload,
     options: QueueJobOptions = {}
   ): Promise<QueueJob> {
+    const queueJobs = this.jobs.get(queue) ?? [];
+    const existing = options.idempotencyKey
+      ? queueJobs.find((candidate) => candidate.id === options.idempotencyKey)
+      : undefined;
+    if (existing) {
+      return structuredClone(existing);
+    }
     const timestamp = now();
     const job: QueueJob = {
       id: options.idempotencyKey ?? uid(),
@@ -192,10 +242,9 @@ export class InMemoryThingStore implements ThingStore {
       availableAt: new Date(Date.now() + (options.delayMs ?? 0)).toISOString(),
       priority: options.priority ?? 0,
     };
-    const queueJobs = this.jobs.get(queue) ?? [];
     queueJobs.push(job);
     this.jobs.set(queue, queueJobs);
-    return job;
+    return structuredClone(job);
   }
 
   async claimJob(queue: string, options: QueueClaimOptions = {}): Promise<QueueJob | null> {
@@ -205,6 +254,18 @@ export class InMemoryThingStore implements ThingStore {
     }
 
     const now_ = new Date();
+    for (const job of queueJobs) {
+      if (
+        job.status === "leased" &&
+        job.leaseExpiresAt &&
+        job.leaseExpiresAt <= now_.toISOString()
+      ) {
+        job.status = "ready";
+        job.leasedAt = undefined;
+        job.leaseExpiresAt = undefined;
+        job.leaseId = undefined;
+      }
+    }
     const ready = queueJobs.filter(
       (c) => c.status === "ready" && c.availableAt <= now_.toISOString()
     );
@@ -219,7 +280,8 @@ export class InMemoryThingStore implements ThingStore {
     job.leaseExpiresAt = new Date(
       now_.getTime() + (options.leaseMs ?? DEFAULT_LEASE_MS)
     ).toISOString();
-    return job;
+    job.leaseId = uid();
+    return structuredClone(job);
   }
 
   async claimJobs(
@@ -236,6 +298,7 @@ export class InMemoryThingStore implements ThingStore {
         job.status = "ready";
         job.leasedAt = undefined;
         job.leaseExpiresAt = undefined;
+        job.leaseId = undefined;
       }
     }
     const ready = jobs
@@ -249,17 +312,24 @@ export class InMemoryThingStore implements ThingStore {
       job.leaseExpiresAt = new Date(
         now_.getTime() + (options.leaseMs ?? DEFAULT_LEASE_MS)
       ).toISOString();
+      job.leaseId = uid();
     }
-    return ready;
+    return structuredClone(ready);
   }
 
-  async ackJob(queue: string, jobId: string): Promise<QueueJobResult> {
+  async ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult> {
     const job = this.findJob(queue, jobId);
     if (!job) {
       return { ok: false, reason: "not_found" };
     }
     if (job.status !== "leased") {
       return { ok: false, reason: "not_leased" };
+    }
+    if (
+      leaseId !== undefined &&
+      (job.leaseId !== leaseId || !job.leaseExpiresAt || job.leaseExpiresAt <= now())
+    ) {
+      return { ok: false, reason: "lease_mismatch" };
     }
     job.status = "completed";
     job.completedAt = now();
@@ -295,8 +365,17 @@ export class InMemoryThingStore implements ThingStore {
     if (job.status !== "leased") {
       return { ok: false, reason: "not_leased" };
     }
+    if (
+      options.leaseId !== undefined &&
+      (job.leaseId !== options.leaseId || !job.leaseExpiresAt || job.leaseExpiresAt <= now())
+    ) {
+      return { ok: false, reason: "lease_mismatch" };
+    }
 
     job.lastError = options.error;
+    job.leaseId = undefined;
+    job.leasedAt = undefined;
+    job.leaseExpiresAt = undefined;
 
     if (job.attempts >= job.maxAttempts) {
       job.status = "dead";
@@ -399,8 +478,8 @@ export class InMemoryThingStore implements ThingStore {
 
   async countObjectsInCollection(collection: string): Promise<number> {
     let count = 0;
-    for (const [key] of this.objects) {
-      if (key.startsWith(`${collection}:`)) {
+    for (const row of this.objects.values()) {
+      if (row.collection === collection) {
         count++;
       }
     }

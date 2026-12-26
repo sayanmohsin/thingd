@@ -3660,83 +3660,36 @@ impl PersistentEngine {
 
 // ── ObjectStore ──────────────────────────────────────────────────────────────
 
-impl ObjectStore for PersistentEngine {
-    fn put_object(&mut self, mut object: MemoryObject) -> ThingdResult<MemoryObject> {
-        self.validate_unique_indexes(&object)?;
-        let key = self.make_object_key(&object.key.collection, &object.key.id);
-        let has_unique_indexes = self.index_definitions.iter().any(|index| index.unique);
-        let (previous, previous_version, previous_created_at) = if has_unique_indexes {
-            let previous = self.read_object_at_key(&key)?;
-            let metadata = previous.as_ref().map(|object| ObjectWriteMetadata {
-                version: object.version,
-                created_at: object.created_at.clone(),
-            });
-            (
-                previous,
-                metadata.as_ref().map(|metadata| metadata.version),
-                metadata.map(|metadata| metadata.created_at),
-            )
-        } else {
-            let metadata = self.read_object_write_metadata_at_key(&key)?;
-            (
-                None,
-                metadata.as_ref().map(|metadata| metadata.version),
-                metadata.map(|metadata| metadata.created_at),
-            )
-        };
-
-        let now = now_iso_string();
-        if object.created_at.is_empty() {
-            object.created_at.clone_from(&now);
-        }
-        object.updated_at = now;
-
-        if let Some(version) = previous_version {
-            object.version = version + 1;
-            if let Some(created_at) = previous_created_at {
-                object.created_at = created_at;
-            }
-        } else {
-            object.version = 1;
-        }
-
-        let data = self.serialize(&object)?;
-
-        // Atomic batch: object data + vector state
-        let mut batch = self.db.batch();
-        batch.insert_owned(&self.objects, key, data);
-        #[cfg(feature = "vectors")]
-        {
-            let vkey = self.make_vector_key(&object.key.collection, &object.key.id);
-            if let Some(ref vector) = object.vector {
-                let vdata =
-                    self.encode_vector_record(&object.key.collection, &object.key.id, vector)?;
-                batch.insert_owned(&self.vectors, vkey, vdata);
-            } else {
-                batch.remove_owned(&self.vectors, vkey);
-            }
-        }
-        batch
-            .commit()
-            .map_err(|e| ThingdError::Storage(e.to_string()))?;
-        self.invalidate_query_index_cache()?;
-
-        #[cfg(feature = "search")]
-        self.record_search_mutation_lazy(
-            || format!("object:{}/{}", object.key.collection, object.key.id),
-            SearchReplayMutation::UpsertObject,
-        );
-        #[cfg(feature = "search")]
-        self.index_object_for_search(&object);
-
-        self.update_unique_index_cache_for_object(&object, previous.as_ref())?;
-
-        Ok(object)
+impl PersistentEngine {
+    pub(crate) fn write_objects_and_events(
+        &mut self,
+        writes: Vec<crate::ConditionalObjectWrite>,
+        deletions: Vec<crate::ConditionalObjectDelete>,
+        events: Vec<MemoryEvent>,
+        replication: Option<&crate::ReplicationConfig>,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        crate::store::validate_atomic_write(&writes, &deletions, &events)?;
+        let (objects, versions): (Vec<_>, Vec<_>) = writes
+            .into_iter()
+            .map(|write| (write.object, write.expected_version))
+            .unzip();
+        self.write_batch(objects, Some(&versions), deletions, events, replication)
     }
 
-    fn put_objects_batch(&mut self, objects: Vec<MemoryObject>) -> ThingdResult<Vec<MemoryObject>> {
-        if objects.is_empty() {
-            return Ok(Vec::new());
+    fn write_batch(
+        &mut self,
+        objects: Vec<MemoryObject>,
+        expected_versions: Option<&[u64]>,
+        deletions: Vec<crate::ConditionalObjectDelete>,
+        mut events: Vec<MemoryEvent>,
+        replication: Option<&crate::ReplicationConfig>,
+    ) -> ThingdResult<crate::AtomicWriteResult> {
+        if objects.is_empty() && deletions.is_empty() && events.is_empty() {
+            return Ok(crate::AtomicWriteResult {
+                objects: Vec::new(),
+                deleted: Vec::new(),
+                events: Vec::new(),
+            });
         }
 
         let unique_indexes: Vec<&IndexDefinition> = self
@@ -3756,13 +3709,52 @@ impl ObjectStore for PersistentEngine {
         };
         let unique_cache_complete = self.unique_index_cache_complete;
 
+        let mut deleted_objects = Vec::with_capacity(deletions.len());
+        for delete in deletions {
+            let key = self.make_object_key(&delete.key.collection, &delete.key.id);
+            let current = self.read_object_at_key(&key)?;
+            if current.as_ref().map(|object| object.version) != Some(delete.expected_version) {
+                return Err(ThingdError::Conflict("delete version mismatch".into()));
+            }
+            let current = current.ok_or_else(|| ThingdError::Conflict("object missing".into()))?;
+            if has_unique_indexes && let Ok(body) = serde_json::from_str::<Value>(&current.body) {
+                for index in unique_indexes
+                    .iter()
+                    .filter(|index| index.collection == current.key.collection)
+                {
+                    if let Some(value) = body.get(&index.field).filter(|value| !value.is_null()) {
+                        let cache_key =
+                            Self::unique_cache_key(&index.collection, &index.field, value)?;
+                        if virtual_unique
+                            .get(&cache_key)
+                            .is_some_and(|owner| owner == &current.key)
+                        {
+                            virtual_unique.remove(&cache_key);
+                        }
+                    }
+                }
+            }
+            batch.remove_owned(&self.objects, key);
+            #[cfg(feature = "vectors")]
+            batch.remove_owned(
+                &self.vectors,
+                self.make_vector_key(&current.key.collection, &current.key.id),
+            );
+            deleted_objects.push(current);
+        }
+
         let keys: Vec<_> = objects
             .iter()
             .map(|object| self.make_object_key(&object.key.collection, &object.key.id))
             .collect();
         let previous_values = self.objects.get_many_shared(&keys)?;
         let mut inputs = Vec::with_capacity(objects.len());
-        for ((object, key), previous_value) in objects.into_iter().zip(keys).zip(previous_values) {
+        for (position, ((object, key), previous_value)) in objects
+            .into_iter()
+            .zip(keys)
+            .zip(previous_values)
+            .enumerate()
+        {
             let previous = previous_value
                 .map(|value| {
                     let started = std::time::Instant::now();
@@ -3773,6 +3765,16 @@ impl ObjectStore for PersistentEngine {
                     result
                 })
                 .transpose()?;
+            if let Some(expected_versions) = expected_versions {
+                let expected = expected_versions[position];
+                let actual = previous.as_ref().map_or(0, |object| object.version);
+                if expected != actual {
+                    return Err(ThingdError::Conflict(format!(
+                        "Version mismatch for {}/{}: expected {expected}, got {actual}",
+                        object.key.collection, object.key.id
+                    )));
+                }
+            }
 
             if has_unique_indexes
                 && let Some(previous) = previous.as_ref()
@@ -3863,10 +3865,106 @@ impl ObjectStore for PersistentEngine {
 
         drop(unique_indexes);
 
+        let user_event_count = events.len();
+        if let Some(config) = replication {
+            let objects: Vec<_> = prepared.iter().map(|(object, _)| object.clone()).collect();
+            let deleted: Vec<_> = deleted_objects
+                .iter()
+                .map(|object| object.key.clone())
+                .collect();
+            let changes =
+                crate::store::atomic_replication_events(config, &objects, &deleted, &events)?;
+            events.extend(changes);
+        }
+
+        // Stage event records and their stream metadata in the same storage batch.
+        let mut next_sequences = if events.is_empty() {
+            HashMap::new()
+        } else {
+            self.event_seq_counters.clone()
+        };
+        let mut next_idempotency = if events.is_empty() {
+            HashMap::new()
+        } else {
+            self.event_idempotency_keys.clone()
+        };
+        let mut stored_events = Vec::with_capacity(events.len());
+        let mut affected_streams = std::collections::BTreeSet::new();
+        for mut event in events {
+            if !event.idempotency_key.is_empty() {
+                let key = (event.stream.clone(), event.idempotency_key.clone());
+                if next_idempotency.contains_key(&key) {
+                    return Err(ThingdError::Conflict(
+                        "event idempotency key already exists".into(),
+                    ));
+                }
+            }
+            event.sequence = advance_event_sequence(&mut next_sequences, &event.stream);
+            if !event.idempotency_key.is_empty() {
+                next_idempotency.insert(
+                    (event.stream.clone(), event.idempotency_key.clone()),
+                    event.sequence,
+                );
+            }
+            if event.created_at.is_empty() {
+                event.created_at = now_iso_string();
+            }
+            let key = self.make_event_key(&event.stream, event.sequence);
+            batch.insert_owned(&self.events, key, self.serialize(&event)?);
+            affected_streams.insert(event.stream.clone());
+            stored_events.push(event);
+        }
+        if !self.is_in_memory() {
+            for stream in &affected_streams {
+                let idempotency_keys = next_idempotency
+                    .iter()
+                    .filter_map(|((stored_stream, key), sequence)| {
+                        (stored_stream == stream).then_some((key.clone(), *sequence))
+                    })
+                    .collect();
+                let metadata = EventMetadata {
+                    stream: stream.clone(),
+                    max_sequence: next_sequences.get(stream).copied().unwrap_or(0),
+                    idempotency_keys,
+                };
+                let raw = serde_json::to_vec(&metadata)
+                    .map_err(|error| ThingdError::Storage(error.to_string()))?;
+                let encoded = self.codec.encode_value("event_metadata", &raw)?;
+                let key = self
+                    .codec
+                    .encode_key("event_metadata.stream", stream.as_bytes());
+                batch.insert_owned(&self.event_meta, key, encoded);
+            }
+        }
+
         batch
             .commit()
             .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        if !stored_events.is_empty() {
+            self.event_seq_counters = next_sequences;
+            self.event_idempotency_keys = next_idempotency;
+        }
+        #[cfg(feature = "search")]
+        for event in &stored_events {
+            self.record_search_mutation_lazy(
+                || format!("event:{}/{}", event.stream, event.sequence),
+                SearchReplayMutation::UpsertEvent,
+            );
+            self.index_event_for_search(event);
+        }
         self.invalidate_query_index_cache()?;
+
+        for object in &deleted_objects {
+            self.remove_unique_index_cache_for_object(object)?;
+            #[cfg(feature = "search")]
+            {
+                self.record_search_mutation_lazy(
+                    || format!("object:{}/{}", object.key.collection, object.key.id),
+                    SearchReplayMutation::DeleteObject,
+                );
+                self.enqueue_delete_object_for_search(&object.key.collection, &object.key.id);
+            }
+        }
 
         for (object, previous) in &prepared {
             #[cfg(feature = "search")]
@@ -3880,7 +3978,95 @@ impl ObjectStore for PersistentEngine {
             self.update_unique_index_cache_for_object(object, previous.as_ref())?;
         }
 
-        Ok(prepared.into_iter().map(|(object, _)| object).collect())
+        Ok(crate::AtomicWriteResult {
+            objects: prepared.into_iter().map(|(object, _)| object).collect(),
+            deleted: deleted_objects
+                .into_iter()
+                .map(|object| object.key)
+                .collect(),
+            events: stored_events.into_iter().take(user_event_count).collect(),
+        })
+    }
+}
+
+impl ObjectStore for PersistentEngine {
+    fn put_object(&mut self, mut object: MemoryObject) -> ThingdResult<MemoryObject> {
+        self.validate_unique_indexes(&object)?;
+        let key = self.make_object_key(&object.key.collection, &object.key.id);
+        let has_unique_indexes = self.index_definitions.iter().any(|index| index.unique);
+        let (previous, previous_version, previous_created_at) = if has_unique_indexes {
+            let previous = self.read_object_at_key(&key)?;
+            let metadata = previous.as_ref().map(|object| ObjectWriteMetadata {
+                version: object.version,
+                created_at: object.created_at.clone(),
+            });
+            (
+                previous,
+                metadata.as_ref().map(|metadata| metadata.version),
+                metadata.map(|metadata| metadata.created_at),
+            )
+        } else {
+            let metadata = self.read_object_write_metadata_at_key(&key)?;
+            (
+                None,
+                metadata.as_ref().map(|metadata| metadata.version),
+                metadata.map(|metadata| metadata.created_at),
+            )
+        };
+
+        let now = now_iso_string();
+        if object.created_at.is_empty() {
+            object.created_at.clone_from(&now);
+        }
+        object.updated_at = now;
+
+        if let Some(version) = previous_version {
+            object.version = version + 1;
+            if let Some(created_at) = previous_created_at {
+                object.created_at = created_at;
+            }
+        } else {
+            object.version = 1;
+        }
+
+        let data = self.serialize(&object)?;
+
+        // Atomic batch: object data + vector state
+        let mut batch = self.db.batch();
+        batch.insert_owned(&self.objects, key, data);
+        #[cfg(feature = "vectors")]
+        {
+            let vkey = self.make_vector_key(&object.key.collection, &object.key.id);
+            if let Some(ref vector) = object.vector {
+                let vdata =
+                    self.encode_vector_record(&object.key.collection, &object.key.id, vector)?;
+                batch.insert_owned(&self.vectors, vkey, vdata);
+            } else {
+                batch.remove_owned(&self.vectors, vkey);
+            }
+        }
+        batch
+            .commit()
+            .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        self.invalidate_query_index_cache()?;
+
+        #[cfg(feature = "search")]
+        self.record_search_mutation_lazy(
+            || format!("object:{}/{}", object.key.collection, object.key.id),
+            SearchReplayMutation::UpsertObject,
+        );
+        #[cfg(feature = "search")]
+        self.index_object_for_search(&object);
+
+        self.update_unique_index_cache_for_object(&object, previous.as_ref())?;
+
+        Ok(object)
+    }
+
+    fn put_objects_batch(&mut self, objects: Vec<MemoryObject>) -> ThingdResult<Vec<MemoryObject>> {
+        Ok(self
+            .write_batch(objects, None, Vec::new(), Vec::new(), None)?
+            .objects)
     }
 
     fn put_object_with_options(
@@ -5208,6 +5394,7 @@ impl PersistentEngine {
                 job.leased_at_ms = Some(now);
                 let lease_duration_ms = i64::try_from(options.lease_ms).unwrap_or(i64::MAX);
                 job.lease_expires_at_ms = Some(now.saturating_add(lease_duration_ms));
+                job.lease_id = Some(uuid::Uuid::new_v4().to_string());
                 if acknowledge_immediately {
                     job.status = QueueJobStatus::Completed;
                     job.completed_at_ms = Some(now);
@@ -5239,6 +5426,7 @@ impl PersistentEngine {
                 job.status = QueueJobStatus::Ready;
                 job.leased_at_ms = None;
                 job.lease_expires_at_ms = None;
+                job.lease_id = None;
                 let encode_started = Instant::now();
                 let data = self.serialize(&job)?;
                 self.queue_diagnostics.serialization_duration_ns = self
@@ -5286,11 +5474,56 @@ impl PersistentEngine {
 }
 
 impl QueueStore for PersistentEngine {
+    fn ack_job_with_lease(
+        &mut self,
+        queue: &str,
+        id: &str,
+        lease_id: &str,
+    ) -> ThingdResult<Option<QueueJob>> {
+        self.check_queue_lease(queue, id, lease_id)?;
+        self.ack_job(queue, id)
+    }
+
+    fn nack_job_with_lease(
+        &mut self,
+        queue: &str,
+        id: &str,
+        lease_id: &str,
+        options: QueueNackOptions,
+    ) -> ThingdResult<Option<QueueJob>> {
+        self.check_queue_lease(queue, id, lease_id)?;
+        self.nack_job_with_options(queue, id, options)
+    }
+
+    fn check_queue_lease(&self, queue: &str, id: &str, lease_id: &str) -> ThingdResult<()> {
+        let key = self.make_queue_key(queue, id);
+        let job = value_to_vec(self.queue_jobs.get(&key)?)
+            .map(|data| self.deserialize::<QueueJob>(&data))
+            .transpose()?;
+        let valid = job.as_ref().is_some_and(|job| {
+            job.status == QueueJobStatus::Leased
+                && job.lease_id.as_deref() == Some(lease_id)
+                && job
+                    .lease_expires_at_ms
+                    .is_some_and(|expiry| expiry > unix_timestamp_millis())
+        });
+        if valid {
+            Ok(())
+        } else {
+            Err(ThingdError::Conflict(
+                "queue lease is no longer active".to_string(),
+            ))
+        }
+    }
+
     fn push_job(&mut self, mut job: QueueJob) -> ThingdResult<QueueJob> {
         if job.created_at.is_empty() {
             job.created_at = now_iso_string();
         }
         let key = self.make_queue_key(&job.queue, &job.id);
+        if let Some(existing) = value_to_vec(self.queue_jobs.get(&key)?) {
+            return self.deserialize(&existing);
+        }
         let data = self.serialize(&job)?;
         let ready_entry = if job.status == QueueJobStatus::Ready {
             Some((
@@ -5327,6 +5560,7 @@ impl QueueStore for PersistentEngine {
     fn push_jobs_batch(&mut self, jobs: Vec<QueueJob>) -> ThingdResult<Vec<QueueJob>> {
         let mut results = Vec::with_capacity(jobs.len());
         let mut ready_keys = Vec::new();
+        let mut inserted: HashMap<Vec<u8>, QueueJob> = HashMap::new();
         let mut batch = self.db.batch_with_capacity(jobs.len().saturating_mul(2));
         for job in jobs {
             let mut job = job;
@@ -5334,7 +5568,16 @@ impl QueueStore for PersistentEngine {
                 job.created_at = now_iso_string();
             }
             let key = self.make_queue_key(&job.queue, &job.id);
+            if let Some(existing) = inserted.get(&key) {
+                results.push(existing.clone());
+                continue;
+            }
+            if let Some(existing) = value_to_vec(self.queue_jobs.get(&key)?) {
+                results.push(self.deserialize(&existing)?);
+                continue;
+            }
             let data = self.serialize(&job)?;
+            inserted.insert(key.clone(), job.clone());
             batch.insert_owned(&self.queue_jobs, key, data);
             if job.status == QueueJobStatus::Ready {
                 let rkey = self.make_ready_key(&job.queue, job.priority, &job.created_at, &job.id);
@@ -5355,7 +5598,7 @@ impl QueueStore for PersistentEngine {
         self.queue_diagnostics.transition_operations = self
             .queue_diagnostics
             .transition_operations
-            .saturating_add(results.len() as u64 * 2);
+            .saturating_add(inserted.len() as u64 * 2);
         Ok(results)
     }
 
@@ -5453,6 +5696,7 @@ impl QueueStore for PersistentEngine {
                     job.status = QueueJobStatus::Ready;
                     job.leased_at_ms = None;
                     job.lease_expires_at_ms = None;
+                    job.lease_id = None;
                     let encode_started = Instant::now();
                     let data = self.serialize(&job)?;
                     self.queue_diagnostics.serialization_duration_ns = self
@@ -5574,6 +5818,7 @@ impl QueueStore for PersistentEngine {
                     job.status = QueueJobStatus::Ready;
                     job.leased_at_ms = None;
                     job.lease_expires_at_ms = None;
+                    job.lease_id = None;
                 }
 
                 // Skip (and remove) stale entries for completed or dead jobs
@@ -5609,6 +5854,7 @@ impl QueueStore for PersistentEngine {
                 job.leased_at_ms = Some(now);
                 let lease_duration_ms = i64::try_from(options.lease_ms).unwrap_or(i64::MAX);
                 job.lease_expires_at_ms = Some(now.saturating_add(lease_duration_ms));
+                job.lease_id = Some(uuid::Uuid::new_v4().to_string());
                 if acknowledge_immediately {
                     job.status = QueueJobStatus::Completed;
                     job.completed_at_ms = Some(now);
@@ -5865,6 +6111,7 @@ impl QueueStore for PersistentEngine {
                     job.last_error = options.error;
                     job.leased_at_ms = None;
                     job.lease_expires_at_ms = None;
+                    job.lease_id = None;
 
                     let is_dead = job.attempts >= job.max_attempts;
                     if is_dead {
@@ -9271,6 +9518,122 @@ mod tests {
 
     // ── QueueStore ────────────────────────────────────────────────────────
 
+    fn verify_duplicate_push_preserves_job(mut engine: PersistentEngine) {
+        let original = QueueJob::new("orders", "same", "original", 3);
+        engine.push_job(original.clone()).unwrap();
+        let duplicate = QueueJob::new("orders", "same", "replacement", 1);
+        assert_eq!(
+            engine.push_job(duplicate.clone()).unwrap().body,
+            original.body
+        );
+        let claimed = engine.claim_job("orders").unwrap().unwrap();
+        assert_eq!(
+            engine.push_job(duplicate.clone()).unwrap().status,
+            QueueJobStatus::Leased
+        );
+        assert_eq!(
+            engine
+                .ack_job("orders", &claimed.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            QueueJobStatus::Completed
+        );
+        assert_eq!(
+            engine.push_job(duplicate.clone()).unwrap().status,
+            QueueJobStatus::Completed
+        );
+        let results = engine
+            .push_jobs_batch(vec![
+                duplicate,
+                QueueJob::new("orders", "new", "first", 3),
+                QueueJob::new("orders", "new", "second", 3),
+            ])
+            .unwrap();
+        assert_eq!(results[0].status, QueueJobStatus::Completed);
+        assert_eq!(results[1].body, results[2].body);
+        assert_eq!(engine.claim_job("orders").unwrap().unwrap().id, "new");
+        assert!(engine.claim_job("orders").unwrap().is_none());
+    }
+
+    #[test]
+    fn persistent_duplicate_push_preserves_existing_job() {
+        let (engine, _dir) = setup();
+        verify_duplicate_push_preserves_job(engine);
+    }
+
+    #[test]
+    fn thingdb_duplicate_push_preserves_existing_job() {
+        let (engine, _dir) = setup_thingdb();
+        verify_duplicate_push_preserves_job(engine);
+    }
+
+    #[test]
+    fn persistent_duplicate_push_stays_idempotent_after_reopen() {
+        let (mut engine, dir) = setup();
+        engine
+            .push_job(QueueJob::new("orders", "key", "original", 1))
+            .unwrap();
+        engine.claim_job("orders").unwrap().unwrap();
+        engine.nack_job("orders", "key").unwrap().unwrap();
+        drop(engine);
+        let mut engine = PersistentEngine::open(dir.path()).unwrap();
+        let repeated = engine
+            .push_job(QueueJob::new("orders", "key", "replacement", 3))
+            .unwrap();
+        assert_eq!(repeated.status, QueueJobStatus::Dead);
+        assert_eq!(repeated.body, "original");
+        assert!(engine.claim_job("orders").unwrap().is_none());
+        let other = engine
+            .push_job(QueueJob::new("other", "key", "independent", 3))
+            .unwrap();
+        assert_eq!(other.body, "independent");
+    }
+
+    fn verify_lease_fencing(mut engine: PersistentEngine) {
+        engine
+            .push_job(QueueJob::new("work", "job", "payload", 3))
+            .unwrap();
+        let expired = engine
+            .claim_job_with_options("work", QueueClaimOptions::new(0))
+            .unwrap()
+            .unwrap();
+        let current = engine.claim_job("work").unwrap().unwrap();
+        let old_lease = expired.lease_id.unwrap();
+        let new_lease = current.lease_id.unwrap();
+        assert_ne!(old_lease, new_lease);
+        assert!(
+            engine
+                .ack_job_with_lease("work", "job", &old_lease)
+                .is_err()
+        );
+        assert!(
+            engine
+                .nack_job_with_lease("work", "job", &old_lease, QueueNackOptions::default())
+                .is_err()
+        );
+        assert_eq!(
+            engine
+                .ack_job_with_lease("work", "job", &new_lease)
+                .unwrap()
+                .unwrap()
+                .status,
+            QueueJobStatus::Completed
+        );
+    }
+
+    #[test]
+    fn persistent_rejects_stale_lease() {
+        let (engine, _dir) = setup();
+        verify_lease_fencing(engine);
+    }
+
+    #[test]
+    fn thingdb_rejects_stale_lease() {
+        let (engine, _dir) = setup_thingdb();
+        verify_lease_fencing(engine);
+    }
+
     #[test]
     fn persistent_claims_and_acks_queue_jobs() {
         let (mut engine, _dir) = setup();
@@ -11346,8 +11709,64 @@ mod tests {
     }
 
     #[test]
+    fn atomic_write_survives_reopen_on_durable_backends() {
+        use crate::ThingStore;
+        use serde_json::json;
+
+        for backend in [PersistentBackend::RocksDb, PersistentBackend::ThingDb] {
+            let directory = tempfile::tempdir().unwrap();
+            let options = PersistentOpenOptions {
+                backend,
+                ..PersistentOpenOptions::default()
+            };
+            let request: crate::AtomicWriteRequest = serde_json::from_value(json!({
+                "writes": [{"collection":"orders","id":"one","body":{"total":42},"expectedVersion":0}],
+                "events": [{"stream":"orders","type":"created","body":{"id":"one"},"idempotencyKey":"one"}]
+            })).unwrap();
+            {
+                let mut engine =
+                    PersistentEngine::open_with_options(directory.path(), options.clone()).unwrap();
+                engine
+                    .execute_atomic_write_with_replication(
+                        request.clone(),
+                        Some(&crate::ReplicationConfig::source("test")),
+                    )
+                    .unwrap();
+            }
+            let mut engine =
+                PersistentEngine::open_with_options(directory.path(), options).unwrap();
+            assert_eq!(
+                engine.get_object("orders", "one").unwrap().unwrap().version,
+                1
+            );
+            assert_eq!(
+                engine
+                    .list_events(Some("orders"), crate::ListEventsOptions::default())
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                engine
+                    .list_events(
+                        Some(crate::REPLICATION_STREAM),
+                        crate::ListEventsOptions::default()
+                    )
+                    .unwrap()
+                    .len(),
+                2
+            );
+            assert!(matches!(
+                engine.execute_atomic_write(request),
+                Err(ThingdError::Conflict(_))
+            ));
+        }
+    }
+
+    #[test]
     fn thingdb_backend_runs_shared_contracts() {
         let (mut engine, _dir) = setup_thingdb();
+        crate::contract_tests::test_contract_atomic_write(&mut engine);
         crate::contract_tests::test_contract_object_lifecycle(&mut engine);
         crate::contract_tests::test_contract_object_create_only_cas(&mut engine);
         crate::contract_tests::test_contract_object_batches_and_ordering(&mut engine);
@@ -11369,6 +11788,7 @@ mod tests {
     #[test]
     fn contract_object_lifecycle() {
         let (mut engine, _dir) = setup_persistent();
+        crate::contract_tests::test_contract_atomic_write(&mut engine);
         crate::contract_tests::test_contract_object_lifecycle(&mut engine);
         crate::contract_tests::test_contract_object_create_only_cas(&mut engine);
         crate::contract_tests::test_contract_object_batches_and_ordering(&mut engine);
@@ -11423,6 +11843,7 @@ mod tests {
     #[test]
     fn thingdb_memory_runs_shared_contracts_without_filesystem_state() {
         let mut engine = setup_thingdb_memory();
+        crate::contract_tests::test_contract_atomic_write(&mut engine);
         assert!(engine.is_in_memory());
         assert_eq!(engine.journal_bytes(), 0);
         assert_eq!(engine.journal_count(), 0);

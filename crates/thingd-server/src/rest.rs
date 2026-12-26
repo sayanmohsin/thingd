@@ -191,6 +191,25 @@ fn ok<T: serde::Serialize>(data: T) -> Result<Json<Value>, AppError> {
     Ok(Json(json!({ "data": data })))
 }
 
+pub(crate) async fn atomic_write(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<thingd::AtomicWriteRequest>,
+) -> Result<Json<Value>, AppError> {
+    ensure_source_writable(&state, &headers)?;
+    let config = thingd::ReplicationConfig {
+        source_id: state.sync_config.source_id.clone(),
+        role: thingd::ReplicationRole::Source,
+        collections: state.sync_config.collections.clone(),
+    };
+    let engine = get_engine(&state, &headers)?;
+    let mut guard = engine.lock();
+    let result = guard
+        .execute_atomic_write_with_replication(request, Some(&config))
+        .map_err(AppError::from)?;
+    ok(result)
+}
+
 // ─── Health ─────────────────────────────────────────────────────
 
 pub(crate) async fn health() -> Json<Value> {
@@ -733,7 +752,9 @@ pub(crate) async fn put_batch(
             };
             MemoryObject::new(
                 collection.to_string(),
-                v["id"].as_str().unwrap_or(&format!("b{i}")),
+                v["id"]
+                    .as_str()
+                    .map_or_else(|| format!("b{i}"), str::to_owned),
                 stored_body,
             )
         })
@@ -947,7 +968,7 @@ pub(crate) async fn list_events(
         .list_events(stream, opts)
         .map_err(|e| AppError::internal(e.to_string()))?;
     drop(g);
-    let items: Vec<Value> = events.iter().map(|r| json!({ "id": r.sequence.to_string(), "stream": r.stream, "type": r.event_type, "sequence": r.sequence, "createdAt": r.created_at })).collect();
+    let items: Vec<Value> = events.iter().map(stored_event_json).collect();
     ok(items)
 }
 
@@ -1733,12 +1754,22 @@ pub(crate) async fn ack_job(
     let job_id = body["jobId"]
         .as_str()
         .ok_or_else(|| AppError::bad_request("Missing jobId"))?;
+    let lease_id = match body.get("leaseId") {
+        None => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(_) => return Err(AppError::bad_request("Invalid leaseId")),
+    };
     let e = get_engine(&state, &headers)?;
     let mut g = e.lock();
-    match g
-        .ack_job(&queue, job_id)
-        .map_err(|e| AppError::internal(e.to_string()))?
-    {
+    let result = if let Some(lease_id) = lease_id {
+        g.ack_job_with_lease(&queue, job_id, lease_id)
+    } else {
+        g.ack_job(&queue, job_id)
+    };
+    match result.map_err(|error| match error {
+        ThingdError::Conflict(message) => AppError::conflict(message),
+        error => AppError::internal(error.to_string()),
+    })? {
         Some(job) => ok(job),
         None => Err(AppError::bad_request("Ack failed")),
     }
@@ -1792,6 +1823,11 @@ pub(crate) async fn nack_job(
     let job_id = body["jobId"]
         .as_str()
         .ok_or_else(|| AppError::bad_request("Missing jobId"))?;
+    let lease_id = match body.get("leaseId") {
+        None => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+        Some(_) => return Err(AppError::bad_request("Invalid leaseId")),
+    };
     let opts = QueueNackOptions {
         delay_ms: body
             .get("delayMs")
@@ -1805,10 +1841,15 @@ pub(crate) async fn nack_job(
     };
     let e = get_engine(&state, &headers)?;
     let mut g = e.lock();
-    match g
-        .nack_job_with_options(&queue, job_id, opts)
-        .map_err(|e| AppError::internal(e.to_string()))?
-    {
+    let result = if let Some(lease_id) = lease_id {
+        g.nack_job_with_lease(&queue, job_id, lease_id, opts)
+    } else {
+        g.nack_job_with_options(&queue, job_id, opts)
+    };
+    match result.map_err(|error| match error {
+        ThingdError::Conflict(message) => AppError::conflict(message),
+        error => AppError::internal(error.to_string()),
+    })? {
         Some(job) => ok(job),
         None => Err(AppError::bad_request("Nack failed")),
     }
