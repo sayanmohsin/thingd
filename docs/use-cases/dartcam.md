@@ -57,6 +57,7 @@ The worker claims jobs, runs OCR, and stores the result.
 ```typescript
 const job = await db.queue("ocr").claim({ leaseMs: 30_000 });
 if (job) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   try {
     const text = await runTesseractOcr(job.payload.imagePath);
     await db.put("screenshots", {
@@ -65,13 +66,17 @@ if (job) {
       capturedAt: job.payload.capturedAt,
       ocrCompletedAt: Date.now(),
     });
-    await db.queue("ocr").ack(job.id);
   } catch (err) {
-    await db.queue("ocr").nack(job.id, {
+    const rejected = await db.queue("ocr").nack(job.id, {
+      leaseId: job.leaseId,
       delayMs: 5_000,
-      error: err.message,
+      error: err instanceof Error ? err.message : String(err),
     });
+    if (!rejected.ok) throw new Error(rejected.reason);
+    throw err;
   }
+  const completed = await db.queue("ocr").ack(job.id, job.leaseId);
+  if (!completed.ok) throw new Error(completed.reason);
 }
 ```
 

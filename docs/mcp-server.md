@@ -63,6 +63,7 @@ with JSON schemas, input/output types, and return formats.
 
 - **Search & Objects** (8): `thing_search`, `thing_get`, `thing_put`, `thing_delete`, `thing_objects_list`, `thing_objects_put_batch`, `thing_objects_delete_batch`, `thing_objects_get_batch`
 - **Events** (3): `thing_events_append`, `thing_events_list`, `thing_events_page`
+- **Atomic writes** (1): `thing_atomic_write` commits conditional object changes and events together.
 - **Queues** (8): `thing_queue_push`, `thing_queue_claim`, `thing_queue_claim_batch`, `thing_queue_ack`, `thing_queue_ack_batch`, `thing_queue_nack`, `thing_queue_list`, `thing_queue_dead`
 - **Links** (5): `thing_link_create`, `thing_link_delete`, `thing_link_get`, `thing_link_neighbors`, `thing_link_count`
 - **Vector Search** (1): `thing_vector_search`

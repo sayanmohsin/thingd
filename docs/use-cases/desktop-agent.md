@@ -95,9 +95,11 @@ arrives, the job becomes available and a reminder tool fires.
 async function processReminders() {
   const job = await db.queue("reminders").claim({ leaseMs: 10_000 });
   if (job) {
+    if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
     // Notify the user (desktop notification, webhook, etc.)
     await notify(`Reminder: ${job.payload.title}`);
-    await db.queue("reminders").ack(job.id);
+    const completed = await db.queue("reminders").ack(job.id, job.leaseId);
+    if (!completed.ok) throw new Error(completed.reason);
   }
 }
 ```

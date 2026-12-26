@@ -82,6 +82,16 @@ import { openMemoryThingD, InMemoryThingStore } from "@thingd/sdk/memory";
 import type { ThingDConnection } from "@thingd/sdk/types";
 ```
 
+## Atomic writes and listeners
+
+Use `db.atomicWrite` to commit conditional object changes and events together.
+Include a create-only receipt when a lost response could make a retry ambiguous.
+`listenEvents` follows a stream using caller-managed checkpoints, and
+`runQueueWorker` settles jobs with their lease IDs. See the
+[atomic write guide](https://engine.thingd.cloud/guides/atomic-writes) and
+[queue guide](https://engine.thingd.cloud/guides/queues) for examples and recovery
+semantics.
+
 ## Newest-first event paging
 
 Use `events.listPage` to read a bounded newest-first page and continue with its

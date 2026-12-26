@@ -460,15 +460,20 @@ const job = await queue.claim({
 });
 
 if (job) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   try {
     await embedDocument(job.payload.object);
-    await queue.ack(job.id);
   } catch (error) {
-    await queue.nack(job.id, {
+    const rejected = await queue.nack(job.id, {
+      leaseId: job.leaseId,
       delayMs: 5_000,
       error: error instanceof Error ? error.message : String(error),
     });
+    if (!rejected.ok) throw new Error(rejected.reason);
+    throw error;
   }
+  const completed = await queue.ack(job.id, job.leaseId);
+  if (!completed.ok) throw new Error(completed.reason);
 }
 
 const deadLetters = await queue.dead();

@@ -26,13 +26,16 @@ Yes, and the last write wins. There is no distributed lock per object. For singl
 
 ### What does "atomic write" mean in thingd?
 
-Each SDK operation (`put`, `delete`, `appendEvent`, `queue.push`, `queue.ack`, `queue.nack`) is atomic within a single transaction. Object updates durably commit to primary storage before the asynchronous derived search update is queued.
-
-Cross-collection atomicity (e.g., put an object and append an event in one atomic operation) is not supported — they are separate SDK calls.
+Individual SDK calls are atomic within their storage operation. Use
+`db.atomicWrite` to commit conditional object writes, deletions and events
+together. Derived search updates may be asynchronous. See the
+[atomic write guide](./guides/atomic-writes.md).
 
 ### Are events and objects transactional together?
 
-No. An object write and an event append are separate operations. If you need both, you must handle partial failure in application code.
+Yes. Pass both to `db.atomicWrite` in one request. Separate `put` and event
+append calls can still partially succeed. Include a create-only receipt to
+resolve an unknown outcome after a lost response.
 
 ## Storage engine and durability
 

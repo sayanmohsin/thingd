@@ -263,6 +263,7 @@ export type QueueJob = {
   availableAt: string;
   leasedAt?: string;
   leaseExpiresAt?: string;
+  leaseId?: string;
   completedAt?: string;
   deadAt?: string;
   lastError?: string;
@@ -281,16 +282,18 @@ export type QueueClaimOptions = {
 export type QueueNackOptions = {
   delayMs?: number;
   error?: string;
+  leaseId?: string;
 };
 
 export type QueueJobResult =
-  { ok: true; job: QueueJob } | { ok: false; reason: "not_found" | "not_leased" | "terminal" };
+  | { ok: true; job: QueueJob }
+  | { ok: false; reason: "not_found" | "not_leased" | "terminal" | "lease_mismatch" };
 
 export type MemoryQueue = {
   push(payload: QueueJobPayload, options?: QueueJobOptions): Promise<QueueJob>;
   claim(options?: QueueClaimOptions): Promise<QueueJob | null>;
   claimMany(limit: number, options?: QueueClaimOptions): Promise<QueueJob[]>;
-  ack(jobId: string): Promise<QueueJobResult>;
+  ack(jobId: string, leaseId?: string): Promise<QueueJobResult>;
   ackMany(jobIds: string[]): Promise<QueueJob[]>;
   nack(jobId: string, options?: QueueNackOptions): Promise<QueueJobResult>;
   list(): Promise<QueueJob[]>;

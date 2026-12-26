@@ -57,6 +57,33 @@ function trimTrailingSlashes(s: string): string {
   return s.slice(0, end);
 }
 
+// The Rust sidecar returns serialized queue bodies and millisecond timestamps.
+function normalizeQueueJob(
+  value: QueueJob & {
+    body?: string;
+    availableAtMs?: number;
+    leasedAtMs?: number;
+    leaseExpiresAtMs?: number;
+    completedAtMs?: number;
+    deadAtMs?: number;
+  }
+): QueueJob {
+  if (typeof value.body !== "string") {
+    return value;
+  }
+  const iso = (timestamp: number | null | undefined) =>
+    timestamp == null ? undefined : new Date(timestamp).toISOString();
+  return {
+    ...value,
+    payload: JSON.parse(value.body) as QueueJobPayload,
+    availableAt: iso(value.availableAtMs) ?? value.availableAt,
+    leasedAt: iso(value.leasedAtMs),
+    leaseExpiresAt: iso(value.leaseExpiresAtMs),
+    completedAt: iso(value.completedAtMs),
+    deadAt: iso(value.deadAtMs),
+  };
+}
+
 /**
  * Zero-dependency HTTP client for thingd REST API.
  *
@@ -303,14 +330,21 @@ export class ThingdClient {
     payload: QueueJobPayload,
     options: QueueJobOptions = {}
   ): Promise<QueueJob> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/push`, {
-      payload,
-      ...options,
-    });
+    return normalizeQueueJob(
+      await this.request<QueueJob>("POST", `/queues/${encodeURIComponent(queue)}/push`, {
+        payload,
+        ...options,
+      })
+    );
   }
 
   async claimJob(queue: string, options: QueueClaimOptions = {}): Promise<QueueJob | null> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/claim`, options);
+    const job = await this.request<QueueJob | null>(
+      "POST",
+      `/queues/${encodeURIComponent(queue)}/claim`,
+      options
+    );
+    return job ? normalizeQueueJob(job) : null;
   }
 
   async claimJobs(
@@ -321,25 +355,44 @@ export class ThingdClient {
     if (!Number.isSafeInteger(limit) || limit < 0 || limit > 1_000) {
       throw new Error("Queue batch limit must be an integer between 0 and 1000");
     }
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/claim-batch`, {
-      ...options,
-      limit,
-    });
+    const jobs = await this.request<QueueJob[]>(
+      "POST",
+      `/queues/${encodeURIComponent(queue)}/claim-batch`,
+      {
+        ...options,
+        limit,
+      }
+    );
+    return jobs.map(normalizeQueueJob);
   }
 
-  async ackJob(queue: string, jobId: string): Promise<QueueJobResult> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/ack`, {
-      jobId,
-    });
+  async ackJob(queue: string, jobId: string, leaseId?: string): Promise<QueueJobResult> {
+    try {
+      const job = await this.request<QueueJob>("POST", `/queues/${encodeURIComponent(queue)}/ack`, {
+        jobId,
+        leaseId,
+      });
+      return { ok: true, job: normalizeQueueJob(job) };
+    } catch (error) {
+      if (leaseId !== undefined && error instanceof HttpResponseError && error.status === 409) {
+        return { ok: false, reason: "lease_mismatch" };
+      }
+      throw error;
+    }
   }
 
   async ackJobs(queue: string, jobIds: string[]): Promise<QueueJob[]> {
     if (jobIds.length > 1_000 || new Set(jobIds).size !== jobIds.length) {
       throw new Error("Queue batch ack requires at most 1000 unique job IDs");
     }
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/ack-batch`, {
-      jobIds,
-    });
+    const jobs = await this.request<QueueJob[]>(
+      "POST",
+      `/queues/${encodeURIComponent(queue)}/ack-batch`,
+      {
+        jobIds,
+      }
+    );
+    return jobs.map(normalizeQueueJob);
   }
 
   async nackJob(
@@ -347,18 +400,38 @@ export class ThingdClient {
     jobId: string,
     nackOptions: QueueNackOptions = {}
   ): Promise<QueueJobResult> {
-    return this.request("POST", `/queues/${encodeURIComponent(queue)}/nack`, {
-      jobId,
-      ...nackOptions,
-    });
+    try {
+      const job = await this.request<QueueJob>(
+        "POST",
+        `/queues/${encodeURIComponent(queue)}/nack`,
+        {
+          jobId,
+          ...nackOptions,
+        }
+      );
+      return { ok: true, job: normalizeQueueJob(job) };
+    } catch (error) {
+      if (
+        nackOptions.leaseId !== undefined &&
+        error instanceof HttpResponseError &&
+        error.status === 409
+      ) {
+        return { ok: false, reason: "lease_mismatch" };
+      }
+      throw error;
+    }
   }
 
   async listJobs(queue: string): Promise<QueueJob[]> {
-    return this.request("GET", `/queues/${encodeURIComponent(queue)}/jobs`);
+    return (await this.request<QueueJob[]>("GET", `/queues/${encodeURIComponent(queue)}/jobs`)).map(
+      normalizeQueueJob
+    );
   }
 
   async listDeadJobs(queue: string): Promise<QueueJob[]> {
-    return this.request("GET", `/queues/${encodeURIComponent(queue)}/dead`);
+    return (await this.request<QueueJob[]>("GET", `/queues/${encodeURIComponent(queue)}/dead`)).map(
+      normalizeQueueJob
+    );
   }
 
   queue(name: string): MemoryQueue {
@@ -366,7 +439,7 @@ export class ThingdClient {
       push: (payload, options) => this.pushJob(name, payload, options),
       claim: (options) => this.claimJob(name, options),
       claimMany: (limit, options) => this.claimJobs(name, limit, options),
-      ack: (jobId) => this.ackJob(name, jobId),
+      ack: (jobId, leaseId) => this.ackJob(name, jobId, leaseId),
       ackMany: (jobIds) => this.ackJobs(name, jobIds),
       nack: (jobId, opts) => this.nackJob(name, jobId, opts),
       list: () => this.listJobs(name),

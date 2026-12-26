@@ -128,6 +128,11 @@ if (page.hasMore && page.nextCursor) {
 }
 ```
 
+Use `client.atomicWrite` to commit conditional object changes and events in one
+request. A lost response has an unknown outcome. See the
+[atomic write guide](https://engine.thingd.cloud/guides/atomic-writes) for
+receipt and retry guidance.
+
 ### Queues
 
 ```ts
@@ -138,19 +143,23 @@ await client.queue("email").push(
 
 const job = await client.queue("email").claim({ leaseMs: 30_000 });
 if (job) {
-  await client.queue("email").ack(job.id);
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
+  const result = await client.queue("email").ack(job.id, job.leaseId);
+  if (!result.ok) throw new Error(result.reason);
 }
 
 const jobs = await client.queue("email").claimMany(64, { leaseMs: 30_000 });
-const completedIds = [];
 for (const job of jobs) {
+  if (!job.leaseId) throw new Error("Lease-safe acknowledgement unavailable");
   await processEmail(job.payload);
-  completedIds.push(job.id);
-}
-if (completedIds.length > 0) {
-  await client.queue("email").ackMany(completedIds);
+  const result = await client.queue("email").ack(job.id, job.leaseId);
+  if (!result.ok) throw new Error(result.reason);
 }
 ```
+
+To retry a failed job, call `nack(job.id, { leaseId: job.leaseId, delayMs })`.
+ID-only and batch acknowledgements do not fence stale claims. Handlers should
+tolerate duplicate delivery.
 
 ### Links
 
@@ -189,8 +198,8 @@ const result = await client.nlq.query("What were total sales by region?");
 | `queue(name).push(payload, opts)` | Push a queue job |
 | `queue(name).claim(opts)` | Claim a job |
 | `queue(name).claimMany(limit, opts)` | Atomically claim up to 1000 jobs |
-| `queue(name).ack(jobId)` | Acknowledge a job |
-| `queue(name).ackMany(jobIds)` | Atomically acknowledge up to 1000 leased jobs |
+| `queue(name).ack(jobId, leaseId)` | Acknowledge the current claim |
+| `queue(name).ackMany(jobIds)` | Atomically acknowledge up to 1000 jobs without lease fencing |
 | `queue(name).nack(jobId, opts)` | Nack a job |
 | `links.create(from, type, to)` | Create a graph link |
 | `links.neighbors(ref, dir)` | Get linked references |
