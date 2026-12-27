@@ -78,7 +78,7 @@
     "@biomejs/biome": "2.6.12",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@playwright/test": "1.66.1",
-    "@sayanmohsin/nice-code": "0.4.1",
+    "@sayanmohsin/nice-code": "0.4.2",
     "@thingd/native": "file:packages/thingd-native",
     "@types/node": "26.6.12",
     "cross-spawn": "^8.0.0",
