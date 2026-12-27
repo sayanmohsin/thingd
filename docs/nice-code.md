@@ -37,6 +37,15 @@ scans the full source tree. Nice Code is a development-only dependency; it is
 not part of the Thingd runtime or published packages and does not modify
 Thingd source files.
 
+Nice Code 0.5.0 provides documentation governance guidance. Thingd runs its
+own Markdown checks through `pnpm check:docs`. The [capability catalog](./capabilities.md)
+links public contracts and guides. Run `pnpm test:docs-governance` to test the
+catalog checker. For a pull request, CI also runs
+`node scripts/check-capability-docs.mjs --base <full-commit-sha>` to report
+potential documentation gaps. Source-change and duplicate suggestions require
+review and do not block a merge. Missing catalog entries and broken references
+fail the documentation check. The comparison includes tracked changes only.
+
 ## CI behavior
 
 The Nice Code workflow runs on pull requests, pushes to `main`, and manual

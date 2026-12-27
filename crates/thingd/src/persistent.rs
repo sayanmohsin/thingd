@@ -7,7 +7,7 @@
     clippy::doc_markdown
 )]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -3020,6 +3020,20 @@ impl PersistentEngine {
         Ok(())
     }
 
+    fn invalidate_query_index_collections<'a>(
+        &self,
+        collections: impl Iterator<Item = &'a str>,
+    ) -> ThingdResult<()> {
+        let collections: HashSet<_> = collections.collect();
+        if !collections.is_empty() {
+            self.query_index_cache
+                .lock()
+                .map_err(|_| ThingdError::Storage("object query index cache lock poisoned".into()))?
+                .retain(|(collection, _), _| !collections.contains(collection.as_str()));
+        }
+        Ok(())
+    }
+
     fn indexed_equality_candidates(
         &self,
         collection: &str,
@@ -3952,7 +3966,16 @@ impl PersistentEngine {
             );
             self.index_event_for_search(event);
         }
-        self.invalidate_query_index_cache()?;
+        self.invalidate_query_index_collections(
+            prepared
+                .iter()
+                .map(|(object, _)| object.key.collection.as_str())
+                .chain(
+                    deleted_objects
+                        .iter()
+                        .map(|object| object.key.collection.as_str()),
+                ),
+        )?;
 
         for object in &deleted_objects {
             self.remove_unique_index_cache_for_object(object)?;
@@ -4048,7 +4071,7 @@ impl ObjectStore for PersistentEngine {
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
-        self.invalidate_query_index_cache()?;
+        self.invalidate_query_index_collections(std::iter::once(object.key.collection.as_str()))?;
 
         #[cfg(feature = "search")]
         self.record_search_mutation_lazy(
@@ -4481,7 +4504,7 @@ impl ObjectStore for PersistentEngine {
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
         if existed {
-            self.invalidate_query_index_cache()?;
+            self.invalidate_query_index_collections(std::iter::once(collection))?;
         }
 
         #[cfg(feature = "search")]
@@ -4526,7 +4549,9 @@ impl ObjectStore for PersistentEngine {
             batch
                 .commit()
                 .map_err(|e| ThingdError::Storage(e.to_string()))?;
-            self.invalidate_query_index_cache()?;
+            self.invalidate_query_index_collections(
+                deleted.iter().map(|object| object.key.collection.as_str()),
+            )?;
         }
 
         #[cfg(feature = "search")]
@@ -8754,6 +8779,66 @@ mod tests {
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn persistent_query_index_cache_survives_unrelated_writes() {
+        let (mut engine, _dir) = setup_thingdb();
+        engine
+            .create_index_definition(IndexDefinition {
+                collection: "indexed".into(),
+                field: "status".into(),
+                unique: false,
+            })
+            .unwrap();
+        engine
+            .put_object(MemoryObject::new("indexed", "a", r#"{"status":"active"}"#))
+            .unwrap();
+        let options = ListObjectsOptions {
+            filter: vec![("status".into(), serde_json::json!("active"))],
+            ..Default::default()
+        };
+        engine
+            .list_objects(Some(&["indexed".into()]), &options)
+            .unwrap();
+        let cache_key = ("indexed".to_string(), "status".to_string());
+        assert!(
+            engine
+                .query_index_cache
+                .lock()
+                .unwrap()
+                .contains_key(&cache_key)
+        );
+        engine
+            .put_object(MemoryObject::new("other", "b", "{}"))
+            .unwrap();
+        engine
+            .put_objects_batch(vec![MemoryObject::new("other", "c", "{}")])
+            .unwrap();
+        engine
+            .delete_objects_batch(&[("other".into(), "c".into())])
+            .unwrap();
+        assert!(
+            engine
+                .query_index_cache
+                .lock()
+                .unwrap()
+                .contains_key(&cache_key)
+        );
+        engine.delete_object("indexed", "a").unwrap();
+        assert!(
+            !engine
+                .query_index_cache
+                .lock()
+                .unwrap()
+                .contains_key(&cache_key)
+        );
+        assert_eq!(
+            engine
+                .list_objects(Some(&["indexed".into()]), &options)
+                .unwrap(),
+            Vec::new()
         );
     }
 

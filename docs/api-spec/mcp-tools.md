@@ -1,17 +1,17 @@
 # MCP Tools Reference
 
-The Node SDK/stdio MCP server exposes 53 SDK tools, including 10 SDK-level scheduler tools. The Rust sidecar exposes 43 engine tools; scheduler tools are not part of the sidecar surface.
+The Node SDK/stdio MCP server exposes 56 SDK tools, including 10 SDK-level scheduler tools. The Rust sidecar exposes 46 engine tools; scheduler tools are not part of the sidecar surface.
 
 | Runtime | Connection | MCP surface |
 | --- | --- | --- |
-| Node CLI / SDK | stdio or Streamable HTTP | 53 tools, including scheduler tools |
-| Rust sidecar | Streamable HTTP | 43 engine tools; no SDK scheduler tools |
+| Node CLI / SDK | stdio or Streamable HTTP | 56 tools, including scheduler tools |
+| Rust sidecar | Streamable HTTP | 46 engine tools; no SDK scheduler tools |
 | Thingd Cloud | Hosted MCP endpoint | See [Cloud setup](../agent-setup.md) for connection details and available access. |
 
 Choose the Node server when you need the SDK scheduler tools. For deployment
 and authentication details, see [MCP server setup](../mcp-server.md).
 
-**Tool count:** 53 SDK tools (37 read-only, 16 write, 5 destructive); the Rust sidecar exposes 43 core tools.
+**Tool count:** 56 SDK tools (39 read-only, 17 write, 5 destructive); the Rust sidecar exposes 46 core tools.
 
 ## Encrypted storage and MCP
 
@@ -41,6 +41,13 @@ usage, and should not expect a persistent `<database>/search` directory.
 ---
 
 ## Object Tools
+
+### Local handoff tools
+
+`thing_handoff_create` saves a validated briefing in `thingd_handoffs`.
+`thing_handoff_get` reads it by ID. `thing_handoff_search` searches the
+supporting items of that handoff by keyword. See the [handoff format and CLI guide](handoff.md)
+for arguments, limits and access requirements.
 
 ### `thing_search`
 

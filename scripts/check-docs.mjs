@@ -24,16 +24,16 @@ const rustTools = [...rust.matchAll(/name:\s*"(thing_[a-z_]+)"/g)].map((m) => m[
 const unique = (values) => [...new Set(values)].sort();
 const errors = [];
 
-if (unique(tsTools).length !== 53) {
+if (unique(tsTools).length !== 56) {
   errors.push(`TypeScript MCP registry has ${unique(tsTools).length} tools; update this check if intentional.`);
 }
-if (unique(rustTools).length !== 43) {
+if (unique(rustTools).length !== 46) {
   errors.push(`Rust MCP registry has ${unique(rustTools).length} core tools; update this check if intentional.`);
 }
 if (metadata.sdkToolCount !== unique(tsTools).length || metadata.sidecarToolCount !== unique(rustTools).length) {
   errors.push("Generated MCP metadata is stale; run pnpm docs:metadata.");
 }
-if (!docs.mcp.includes("53 SDK tools") || !docs.mcp.includes("43 core tools")) {
+if (!docs.mcp.includes("56 SDK tools") || !docs.mcp.includes("46 core tools")) {
   errors.push("MCP API reference is missing the SDK/sidecar tool-count distinction.");
 }
 if (docs.apiIndex.includes("GET /v1/health` | Health check + counts")) {

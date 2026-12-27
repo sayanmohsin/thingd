@@ -1,6 +1,14 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { encodeAtomicWriteResult } from "../atomic-write.js";
+import {
+  createHandoff,
+  getHandoff,
+  HANDOFF_COLLECTION,
+  handoffInputSchema,
+  readHandoffBrief,
+  searchHandoff,
+} from "../handoff.js";
 import type { ThingD } from "../thingd.js";
 import {
   appendMcpAuditEvent,
@@ -50,6 +58,60 @@ export function registerThingdTools(
       );
     }
   }
+
+  server.registerTool(
+    "thing_handoff_create",
+    {
+      description: "Save a new local handoff snapshot. Include only context approved for storage.",
+      inputSchema: { handoff: handoffInputSchema },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    },
+    async ({ handoff }) => {
+      assertWriteAllowed();
+      assertCollectionAllowed(HANDOFF_COLLECTION);
+      const stored = await createHandoff(db, handoff);
+      await appendMcpAuditEvent(db, audit, {
+        action: "objects.put",
+        target: { collection: HANDOFF_COLLECTION, id: stored.id },
+        result: { collection: HANDOFF_COLLECTION, id: stored.id, version: stored.version },
+      });
+      return jsonResult(stored);
+    }
+  );
+  server.registerTool(
+    "thing_handoff_get",
+    {
+      description: "Read a handoff snapshot by ID.",
+      inputSchema: {
+        id: z.string().min(1),
+        item_id: z.string().min(1).optional(),
+        full: z.boolean().optional(),
+      },
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async ({ id, item_id, full }) => {
+      assertCollectionAllowed(HANDOFF_COLLECTION);
+      if (full && item_id !== undefined) {
+        throw new Error("Choose full or item_id");
+      }
+      if (full) {
+        return jsonResult(await getHandoff(db, id));
+      }
+      return jsonResult(await readHandoffBrief(db, id, item_id));
+    }
+  );
+  server.registerTool(
+    "thing_handoff_search",
+    {
+      description: "Find supporting items in one handoff by keyword.",
+      inputSchema: { id: z.string().min(1), query: z.string().min(1).max(1000) },
+      annotations: { readOnlyHint: true, idempotentHint: true },
+    },
+    async ({ id, query }) => {
+      assertCollectionAllowed(HANDOFF_COLLECTION);
+      return jsonResult(await searchHandoff(db, id, query));
+    }
+  );
 
   server.registerTool(
     "thing_search",

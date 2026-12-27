@@ -19,6 +19,9 @@ thingd is a high-performance object-first data engine built for modern applicati
 
 thingd stores versioned JSON objects in collections, with built-in durable queues, append-only event streams, and full-text search — no stitching together separate infrastructure. The same API works in-memory, persisted locally, or connected to a remote sidecar.
 
+Use [agent handoffs](./docs/guides/agent-handoffs.md) to save a task briefing
+locally and continue it in another session through the CLI or MCP.
+
 ### Connector boundary
 
 Thingd connectors import data from external sources into Thingd. The public
@@ -89,7 +92,7 @@ See the [public documentation index](https://github.com/sayanmohsin/thingd/blob/
 - **CLI** (`@thingd/cli`) — TUI dashboard, 30+ subcommands (search, objects, events, queues, export/import/snapshot/backup, doctor, bench, db maintenance). Support for importing from Postgres/MySQL via sidecar REST.
 - **Optional schema files** — custom `schema.thingd` syntax, Rust parsing, validation, canonical JSON, and stable schema hashes via `thingd schema check`.
 - **Provider-neutral replication** — synchronize one explicit Thingd source to one replica, including objects, deletes, tombstones, events, cursors, snapshots, provenance, and quarantined conflicts.
-- **MCP server** — 53 SDK tools, stdio + Streamable HTTP, audit events, collection allowlists, and read-only mode; the Rust sidecar exposes 43 core tools (scheduler tools are SDK-only)
+- **MCP server** — 56 SDK tools, stdio + Streamable HTTP, audit events, collection allowlists, and read-only mode; the Rust sidecar exposes 46 core tools (scheduler tools are SDK-only)
 - **Docker** — runtime image, compose + K8s for leader/follower cluster
 - **CI/tooling** — Release Please, biome, lefthook, doc tests, cargo audit, cargo deny, CodeQL
 
@@ -521,7 +524,7 @@ const hits = await db.search("customers who upgraded after a failed deployment",
 
 ## MCP-native access
 
-thingd ships with 53 SDK MCP tools (search,
+thingd ships with 56 SDK MCP tools (search,
 objects, events, queues, links, aggregate, schema, NLQ, vector). Every primitive is accessible through stdio
 or Streamable HTTP — see the [MCP tools reference](docs/api-spec/mcp-tools.md)
 for all tools with schemas and examples.
