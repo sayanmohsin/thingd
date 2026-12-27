@@ -401,3 +401,8 @@ THINGD_DRIVER=native|memory|cloud
 Full env var reference: [runtime-env.md](./runtime-env.md)
 
 Full API reference: [api-spec/](./api-spec/)
+
+# Local handoffs
+
+See [Local handoffs](api-spec/handoff.md) for creating, reading and searching
+handoffs with the CLI and MCP.

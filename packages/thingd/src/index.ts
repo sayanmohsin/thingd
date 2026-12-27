@@ -7,6 +7,18 @@ export {
   listenEvents,
 } from "./event-listener.js";
 export {
+  createHandoff,
+  exportHandoff,
+  getHandoff,
+  HANDOFF_COLLECTION,
+  handoffInputSchema,
+  importHandoff,
+  listHandoffs,
+  readHandoffBrief,
+  renderHandoffMarkdown,
+  searchHandoff,
+} from "./handoff.js";
+export {
   appendMcpAuditEvent,
   createThingdMcpServer,
   jsonResult,

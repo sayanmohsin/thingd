@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -41,6 +42,112 @@ test("stores and searches objects through MCP tools", async () => {
 
   await client.close();
   await server.close();
+});
+
+test("creates and retrieves a handoff and searches only its supporting items", async () => {
+  const { client, server } = await connectTestClient();
+  try {
+    const handoff = await callJsonTool(client, "thing_handoff_create", {
+      handoff: {
+        title: "Checkout",
+        goal: "Support guests",
+        current_state: "Payment pending",
+        items: [{ id: "payment", title: "Payment notes", text: "Retry failed charges." }],
+      },
+    });
+    assert.equal(handoff.format, "thingd-handoff/v1");
+    const read = await callJsonTool(client, "thing_handoff_get", { id: handoff.id });
+    assert.equal(read.goal, "Support guests");
+    const hits = await callJsonTool(client, "thing_handoff_search", {
+      id: handoff.id,
+      query: "failed",
+    });
+    assert.equal(hits[0].id, "payment");
+    assert.deepEqual(await callJsonTool(client, "thing_handoff_search", {
+      id: handoff.id,
+      query: "unrelated",
+    }), []);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("Node handoff MCP accepts and rejects shared contract cases", async () => {
+  const cases = JSON.parse(readFileSync(new URL("../../thingd/test/handoff-cases.json", import.meta.url), "utf8"));
+  const { client, server } = await connectTestClient();
+  try {
+    for (const entry of cases) {
+      const result = await client.callTool({ name: "thing_handoff_create", arguments: { handoff: entry.handoff } });
+      assert.equal(!result.isError, entry.valid, JSON.stringify(entry.handoff));
+    }
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("handoff search centers matches and briefs identify shortened fields", async () => {
+  const { client, server } = await connectTestClient();
+  try {
+    const created = await callJsonTool(client, "thing_handoff_create", { handoff: {
+      title: "Long", goal: "😀".repeat(1001), current_state: "Ready",
+      done: Array(6).fill("Finished"),
+      items: [{ id: "note", title: "Evidence", text: "a".repeat(500) + " needle " + "b".repeat(400) }],
+    } });
+    const brief = await callJsonTool(client, "thing_handoff_get", { id: created.id });
+    assert.deepEqual(brief.shortened_fields, ["done", "goal"]);
+    assert.equal(brief.goal, "😀".repeat(1000));
+    const hits = await callJsonTool(client, "thing_handoff_search", { id: created.id, query: "needle" });
+    assert.ok(hits[0].excerpt.includes("needle"));
+    assert.equal(hits[0].truncated, true);
+    const invalid = await client.callTool({ name: "thing_handoff_create", arguments: {
+      handoff: { title: "Too long", goal: "😀".repeat(12001), current_state: "Ready" },
+    } });
+    assert.equal(invalid.isError, true);
+    for (const [goal, valid] of [["x".repeat(12000), true], ["x".repeat(12001), false]]) {
+      const result = await client.callTool({ name: "thing_handoff_create", arguments: {
+        handoff: { title: "Boundary", goal, current_state: "Ready" },
+      } });
+      assert.equal(!result.isError, valid);
+    }
+    const oversized = await client.callTool({ name: "thing_handoff_create", arguments: {
+      handoff: { title: "Large", goal: "Goal", current_state: "Ready", done: Array(23).fill("x".repeat(12000)) },
+    } });
+    assert.equal(oversized.isError, true);
+    await callJsonTool(client, "thing_put", { collection: "thingd_handoffs", object: {
+      id: "corrupt", format: "thingd-handoff/v1", title: "Bad", goal: 42, current_state: "Ready",
+    } });
+    const corrupt = await client.callTool({ name: "thing_handoff_get", arguments: { id: "corrupt" } });
+    assert.equal(corrupt.isError, true);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("handoff tools enforce read-only and collection restrictions", async () => {
+  for (const hardening of [{ readOnly: true }, { collectionAllowlist: new Set(["other"]) }]) {
+    const db = await ThingD.open(":memory:");
+    const server = createThingdMcpServer(db, { hardening });
+    const client = new Client({ name: "handoff-policy-test", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(b), client.connect(a)]);
+    try {
+      const created = await client.callTool({ name: "thing_handoff_create", arguments: {
+        handoff: { title: "Test", goal: "Goal", current_state: "State" },
+      } });
+      assert.equal(created.isError, true);
+      if (hardening.collectionAllowlist) {
+        const read = await client.callTool({ name: "thing_handoff_get", arguments: { id: "any" } });
+        assert.equal(read.isError, true);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+      await db.close();
+    }
+  }
 });
 
 test("writes audit events for MCP mutations", async () => {

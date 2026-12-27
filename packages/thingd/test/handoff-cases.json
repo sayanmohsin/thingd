@@ -1,0 +1,42 @@
+[
+  {
+    "valid": true,
+    "handoff": {
+      "title": "Checkout",
+      "goal": "Guest checkout",
+      "current_state": "Pending",
+      "in_progress": ["Payment"],
+      "constraints": ["No card storage"],
+      "limitations": ["Snapshot only"],
+      "provenance": { "source": "Agent", "reference": "session-1" },
+      "decisions": [
+        { "text": "Keep accounts", "reason": "Existing users", "rejected": ["Remove accounts"] }
+      ],
+      "items": [{ "id": "pay", "title": "Payment", "text": "Retry failures" }]
+    }
+  },
+  { "valid": true, "handoff": { "title": "Unicode", "goal": "日本語", "current_state": "Ready" } },
+  { "valid": false, "handoff": { "title": "", "goal": "Goal", "current_state": "State" } },
+  {
+    "valid": false,
+    "handoff": {
+      "title": "Duplicate",
+      "goal": "Goal",
+      "current_state": "State",
+      "items": [{ "id": "x", "title": "A", "text": "A" }, { "id": "x", "title": "B", "text": "B" }]
+    }
+  },
+  {
+    "valid": false,
+    "handoff": { "title": "Unknown", "goal": "Goal", "current_state": "State", "extra": true }
+  },
+  {
+    "valid": false,
+    "handoff": {
+      "title": "Bad decision",
+      "goal": "Goal",
+      "current_state": "State",
+      "decisions": [{ "text": "Choice", "rejected": [42] }]
+    }
+  }
+]

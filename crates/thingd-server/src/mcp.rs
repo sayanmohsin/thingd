@@ -346,6 +346,406 @@ fn handle_thing_search(
     )
 }
 
+const HANDOFF_COLLECTION: &str = "thingd_handoffs";
+
+fn handoff_text(value: &Value, max: usize) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && s.chars().count() <= max)
+}
+
+fn handoff_brief(body: &Value) -> Value {
+    fn shorten(value: &Value, limit: usize, truncated: &mut bool) -> Value {
+        let text = value.as_str().unwrap_or_default();
+        if text.chars().count() > limit {
+            *truncated = true;
+        }
+        json!(text.chars().take(limit).collect::<String>())
+    }
+    let mut truncated = false;
+    let mut brief = json!({
+        "id": body["id"], "format": body["format"], "revision": body["revision"],
+        "created_at": body["created_at"], "title": body["title"],
+        "goal": shorten(&body["goal"], 1000, &mut truncated),
+        "current_state": shorten(&body["current_state"], 1000, &mut truncated),
+        "items": body["items"].as_array().into_iter().flatten().map(|item|
+            json!({"id": item["id"], "title": shorten(&item["title"], 200, &mut truncated)})
+        ).collect::<Vec<_>>()
+    });
+    for field in [
+        "done",
+        "in_progress",
+        "constraints",
+        "limitations",
+        "next_steps",
+        "open_questions",
+    ] {
+        let values = body[field].as_array().cloned().unwrap_or_default();
+        truncated |= values.len() > 5;
+        brief[field] = json!(
+            values
+                .iter()
+                .take(5)
+                .map(|v| shorten(v, 500, &mut truncated))
+                .collect::<Vec<_>>()
+        );
+    }
+    let decisions = body["decisions"].as_array().cloned().unwrap_or_default();
+    truncated |= decisions.len() > 5;
+    let mut result = Vec::new();
+    for d in decisions.iter().take(5) {
+        let mut entry = json!({"text": shorten(&d["text"], 500, &mut truncated)});
+        if let Some(reason) = d.get("reason") {
+            entry["reason"] = shorten(reason, 500, &mut truncated);
+        }
+        if let Some(rejected) = d["rejected"].as_array() {
+            truncated |= rejected.len() > 5;
+            entry["rejected"] = json!(
+                rejected
+                    .iter()
+                    .take(5)
+                    .map(|v| shorten(v, 500, &mut truncated))
+                    .collect::<Vec<_>>()
+            );
+        }
+        result.push(entry);
+    }
+    brief["decisions"] = json!(result);
+    if let Some(p) = body.get("provenance") {
+        let mut provenance = json!({"source": shorten(&p["source"], 500, &mut truncated)});
+        if let Some(reference) = p.get("reference") {
+            provenance["reference"] = shorten(reference, 500, &mut truncated);
+        }
+        brief["provenance"] = provenance;
+    }
+    let mut fields = std::collections::BTreeSet::new();
+    for field in [
+        "goal",
+        "current_state",
+        "done",
+        "in_progress",
+        "constraints",
+        "limitations",
+        "next_steps",
+        "open_questions",
+        "decisions",
+        "provenance",
+    ] {
+        if body.get(field).is_some() && brief.get(field) != body.get(field) {
+            fields.insert(field);
+        }
+    }
+    if body["items"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|item| item["title"].as_str().unwrap_or_default().chars().count() > 200)
+    }) {
+        fields.insert("items");
+    }
+    brief["truncated"] = json!(truncated);
+    brief["shortened_fields"] = json!(fields);
+    brief
+}
+
+fn handle_handoff(
+    state: &AppState,
+    name: &str,
+    args: &Value,
+    db_path: &str,
+) -> Result<Value, AppError> {
+    let collection = &state.mcp_config.collection_allowlist;
+    if !collection.is_empty() && !collection.iter().any(|c| c == HANDOFF_COLLECTION) {
+        return Err(AppError::bad_request("Handoff collection is not allowed"));
+    }
+    if name == "thing_handoff_create" {
+        let value = args
+            .get("handoff")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| AppError::bad_request("Invalid handoff"))?;
+        let fields = [
+            "title",
+            "goal",
+            "current_state",
+            "done",
+            "in_progress",
+            "constraints",
+            "limitations",
+            "provenance",
+            "next_steps",
+            "open_questions",
+            "decisions",
+            "items",
+        ];
+        if value
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| !fields.contains(&k.as_str()))
+            || !handoff_text(&value["title"], 200)
+            || !handoff_text(&value["goal"], 12000)
+            || !handoff_text(&value["current_state"], 12000)
+        {
+            return Err(AppError::bad_request("Invalid handoff fields"));
+        }
+        let mut body = value.clone();
+        if let Some(provenance) = body.get("provenance") {
+            if !provenance.as_object().is_some_and(|o| {
+                o.keys()
+                    .all(|k| ["source", "reference"].contains(&k.as_str()))
+                    && handoff_text(&provenance["source"], 12000)
+                    && provenance
+                        .get("reference")
+                        .is_none_or(|v| handoff_text(v, 12000))
+            }) {
+                return Err(AppError::bad_request("Invalid handoff provenance"));
+            }
+        }
+        for field in [
+            "done",
+            "in_progress",
+            "constraints",
+            "limitations",
+            "next_steps",
+            "open_questions",
+            "decisions",
+            "items",
+        ] {
+            if body.get(field).is_none() {
+                body[field] = json!([]);
+            }
+            let list = body[field]
+                .as_array()
+                .ok_or_else(|| AppError::bad_request("Invalid handoff list"))?;
+            if list.len() > if field == "items" { 10 } else { 50 } {
+                return Err(AppError::bad_request("Handoff list too long"));
+            }
+            let mut ids = std::collections::HashSet::new();
+            for item in list {
+                let valid = match field {
+                    "decisions" => item.as_object().is_some_and(|o| {
+                        o.keys()
+                            .all(|k| ["text", "reason", "rejected"].contains(&k.as_str()))
+                            && handoff_text(&item["text"], 12000)
+                            && item.get("reason").is_none_or(|v| handoff_text(v, 12000))
+                            && item.get("rejected").is_none_or(|v| {
+                                v.as_array().is_some_and(|a| {
+                                    a.len() <= 50 && a.iter().all(|s| handoff_text(s, 12000))
+                                })
+                            })
+                    }),
+                    "items" => item.as_object().is_some_and(|o| {
+                        o.keys()
+                            .all(|k| ["id", "title", "text"].contains(&k.as_str()))
+                            && handoff_text(&item["id"], 200)
+                            && handoff_text(&item["title"], 12000)
+                            && handoff_text(&item["text"], 12000)
+                            && ids.insert(item["id"].as_str().unwrap_or_default().to_string())
+                    }),
+                    _ => handoff_text(item, 12000),
+                };
+                if !valid {
+                    return Err(AppError::bad_request("Invalid handoff list item"));
+                }
+            }
+        }
+        if body.to_string().len() > 256 * 1024 {
+            return Err(AppError::bad_request("Handoff exceeds 256 KiB"));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let created = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|e| AppError::internal(e.to_string()))?;
+        body["id"] = json!(id);
+        body["format"] = json!("thingd-handoff/v1");
+        body["revision"] = json!(1);
+        body["created_at"] = json!(created);
+        let put_args = json!({
+            "collection": HANDOFF_COLLECTION, "object": body, "expectedVersion": 0
+        });
+        let result = handle_thing_put(state, name, &put_args, db_path)?;
+        if let Err(error) = emit_mcp_replication_change(state, db_path, "thing_put", &put_args) {
+            tracing::warn!("Failed to append MCP replication change: {error:?}");
+        }
+        return Ok(result);
+    }
+    let id = args
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::bad_request("Handoff ID required"))?;
+    let reader = state.pool.get_reader(db_path);
+    let store = reader.lock();
+    let obj = store
+        .get_object(HANDOFF_COLLECTION, id)?
+        .ok_or_else(|| AppError::bad_request("Handoff not found"))?;
+    let body: Value =
+        serde_json::from_str(&obj.body).map_err(|_| AppError::bad_request("Invalid handoff"))?;
+    if body["format"] != "thingd-handoff/v1" {
+        return Err(AppError::bad_request("Handoff not found"));
+    }
+    if !handoff_text(&body["title"], 200)
+        || !handoff_text(&body["goal"], 12000)
+        || !handoff_text(&body["current_state"], 12000)
+        || !body["items"].as_array().is_some_and(|items| {
+            let mut ids = std::collections::HashSet::new();
+            items.len() <= 10
+                && items.iter().all(|item| {
+                    item.as_object().is_some_and(|o| {
+                        o.keys()
+                            .all(|k| ["id", "title", "text"].contains(&k.as_str()))
+                    }) && handoff_text(&item["id"], 200)
+                        && handoff_text(&item["title"], 12000)
+                        && handoff_text(&item["text"], 12000)
+                        && ids.insert(item["id"].as_str().unwrap_or_default().to_string())
+                })
+        })
+    {
+        return Err(AppError::bad_request("Invalid stored handoff"));
+    }
+    for field in [
+        "done",
+        "in_progress",
+        "constraints",
+        "limitations",
+        "next_steps",
+        "open_questions",
+    ] {
+        if let Some(value) = body.get(field) {
+            if !value
+                .as_array()
+                .is_some_and(|list| list.len() <= 50 && list.iter().all(|v| handoff_text(v, 12000)))
+            {
+                return Err(AppError::bad_request("Invalid stored handoff"));
+            }
+        }
+    }
+    if let Some(value) = body.get("decisions") {
+        if !value.as_array().is_some_and(|list| {
+            list.len() <= 50
+                && list.iter().all(|d| {
+                    d.as_object().is_some_and(|o| {
+                        o.keys()
+                            .all(|k| ["text", "reason", "rejected"].contains(&k.as_str()))
+                    }) && handoff_text(&d["text"], 12000)
+                        && d.get("reason").is_none_or(|v| handoff_text(v, 12000))
+                        && d.get("rejected").is_none_or(|v| {
+                            v.as_array().is_some_and(|a| {
+                                a.len() <= 50 && a.iter().all(|s| handoff_text(s, 12000))
+                            })
+                        })
+                })
+        }) {
+            return Err(AppError::bad_request("Invalid stored handoff"));
+        }
+    }
+    if let Some(p) = body.get("provenance") {
+        if !p.as_object().is_some_and(|o| {
+            o.keys()
+                .all(|k| ["source", "reference"].contains(&k.as_str()))
+                && handoff_text(&p["source"], 12000)
+                && p.get("reference").is_none_or(|v| handoff_text(v, 12000))
+        }) {
+            return Err(AppError::bad_request("Invalid stored handoff"));
+        }
+    }
+    let mut input = json!({});
+    for field in [
+        "title",
+        "goal",
+        "current_state",
+        "done",
+        "in_progress",
+        "constraints",
+        "limitations",
+        "provenance",
+        "next_steps",
+        "open_questions",
+        "decisions",
+        "items",
+    ] {
+        if let Some(value) = body.get(field) {
+            input[field] = value.clone();
+        } else if !["title", "goal", "current_state", "provenance"].contains(&field) {
+            input[field] = json!([]);
+        }
+    }
+    if input.to_string().len() > 256 * 1024 {
+        return Err(AppError::bad_request("Invalid stored handoff"));
+    }
+    let result = if name == "thing_handoff_search" {
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .filter(|q| !q.trim().is_empty() && q.chars().count() <= 1000)
+            .ok_or_else(|| AppError::bad_request("Query must contain 1 to 1000 characters"))?;
+        let terms: Vec<_> = query
+            .to_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let mut hits = Vec::new();
+        for item in body["items"].as_array().into_iter().flatten() {
+            let text = format!(
+                "{} {}",
+                item["title"].as_str().unwrap_or_default(),
+                item["text"].as_str().unwrap_or_default()
+            )
+            .to_lowercase();
+            let score = terms
+                .iter()
+                .filter(|term| text.contains(term.as_str()))
+                .count();
+            if score > 0 {
+                let chars: Vec<char> = item["text"].as_str().unwrap_or_default().chars().collect();
+                let original = item["text"].as_str().unwrap_or_default();
+                let lower = original.to_lowercase();
+                let prefix = terms
+                    .iter()
+                    .find_map(|term| lower.find(term))
+                    .map(|index| lower[..index].chars().count())
+                    .unwrap_or_default();
+                let mut position = 0;
+                let mut lower_length = 0;
+                while position < chars.len() && lower_length < prefix {
+                    lower_length += chars[position].to_lowercase().count();
+                    position += 1;
+                }
+                let start = position
+                    .saturating_sub(80)
+                    .min(chars.len().saturating_sub(300));
+                let excerpt: String = chars.iter().skip(start).take(300).collect();
+                let hit = json!({ "id": item["id"], "title": item["title"], "excerpt": excerpt,
+                    "truncated": start > 0 || start + 300 < chars.len(), "score": score });
+                hits.push((score, hit));
+            }
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0));
+        json!(
+            hits.into_iter()
+                .take(5)
+                .map(|(_, hit)| hit)
+                .collect::<Vec<_>>()
+        )
+    } else {
+        if args.get("full").and_then(Value::as_bool) == Some(true) && args.get("item_id").is_some()
+        {
+            return Err(AppError::bad_request("Choose full or item_id"));
+        }
+        let items = body["items"].as_array().cloned().unwrap_or_default();
+        if let Some(item_id) = args.get("item_id").and_then(Value::as_str) {
+            items
+                .into_iter()
+                .find(|item| item["id"] == item_id)
+                .ok_or_else(|| AppError::bad_request("Handoff item not found"))?
+        } else if args.get("full").and_then(Value::as_bool) == Some(true) {
+            stored_object_value(&obj)
+        } else {
+            handoff_brief(&body)
+        }
+    };
+    Ok(json!({ "content": [{ "type": "text", "text": result.to_string() }] }))
+}
+
 fn handle_thing_get(
     state: &AppState,
     _tool_name: &str,
@@ -1502,6 +1902,61 @@ fn all_tool_defs() -> Vec<Value> {
 
 static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
     vec![
+        ToolEntry {
+            name: "thing_handoff_create",
+            description: "Save a new local handoff snapshot",
+            properties: json!({ "handoff": {
+                "type": "object",
+                "description": "Local handoff briefing",
+                "properties": {
+                    "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "goal": { "type": "string", "minLength": 1, "maxLength": 12000 },
+                    "current_state": { "type": "string", "minLength": 1, "maxLength": 12000 },
+                    "done": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                    "in_progress": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                    "constraints": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                    "limitations": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                    "provenance": { "type": "object", "properties": { "source": { "type": "string" }, "reference": { "type": "string" } }, "required": ["source"], "additionalProperties": false },
+                    "next_steps": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                    "open_questions": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                    "decisions": { "type": "array", "maxItems": 50, "items": {
+                        "type": "object", "properties": { "text": { "type": "string" }, "reason": { "type": "string" }, "rejected": { "type": "array", "items": { "type": "string" }, "maxItems": 50 } },
+                        "required": ["text"], "additionalProperties": false
+                    }},
+                    "items": { "type": "array", "maxItems": 10, "items": {
+                        "type": "object", "properties": { "id": { "type": "string" }, "title": { "type": "string" }, "text": { "type": "string" } },
+                        "required": ["id", "title", "text"], "additionalProperties": false
+                    }}
+                },
+                "required": ["title", "goal", "current_state"],
+                "additionalProperties": false
+            }}),
+            required: &["handoff"],
+            handler: handle_handoff,
+            is_write: true,
+            destructive: false,
+            needs_collection: false,
+        },
+        ToolEntry {
+            name: "thing_handoff_get",
+            description: "Read a local handoff by ID",
+            properties: json!({ "id": str_prop("Handoff ID"), "item_id": str_prop("Optional supporting item ID"), "full": { "type": "boolean", "description": "Return the full record" } }),
+            required: &["id"],
+            handler: handle_handoff,
+            is_write: false,
+            destructive: false,
+            needs_collection: false,
+        },
+        ToolEntry {
+            name: "thing_handoff_search",
+            description: "Search supporting items in a handoff",
+            properties: json!({ "id": str_prop("Handoff ID"), "query": str_prop("Keyword query") }),
+            required: &["id", "query"],
+            handler: handle_handoff,
+            is_write: false,
+            destructive: false,
+            needs_collection: false,
+        },
         // Object tools (7)
         ToolEntry {
             name: "thing_search",
@@ -2247,8 +2702,8 @@ mod tests {
         let tools = result["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            43,
-            "expected 43 MCP tools, got {}",
+            46,
+            "expected 46 MCP tools, got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2404,6 +2859,257 @@ mod tests {
         let hits: Vec<Value> = serde_json::from_str(text).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0]["id"], "included");
+    }
+
+    #[tokio::test]
+    async fn test_handoff_unicode_excerpts_and_shortened_fields() {
+        let state = test_state();
+        let request = |name: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                "params": {"name": name, "arguments": arguments}
+            })
+        };
+        let (_, created) = call_mcp_with(&state, request("thing_handoff_create", json!({"handoff": {
+            "title":"Long", "goal":"😀".repeat(1001), "current_state":"Ready",
+            "done": ["Finished","Finished","Finished","Finished","Finished","Finished"],
+            "items":[{"id":"note","title":"Evidence","text": format!("{} needle {}", "a".repeat(500), "b".repeat(400))}]
+        }}))).await;
+        let record: Value =
+            serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let (_, brief) = call_mcp_with(
+            &state,
+            request("thing_handoff_get", json!({"id":record["id"]})),
+        )
+        .await;
+        let brief: Value =
+            serde_json::from_str(brief["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(brief["shortened_fields"], json!(["done", "goal"]));
+        assert_eq!(brief["goal"], "😀".repeat(1000));
+        let (_, hits) = call_mcp_with(
+            &state,
+            request(
+                "thing_handoff_search",
+                json!({"id":record["id"],"query":"needle"}),
+            ),
+        )
+        .await;
+        let hits: Value =
+            serde_json::from_str(hits["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(hits[0]["excerpt"].as_str().unwrap().contains("needle"));
+        let (_, invalid) = call_mcp_with(
+            &state,
+            request(
+                "thing_handoff_create",
+                json!({"handoff": {
+                    "title":"Too long","goal":"😀".repeat(12001),"current_state":"Ready"
+                }}),
+            ),
+        )
+        .await;
+        assert!(invalid.get("error").is_some() || invalid["result"]["isError"] == true);
+        for (goal, valid) in [("x".repeat(12000), true), ("x".repeat(12001), false)] {
+            let (_, response) = call_mcp_with(
+                &state,
+                request(
+                    "thing_handoff_create",
+                    json!({
+                        "handoff":{"title":"Boundary","goal":goal,"current_state":"Ready"}
+                    }),
+                ),
+            )
+            .await;
+            assert_eq!(
+                response.get("error").is_none() && response["result"]["isError"] != true,
+                valid
+            );
+        }
+        let (_, oversized) = call_mcp_with(&state, request("thing_handoff_create", json!({
+            "handoff":{"title":"Large","goal":"Goal","current_state":"Ready","done":vec!["x".repeat(12000); 23]}
+        }))).await;
+        assert!(oversized.get("error").is_some() || oversized["result"]["isError"] == true);
+        call_mcp_with(&state, request("thing_put", json!({
+            "collection":HANDOFF_COLLECTION,"object":{"id":"corrupt","format":"thingd-handoff/v1","title":"Bad","goal":42,"current_state":"Ready"}
+        }))).await;
+        let (_, corrupt) = call_mcp_with(
+            &state,
+            request("thing_handoff_get", json!({"id":"corrupt"})),
+        )
+        .await;
+        assert!(corrupt.get("error").is_some() || corrupt["result"]["isError"] == true);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires built Node CLI and native binding"]
+    async fn test_handoff_node_rust_persistent_interoperability() {
+        use std::process::Command;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = std::env::temp_dir().join(format!("thingd-interop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("database");
+        let input = dir.join("handoff.json");
+        std::fs::write(&input, r#"{"title":"Node origin","goal":"Transfer","current_state":"Ready","items":[{"id":"note","title":"Evidence","text":"Shared context"}]}"#).unwrap();
+        let cli = root.join("packages/thingd-cli/dist/index.js");
+        let native = root.join("packages/thingd-native/dist/thingd_native.node");
+        let run_node = |args: &[&str]| {
+            let out = Command::new("node")
+                .arg(&cli)
+                .args(args)
+                .arg("--path")
+                .arg(&db)
+                .args(["--driver", "native"])
+                .env("THINGD_NATIVE_PATH", &native)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "Node CLI failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        let created = run_node(&["handoff", "create", "--file", input.to_str().unwrap()]);
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().pool =
+            Arc::new(EnginePool::new(db.to_string_lossy().into_owned()));
+        let call = |name: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                "params": {"name": name, "arguments": arguments}
+            })
+        };
+        let (_, read) = call_mcp_with(
+            &state,
+            call("thing_handoff_get", json!({"id": created["id"]})),
+        )
+        .await;
+        let brief: Value =
+            serde_json::from_str(read["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(brief["title"], "Node origin");
+        assert!(brief["items"][0].get("text").is_none());
+        let (_, item) = call_mcp_with(
+            &state,
+            call(
+                "thing_handoff_get",
+                json!({"id": created["id"], "item_id":"note"}),
+            ),
+        )
+        .await;
+        let item: Value =
+            serde_json::from_str(item["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(item["text"], "Shared context");
+        let (_, hits) = call_mcp_with(
+            &state,
+            call(
+                "thing_handoff_search",
+                json!({"id": created["id"], "query":"Shared"}),
+            ),
+        )
+        .await;
+        let hits: Value =
+            serde_json::from_str(hits["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hits[0]["id"], "note");
+        let (_, rust) = call_mcp_with(
+            &state,
+            call(
+                "thing_handoff_create",
+                json!({"handoff": {
+                    "title": "Rust origin", "goal": "Transfer", "current_state": "Ready",
+                    "items": [{"id":"note", "title":"Evidence", "text":"From Rust"}]
+                }}),
+            ),
+        )
+        .await;
+        let rust_record: Value =
+            serde_json::from_str(rust["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        drop(state);
+        let node_read = run_node(&[
+            "handoff",
+            "get",
+            rust_record["id"].as_str().unwrap(),
+            "--full",
+        ]);
+        assert_eq!(node_read["items"][0]["text"], "From Rust");
+        let node_hits = run_node(&[
+            "handoff",
+            "search",
+            rust_record["id"].as_str().unwrap(),
+            "Rust",
+        ]);
+        assert_eq!(node_hits[0]["id"], "note");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_handoff_restrictions() {
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().mcp_config.read_only = true;
+        let request = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+            "params": {"name": "thing_handoff_create", "arguments": {
+                "handoff": {"title": "Test", "goal": "Goal", "current_state": "State"}
+            }}
+        });
+        let (_, response) = call_mcp_with(&state, request.clone()).await;
+        assert!(response.get("error").is_some() || response["result"]["isError"] == true);
+        let config = &mut Arc::get_mut(&mut state).unwrap().mcp_config;
+        config.read_only = false;
+        config.collection_allowlist = vec!["other".into()];
+        for body in [
+            request,
+            json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": 2,
+                "params": {"name": "thing_handoff_get", "arguments": {"id": "any"}}
+            }),
+        ] {
+            let (_, response) = call_mcp_with(&state, body).await;
+            assert!(response.get("error").is_some() || response["result"]["isError"] == true);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_handoff_shared_contract_cases() {
+        let state = test_state();
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../packages/thingd/test/handoff-cases.json"
+        ))
+        .unwrap();
+        for case in cases.as_array().unwrap() {
+            let (_, response) = call_mcp_with(&state, json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                "params": {"name": "thing_handoff_create", "arguments": {"handoff": case["handoff"]}}
+            })).await;
+            let success = response.get("error").is_none() && response["result"]["isError"] != true;
+            assert_eq!(success, case["valid"].as_bool().unwrap(), "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_handoff_round_trip() {
+        let state = test_state();
+        let (_, created) = call_mcp_with(
+            &state,
+            json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                "params": { "name": "thing_handoff_create", "arguments": { "handoff": {
+                    "title": "Checkout", "goal": "Guest checkout", "current_state": "Pending",
+                    "items": [{ "id": "payment", "title": "Payment", "text": "Retry failures" }]
+                }}}
+            }),
+        )
+        .await;
+        let snapshot: Value =
+            serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(snapshot["format"], "thingd-handoff/v1");
+        let (_, found) = call_mcp_with(&state, json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 2,
+            "params": { "name": "thing_handoff_search", "arguments": { "id": snapshot["id"], "query": "failures" }}
+        })).await;
+        let hits: Value =
+            serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hits[0]["id"], "payment");
     }
 
     #[tokio::test]

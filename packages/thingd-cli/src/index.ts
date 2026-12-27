@@ -116,6 +116,12 @@ export type ConnectionOptions = {
 const HELP_TEXT = `${logoLine()}Admin and operator CLI for thingd.
 
 Usage:
+  thingd handoff create --file <json-path|->
+  thingd handoff import --file <json-path|->
+  thingd handoff list [--limit <n>] [--offset <n>]
+  thingd handoff export <id>
+  thingd handoff get <id>
+  thingd handoff search <id> <query>
   thingd status [--url <url>]
   thingd tools --url <url>
   thingd install [--raw] [--claude] [--cursor] [--antigravity]
@@ -213,6 +219,8 @@ const BOOLEAN_FLAGS = new Set([
   "help",
   "json",
   "pretty",
+  "markdown",
+  "full",
   "allow-unauthenticated",
   "raw",
   "claude",
@@ -313,6 +321,12 @@ export async function runCli(
 
 async function runCommand(context: CliContext): Promise<void> {
   const command = requiredToken(context.parsed, 0, "command");
+
+  if (command === "handoff") {
+    const { runHandoff } = await import("./commands/handoff.js");
+    await runHandoff(context);
+    return;
+  }
 
   if (command === "status") {
     await runStatus(context);
@@ -1857,7 +1871,7 @@ function parseArgs(args: string[]): ParsedArgs {
       continue;
     }
 
-    if (!arg.startsWith("-")) {
+    if (arg === "-" || !arg.startsWith("-")) {
       tokens.push(arg);
       continue;
     }
@@ -1870,7 +1884,7 @@ function parseArgs(args: string[]): ParsedArgs {
       continue;
     }
 
-    if (next === undefined || next.startsWith("-")) {
+    if (next === undefined || (next !== "-" && next.startsWith("-"))) {
       booleans.add(name);
       continue;
     }

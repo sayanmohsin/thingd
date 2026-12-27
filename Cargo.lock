@@ -3510,6 +3510,7 @@ dependencies = [
  "serde_json",
  "thingd",
  "thingd-schema",
+ "time",
  "tokio",
  "tokio-stream",
  "tower",
