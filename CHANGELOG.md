@@ -9,6 +9,20 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.97.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.96.0...thingd-v0.97.0) (2026-12-27)
+
+
+### Features
+
+* add local agent handoff workflow ([cd5fb95](https://github.com/sayanmohsin/thingd/commit/cd5fb9542c5950fe8085a2c54d98dfd128a5e970))
+* add local agent handoffs and documentation ([400e401](https://github.com/sayanmohsin/thingd/commit/400e401679964031617fbf15c6f52c1b5511dd5b))
+
+
+### Bug Fixes
+
+* preserve query indexes across unrelated writes ([5070e41](https://github.com/sayanmohsin/thingd/commit/5070e41d8413e8dc190d4b803bb39e2a7f7b7de0))
+* resolve Rust clippy errors in handoff checks ([a7d93a7](https://github.com/sayanmohsin/thingd/commit/a7d93a70589cea1dd3cf6754fbda85cccb9cae1c))
+
 ## [0.96.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.95.2...thingd-v0.96.0) (2026-12-26)
 
 
