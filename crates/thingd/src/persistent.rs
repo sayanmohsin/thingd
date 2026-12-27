@@ -8834,11 +8834,11 @@ mod tests {
                 .unwrap()
                 .contains_key(&cache_key)
         );
-        assert!(
+        assert_eq!(
             engine
                 .list_objects(Some(&["indexed".into()]), &options)
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::new()
         );
     }
 

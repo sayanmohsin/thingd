@@ -488,17 +488,17 @@ fn handle_handoff(
             return Err(AppError::bad_request("Invalid handoff fields"));
         }
         let mut body = value.clone();
-        if let Some(provenance) = body.get("provenance") {
-            if !provenance.as_object().is_some_and(|o| {
+        if let Some(provenance) = body.get("provenance")
+            && !provenance.as_object().is_some_and(|o| {
                 o.keys()
                     .all(|k| ["source", "reference"].contains(&k.as_str()))
                     && handoff_text(&provenance["source"], 12000)
                     && provenance
                         .get("reference")
                         .is_none_or(|v| handoff_text(v, 12000))
-            }) {
-                return Err(AppError::bad_request("Invalid handoff provenance"));
-            }
+            })
+        {
+            return Err(AppError::bad_request("Invalid handoff provenance"));
         }
         for field in [
             "done",
@@ -574,8 +574,8 @@ fn handle_handoff(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::bad_request("Handoff ID required"))?;
     let reader = state.pool.get_reader(db_path);
-    let store = reader.lock();
-    let obj = store
+    let reader_guard = reader.lock();
+    let obj = reader_guard
         .get_object(HANDOFF_COLLECTION, id)?
         .ok_or_else(|| AppError::bad_request("Handoff not found"))?;
     let body: Value =
@@ -610,17 +610,16 @@ fn handle_handoff(
         "next_steps",
         "open_questions",
     ] {
-        if let Some(value) = body.get(field) {
-            if !value
+        if let Some(value) = body.get(field)
+            && !value
                 .as_array()
                 .is_some_and(|list| list.len() <= 50 && list.iter().all(|v| handoff_text(v, 12000)))
-            {
-                return Err(AppError::bad_request("Invalid stored handoff"));
-            }
+        {
+            return Err(AppError::bad_request("Invalid stored handoff"));
         }
     }
-    if let Some(value) = body.get("decisions") {
-        if !value.as_array().is_some_and(|list| {
+    if let Some(value) = body.get("decisions")
+        && !value.as_array().is_some_and(|list| {
             list.len() <= 50
                 && list.iter().all(|d| {
                     d.as_object().is_some_and(|o| {
@@ -634,19 +633,19 @@ fn handle_handoff(
                             })
                         })
                 })
-        }) {
-            return Err(AppError::bad_request("Invalid stored handoff"));
-        }
+        })
+    {
+        return Err(AppError::bad_request("Invalid stored handoff"));
     }
-    if let Some(p) = body.get("provenance") {
-        if !p.as_object().is_some_and(|o| {
+    if let Some(p) = body.get("provenance")
+        && !p.as_object().is_some_and(|o| {
             o.keys()
                 .all(|k| ["source", "reference"].contains(&k.as_str()))
                 && handoff_text(&p["source"], 12000)
                 && p.get("reference").is_none_or(|v| handoff_text(v, 12000))
-        }) {
-            return Err(AppError::bad_request("Invalid stored handoff"));
-        }
+        })
+    {
+        return Err(AppError::bad_request("Invalid stored handoff"));
     }
     let mut input = json!({});
     for field in [
@@ -719,7 +718,7 @@ fn handle_handoff(
                 hits.push((score, hit));
             }
         }
-        hits.sort_by(|a, b| b.0.cmp(&a.0));
+        hits.sort_by_key(|hit| std::cmp::Reverse(hit.0));
         json!(
             hits.into_iter()
                 .take(5)
