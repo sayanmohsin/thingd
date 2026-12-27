@@ -105,6 +105,15 @@ Use semantic branch prefixes such as `feature/<name>`, `fix/<name>`,
 
 ### Doc audit after every change
 
+Use `docs/capabilities.md` as the public capability index. When behavior changes,
+update the owning API contract or guide and adjust the index if availability or
+interfaces change. Search existing docs before adding a page. Link to the
+canonical explanation and remove superseded copies after checking references.
+When adding a capability, register its source paths in the catalog checker.
+Run `pnpm check:docs` and `pnpm test:docs-governance`. Review advisory duplicate
+and source-change findings against the implementation. Keep private planning
+and hosted business rules outside this repository.
+
 After any implementation, audit public docs for staleness. Derive MCP tool
 counts from the registries and generated metadata; historical counts are not
 the current contract. Check REST response shapes, SDK errors, and endpoint paths

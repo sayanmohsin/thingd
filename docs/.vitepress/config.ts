@@ -97,6 +97,7 @@ export default defineConfig({
           { text: "Quick Start", link: "/quickstart" },
           { text: "Schema Files", link: "/schema" },
           { text: "Why thingd?", link: "/why-thingd" },
+          { text: "Capability catalog", link: "/capabilities" },
           { text: "FAQ", link: "/faq" },
           { text: "Release Process", link: "/release" },
         ],

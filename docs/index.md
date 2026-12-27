@@ -31,7 +31,7 @@ features:
     <h2 id="build-title">Build on a useful set of primitives.</h2>
     <p class="home-lede">A record is only the beginning. Give your application a searchable knowledge base, an event history, and a reliable way to hand off work.</p>
     <div class="home-grid">
-      <article class="home-card"><span>01 / APPLICATIONS</span><h3>Keep context together</h3><p>Store notes, tasks, or customer records as objects, link related information, and search when you need it.</p><a href="/why-thingd.html">See what’s included →</a></article>
+      <article class="home-card"><span>01 / APPLICATIONS</span><h3>Keep context together</h3><p>Store notes, tasks, or customer records as objects, link related information, and search when you need it.</p><a href="/capabilities.html">Explore capabilities →</a></article>
       <article class="home-card"><span>02 / BACKGROUND WORK</span><h3>Turn intent into action</h3><p>Queue jobs for workers and use events to record what happened along the way.</p><a href="/guides/queues.html">Explore queues →</a></article>
       <article class="home-card"><span>03 / AI AGENTS</span><h3>Carry work between agents</h3><p>Save a task briefing with decisions and supporting context, then continue it through the CLI or MCP.</p><a href="/guides/agent-handoffs.html">Explore agent handoffs →</a></article>
     </div>

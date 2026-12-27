@@ -1,9 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 
-const trackedFiles = execFileSync("git", ["ls-files"], { encoding: "utf8" })
-  .trim()
-  .split("\n")
+const publicFiles = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], { encoding: "utf8" })
+  .split("\0")
   .filter((file) => Boolean(file) && existsSync(file));
 
 const forbiddenPaths = [
@@ -21,7 +20,7 @@ const forbiddenContent = [
 
 const violations = [];
 
-for (const file of trackedFiles) {
+for (const file of publicFiles) {
   if (forbiddenPaths.some((pattern) => pattern.test(file))) {
     violations.push(`${file}: private planning path is not allowed in public thingd`);
     continue;
@@ -46,5 +45,5 @@ if (violations.length > 0) {
   }
   process.exitCode = 1;
 } else {
-  console.log(`Public documentation boundary check passed (${trackedFiles.length} tracked files).`);
+  console.log(`Public documentation boundary check passed (${publicFiles.length} repository files).`);
 }

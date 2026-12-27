@@ -42,6 +42,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: ./.github/actions/setup-pnpm
         with:
           lockfile: pnpm-lock.yaml
@@ -52,11 +54,17 @@ jobs:
           pnpm check
           pnpm check:actions
           pnpm check:docs
+          pnpm test:docs-governance
           pnpm check:cargo-versions
           pnpm test:publish-manifests
           node --test scripts/sync-cargo-local-dependency-versions.test.mjs
           pnpm docs:metadata
           git diff --exit-code -- docs/.generated/mcp-metadata.json
+      - name: Review capability documentation changes
+        if: github.event_name == 'pull_request'
+        env:
+          DOCS_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/check-capability-docs.mjs --base "$DOCS_BASE_SHA"
       - name: Set up documentation workspace
         uses: ./.github/actions/setup-pnpm
         with:

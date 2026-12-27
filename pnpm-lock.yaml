@@ -201,8 +201,8 @@ importers:
         specifier: 1.66.1
         version: 1.66.1
       '@sayanmohsin/nice-code':
-        specifier: 0.4.2
-        version: 0.4.2
+        specifier: 0.5.0
+        version: 0.5.0
       '@thingd/native':
         specifier: file:packages/thingd-native
         version: link:packages/thingd-native
@@ -1071,8 +1071,8 @@ packages:
   '@rolldown/pluginutils@1.1.2':
     resolution: {integrity: sha512-9r1cDtD0TxNBF9lVoW3Xj29xy+K+6581w4SN++wpqCDp+PG7i6hL1iU6H3pxy0ULkApALahn4s8uvN/AsKAIWA==}
 
-  '@sayanmohsin/nice-code@0.4.2':
-    resolution: {integrity: sha512-n5uVJC31lrWPCp1H5s9ypLUi11uVljkB7GVAOsg/jI//hxC8wAiV2nB8d1cg8qapAwcBns0VDcEM5gMiNUwM9g==}
+  '@sayanmohsin/nice-code@0.5.0':
+    resolution: {integrity: sha512-UQ6dNgSB8c1Ld+h2HdHr68GEtZOGQFyNf1Vv1srQ3jciPFaLZTJHYTH6iuhiNpFCwbPGi2kkeTE5oAxytTohnQ==}
     engines: {node: '>=20'}
     hasBin: true
 
@@ -3008,7 +3008,7 @@ snapshots:
 
   '@rolldown/pluginutils@1.1.2': {}
 
-  '@sayanmohsin/nice-code@0.4.2': {}
+  '@sayanmohsin/nice-code@0.5.0': {}
 
   '@sindresorhus/is@4.6.0': {}
 
