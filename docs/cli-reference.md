@@ -406,3 +406,17 @@ Full API reference: [api-spec/](./api-spec/)
 
 See [Local handoffs](api-spec/handoff.md) for creating, reading and searching
 handoffs with the CLI and MCP.
+
+| Command | Purpose |
+| --- | --- |
+| `thingd handoff create --file <path\|->` | Save a JSON snapshot. |
+| `thingd handoff get <id> [--full\|--item <item-id>] [--markdown]` | Read a brief, the full snapshot, or one item. |
+| `thingd handoff search <id> <query>` | Search supporting items by keyword. |
+| `thingd handoff list [--limit <n>] [--offset <n>]` | List saved snapshots. |
+| `thingd handoff export <id>` | Print a portable JSON document. |
+| `thingd handoff import --file <path\|->` | Create a snapshot from an exported document. |
+
+Use `--path <database>` and `--driver native` for a persistent local store.
+`--full` and `--item` cannot be combined. Single-item reads use JSON, so
+`--item` cannot be combined with `--markdown`. The list limit defaults to 20
+and accepts 1–100. The offset defaults to 0.

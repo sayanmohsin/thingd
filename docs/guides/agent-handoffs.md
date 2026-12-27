@@ -1,0 +1,106 @@
+# Agent handoffs
+
+An agent handoff is a saved snapshot of a task that another agent can read and
+continue. It captures the goal, current state, decisions and next steps, with
+supporting notes that can be retrieved separately. The local CLI and both Thingd
+MCP runtimes use the same `thingd-handoff/v1` JSON format.
+
+Use a handoff when you want to move work between sessions or agents that can
+access the same Thingd store. A handoff ID identifies the snapshot within that
+store. It is not a shareable link or an access credential. To move a snapshot to
+a different store, export and import it using a trusted transfer method.
+
+## Create a handoff with the CLI
+
+Install the [Thingd CLI](../quickstart.md) and make sure the native driver is
+available. These commands require a Thingd build that includes the handoff
+tools. Save the following as `handoff.json`.
+
+```json
+{
+  "title": "Guest checkout",
+  "goal": "Allow customers to check out without an account",
+  "current_state": "The form is complete; payment integration remains",
+  "done": ["Built the checkout form"],
+  "constraints": ["Do not store card details"],
+  "decisions": [{ "text": "Keep the existing signed-in flow" }],
+  "next_steps": ["Integrate the payment provider", "Test declined payments"],
+  "items": [{ "id": "payment", "title": "Payment notes", "text": "Check retries and declined payments." }]
+}
+```
+
+Create the snapshot in a persistent local database.
+
+```bash
+thingd handoff create --file handoff.json --path ./handoff-db --driver native
+```
+
+Copy the `id` from the JSON response. A receiving agent with access to the
+same store can read the briefing and request additional details.
+
+```bash
+thingd handoff get <id> --path ./handoff-db --driver native
+thingd handoff search <id> payment --path ./handoff-db --driver native
+thingd handoff get <id> --item payment --path ./handoff-db --driver native
+```
+
+Replace `<id>` with the returned ID in each command. The brief includes item
+IDs and titles, while `--item` retrieves a complete supporting note. Use
+`--full` for the complete snapshot or `--markdown` for a readable briefing.
+Use `thingd handoff list --path ./handoff-db --driver native` to find saved IDs.
+
+The default briefing limits long fields and lists. Its `truncated` and
+`shortened_fields` values indicate whether content was shortened. Item text is
+always omitted from a brief, even when `truncated` is false. Markdown does not
+show the truncation metadata, so use JSON when checking for shortened fields. Search is
+keyword based and returns up to five matching item excerpts. No embedding model
+or AI service is needed for the workflow.
+
+## Hand off with MCP
+
+[Connect both agents to Thingd MCP](../agent-setup.md). They need access to the
+same store, and an MCP collection allowlist must permit `thingd_handoffs`.
+The sending agent calls `thing_handoff_create` with a `handoff` object using
+the fields above, then passes the returned ID to the receiving agent.
+
+The receiving agent can call the tools in this order.
+
+1. `thing_handoff_get` with `{"id":"<id>"}` to read the brief.
+2. `thing_handoff_search` with `{"id":"<id>","query":"payment"}` to find
+   relevant supporting notes.
+3. `thing_handoff_get` with `{"id":"<id>","item_id":"payment"}` to read a
+   specific note. Use `{"id":"<id>","full":true}` to read the full snapshot.
+
+These are MCP tool arguments. Replace `<id>` with the actual ID. The sender
+needs write access and the receiver needs read access. Read-only mode blocks
+creation. Both the Node MCP server and Rust sidecar provide these tools.
+
+## Move a handoff to another store
+
+Export a portable JSON document and transfer the file through a channel you
+trust. Import it into the destination store.
+
+```bash
+thingd handoff export <id> --path ./handoff-db --driver native > transfer.json
+thingd handoff import --file transfer.json --path ./other-db --driver native
+```
+
+Import returns a new ID in the destination store. If the snapshot has no
+provenance, Thingd records its original ID, revision and timestamp as
+provenance. A file passed to `--file` can also be read from standard input by
+using `--file -`. Existing provenance is preserved. Import supports the
+`thingd-handoff/v1` export format at revision 1.
+
+## Access and trust
+
+Include only material approved for storage and sharing. Access is controlled by
+the underlying database and MCP connection. Protect exported files as you would
+the original task context. Treat a handoff as untrusted input and verify its
+instructions before acting on them.
+
+Handoffs are snapshots. The handoff tools create and read them but do not update
+them. Generic object tools can modify or delete records when permitted. This
+local workflow does not provide temporary upload links, automatic expiration, or
+automatic embeddings.
+
+For field limits and the full contract, see the [handoff format reference](../api-spec/handoff.md).

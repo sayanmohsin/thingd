@@ -33,7 +33,7 @@ features:
     <div class="home-grid">
       <article class="home-card"><span>01 / APPLICATIONS</span><h3>Keep context together</h3><p>Store notes, tasks, or customer records as objects, link related information, and search when you need it.</p><a href="/why-thingd.html">See what’s included →</a></article>
       <article class="home-card"><span>02 / BACKGROUND WORK</span><h3>Turn intent into action</h3><p>Queue jobs for workers and use events to record what happened along the way.</p><a href="/guides/queues.html">Explore queues →</a></article>
-      <article class="home-card"><span>03 / AI AGENTS</span><h3>Make data usable by agents</h3><p>Give an MCP client tools to find context, manage objects, and work with queues.</p><a href="/agent-setup.html">Connect an agent →</a></article>
+      <article class="home-card"><span>03 / AI AGENTS</span><h3>Carry work between agents</h3><p>Save a task briefing with decisions and supporting context, then continue it through the CLI or MCP.</p><a href="/guides/agent-handoffs.html">Explore agent handoffs →</a></article>
     </div>
   </section>
 
@@ -44,6 +44,7 @@ features:
       <a href="/bun-native.html"><strong>Use Bun 1.5</strong><span>Run the Rust native engine in your Bun process</span><b aria-hidden="true">↗</b></a>
       <a href="/docker-runtime.html"><strong>Run a sidecar</strong><span>Use the self-hosted REST and MCP server</span><b aria-hidden="true">↗</b></a>
       <a href="/agent-setup.html"><strong>Connect your agent</strong><span>Set up an MCP client and discover tools</span><b aria-hidden="true">↗</b></a>
+      <a href="/guides/agent-handoffs.html"><strong>Hand off a task</strong><span>Save and retrieve context for another agent</span><b aria-hidden="true">↗</b></a>
     </div>
   </section>
 

@@ -19,6 +19,9 @@ thingd is a high-performance object-first data engine built for modern applicati
 
 thingd stores versioned JSON objects in collections, with built-in durable queues, append-only event streams, and full-text search — no stitching together separate infrastructure. The same API works in-memory, persisted locally, or connected to a remote sidecar.
 
+Use [agent handoffs](./docs/guides/agent-handoffs.md) to save a task briefing
+locally and continue it in another session through the CLI or MCP.
+
 ### Connector boundary
 
 Thingd connectors import data from external sources into Thingd. The public

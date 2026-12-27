@@ -34,6 +34,7 @@ routes, not a separate registry.
 - [Data Model](data-model.md) — entity definitions: objects, events, queues, links
 - [REST API](rest-api.md) — HTTP endpoints for app SDKs
 - [MCP Tools](mcp-tools.md) — tool schemas for AI agents
+- [Handoff Format](handoff.md) — local snapshots and retrieval limits
 - [Search](search.md) — Tantivy query syntax, filters, scoring
 - [Errors](errors.md) — error codes, HTTP mapping, MCP error format
 - [Scheduler](scheduler.md) — Node SDK scheduler API and MCP tools
@@ -60,7 +61,7 @@ routes, not a separate registry.
           ▼            ▼            ▼            ▼            ▼
     ┌─────────────────────────────────────────────────────────────┐
     │           Protocol Adapters (per-language)                   │
-    │  REST API (/v1/*)  │  MCP Server (42 sidecar / 52 Node tools) │
+    │  REST API (/v1/*)  │  MCP Server (46 sidecar / 56 Node tools) │
     └─────────────────────────┬───────────────────────────────────┘
                               │
                   ┌───────────┼───────────┐
