@@ -32,9 +32,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             )?;
             populate(&mut store, size)?;
             println!(
-                "backend={backend_name} os={} arch={} storage=temporary-disk",
+                "backend={backend_name} os={} arch={} storage=temporary-disk write_scope={}",
                 std::env::consts::OS,
-                std::env::consts::ARCH
+                std::env::consts::ARCH,
+                if std::env::var_os("THINGD_PROFILE_UNRELATED_WRITE").is_some() {
+                    "unrelated_collection"
+                } else {
+                    "indexed_collection"
+                }
             );
             for field in [
                 "selectiveIndexed",
@@ -99,6 +104,11 @@ fn profile_case(
         ..ListObjectsOptions::default()
     };
     let expected = expected_ids(size, field, offset);
+    let unrelated_write = std::env::var_os("THINGD_PROFILE_UNRELATED_WRITE").is_some();
+    if unrelated_write {
+        // Prime the cache before measuring writes to a different collection.
+        store.list_objects(Some(&["filter-profile".to_string()]), &options)?;
+    }
     let mut cold = Vec::with_capacity(COLD_SAMPLES);
     let mut cold_rows = Vec::new();
     for _ in 0..COLD_SAMPLES {
@@ -127,7 +137,7 @@ fn profile_case(
     } else {
         size.div_ceil(2)
     };
-    let cold_records_examined = if indexed {
+    let cold_records_examined = if indexed && !unrelated_write {
         size + if uses_postings {
             posting_size
         } else {
@@ -190,6 +200,11 @@ fn validate_rows(
 }
 
 fn refresh_indexed_cache(store: &mut PersistentEngine, size: usize) -> Result<(), Box<dyn Error>> {
+    // Optional mixed-workload scenario: writes to a different collection.
+    if std::env::var_os("THINGD_PROFILE_UNRELATED_WRITE").is_some() {
+        store.put_object(MemoryObject::new("other-collection", "write", "{}"))?;
+        return Ok(());
+    }
     let index = size.saturating_sub(1);
     let selective = if index.is_multiple_of(100) {
         "needle"

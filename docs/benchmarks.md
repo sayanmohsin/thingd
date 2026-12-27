@@ -824,13 +824,21 @@ The declared selective index stays fast after its lazy cache is rebuilt, while
 the unindexed selective predicate checks more rows and gets slower with offset.
 At 50% selectivity, indexed fields fall back to scans; rebuilding that cache
 adds cost without improving the result. The lazy postings cache is
-process-local and rebuilt after object/index mutations and on first use after
-reopen. This is local directional evidence, not a performance guarantee. Run:
+process-local and rebuilt after mutations to the indexed collection or index
+definitions and on first use after reopen. Writes to unrelated collections and
+event-only batches preserve the cache. This is local directional evidence, not
+a performance guarantee. Run:
 
 ```bash
 cargo run --release -p thingd --no-default-features --features persistent \
   --example list_filter_profile
 ```
+
+Set `THINGD_PROFILE_UNRELATED_WRITE=1` to measure a mixed workload that writes
+to another collection before each query. The cache is primed before sampling.
+On the same host, the 100,000-object selective indexed first page had p95 of
+3.29 ms on RocksDB and 2.83 ms on ThingDB across 30 samples. The ordinary
+profile still measures invalidation from writes to the indexed collection.
 
 ## Node.js SDK benchmark
 
