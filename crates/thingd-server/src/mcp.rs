@@ -348,6 +348,410 @@ fn handle_thing_search(
 
 const HANDOFF_COLLECTION: &str = "thingd_handoffs";
 
+fn normalize_handoff_context(input: &Value) -> Result<Value, AppError> {
+    let invalid = || AppError::bad_request("Invalid handoff context");
+    let object = input.as_object().ok_or_else(invalid)?;
+    if object.keys().any(|k| k != "fields" && k != "source")
+        || input.to_string().len() > 256 * 1024
+        || (!object.contains_key("fields") && !object.contains_key("source"))
+    {
+        return Err(invalid());
+    }
+    let fields = input.get("fields").cloned().unwrap_or(json!({}));
+    let fields = fields.as_object().ok_or_else(invalid)?;
+    let allowed = [
+        "title",
+        "goal",
+        "current_state",
+        "done",
+        "in_progress",
+        "constraints",
+        "limitations",
+        "next_steps",
+        "open_questions",
+        "decisions",
+        "items",
+        "provenance",
+    ];
+    if fields.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return Err(invalid());
+    }
+    let text_ok = |v: &Value, max: usize| {
+        v.as_str()
+            .is_some_and(|s| !s.is_empty() && s.chars().count() <= max)
+    };
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "title" => text_ok(value, 200),
+            "goal" | "current_state" => text_ok(value, 12000),
+            "done" | "in_progress" | "constraints" | "limitations" | "next_steps"
+            | "open_questions" => value
+                .as_array()
+                .is_some_and(|a| a.len() <= 50 && a.iter().all(|v| text_ok(v, 12000))),
+            "decisions" => value.as_array().is_some_and(|a| {
+                a.len() <= 50
+                    && a.iter().all(|v| {
+                        v.as_object().is_some_and(|o| {
+                            o.keys()
+                                .all(|k| ["text", "reason", "rejected"].contains(&k.as_str()))
+                        }) && text_ok(&v["text"], 12000)
+                            && v.get("reason").is_none_or(|r| text_ok(r, 12000))
+                            && v.get("rejected").is_none_or(|r| {
+                                r.as_array().is_some_and(|l| {
+                                    l.len() <= 50 && l.iter().all(|s| text_ok(s, 12000))
+                                })
+                            })
+                    })
+            }),
+            "items" => value.as_array().is_some_and(|a| {
+                let mut ids = std::collections::HashSet::new();
+                a.len() <= 10
+                    && a.iter().all(|v| {
+                        v.as_object().is_some_and(|o| {
+                            o.keys()
+                                .all(|k| ["id", "title", "text"].contains(&k.as_str()))
+                        }) && text_ok(&v["id"], 200)
+                            && text_ok(&v["title"], 12000)
+                            && text_ok(&v["text"], 12000)
+                            && ids.insert(v["id"].as_str().unwrap_or_default())
+                    })
+            }),
+            "provenance" => {
+                value.as_object().is_some_and(|o| {
+                    o.keys()
+                        .all(|k| ["source", "reference"].contains(&k.as_str()))
+                }) && text_ok(&value["source"], 12000)
+                    && value.get("reference").is_none_or(|r| text_ok(r, 12000))
+            },
+            _ => false,
+        };
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    let mut extracted = serde_json::Map::new();
+    if let Some(source) = input.get("source") {
+        let source_obj = source.as_object().ok_or_else(invalid)?;
+        if source_obj.keys().any(|k| k != "format" && k != "text")
+            || !matches!(source["format"].as_str(), Some("markdown" | "text"))
+            || !text_ok(&source["text"], 12000)
+        {
+            return Err(invalid());
+        }
+        if source["format"] == "markdown" {
+            let mut section: Option<&str> = None;
+            for line in source["text"].as_str().unwrap_or_default().lines() {
+                let level = line.chars().take_while(|c| *c == '#').count();
+                if (1..=6).contains(&level)
+                    && line.as_bytes().get(level) == Some(&b' ')
+                    && !line[level + 1..].trim().is_empty()
+                {
+                    let name = line[level..].trim();
+                    section = match name.to_lowercase().as_str() {
+                        "title" => Some("title"),
+                        "goal" => Some("goal"),
+                        "current state" => Some("current_state"),
+                        "next steps" => Some("next_steps"),
+                        "constraints" => Some("constraints"),
+                        "done" => Some("done"),
+                        _ => None,
+                    };
+                    if level == 1 && section.is_none() {
+                        extracted.entry("title").or_insert_with(|| json!(name));
+                    }
+                } else if let Some(key) = section {
+                    let trimmed = line.trim();
+                    let content = trimmed
+                        .strip_prefix(['-', '*'])
+                        .filter(|rest| rest.starts_with(char::is_whitespace))
+                        .map_or(trimmed, str::trim_start);
+                    if content.is_empty() {
+                        continue;
+                    }
+                    if matches!(key, "next_steps" | "constraints" | "done") {
+                        let list = extracted.entry(key).or_insert_with(|| json!([]));
+                        if let Some(a) = list.as_array_mut() {
+                            a.push(json!(content));
+                        }
+                    } else {
+                        let previous = extracted
+                            .get(key)
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let combined = if previous.is_empty() {
+                            content.to_string()
+                        } else {
+                            format!("{previous}\n{content}")
+                        };
+                        extracted.insert(key.into(), json!(combined));
+                    }
+                }
+            }
+        }
+    }
+    if extracted
+        .get("title")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.chars().count() > 200)
+    {
+        extracted.remove("title");
+    }
+    for key in ["next_steps", "constraints", "done"] {
+        if let Some(list) = extracted.get_mut(key).and_then(Value::as_array_mut) {
+            list.truncate(50);
+        }
+    }
+    let mut conflicts = Vec::new();
+    for (key, value) in fields {
+        if extracted.get(key).is_some_and(|old| old != value) {
+            conflicts.push(key.clone());
+        }
+        extracted.insert(key.clone(), value.clone());
+    }
+    if fields.is_empty() && input.get("source").is_none() {
+        return Err(invalid());
+    }
+    let mut result = json!({"fields": extracted, "conflicts": conflicts});
+    if let Some(source) = input.get("source") {
+        result["source"] = source.clone();
+    }
+    Ok(result)
+}
+
+fn handoff_revision_id(id: &str, revision: u64) -> String {
+    format!("handoff-revision:{id}:{revision}")
+}
+
+fn handoff_context_result(record: &Value, markdown: bool) -> Value {
+    if !markdown {
+        return json!({"content": [{"type": "text", "text": record.to_string()}], "structuredContent": record});
+    }
+    let fields = &record["fields"];
+    let mut text = format!(
+        "# {}\n\nID: {} · Revision: {}\n",
+        fields["title"].as_str().unwrap_or("Handoff"),
+        record["id"].as_str().unwrap_or_default(),
+        record["revision"]
+    );
+    for (key, label) in [
+        ("goal", "Goal"),
+        ("current_state", "Current state"),
+        ("done", "Done"),
+        ("in_progress", "In progress"),
+        ("constraints", "Constraints"),
+        ("limitations", "Limitations"),
+        ("next_steps", "Next steps"),
+        ("open_questions", "Open questions"),
+    ] {
+        if let Some(value) = fields.get(key) {
+            let content = if let Some(list) = value.as_array() {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| format!("- {s}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                value.as_str().unwrap_or_default().to_string()
+            };
+            if !content.is_empty() {
+                text.push_str("\n## ");
+                text.push_str(label);
+                text.push_str("\n\n");
+                text.push_str(&content);
+                text.push('\n');
+            }
+        }
+    }
+    if let Some(decisions) = fields["decisions"].as_array().filter(|a| !a.is_empty()) {
+        let lines = decisions
+            .iter()
+            .map(|d| {
+                let reason = d["reason"]
+                    .as_str()
+                    .map(|r| format!(" — {r}"))
+                    .unwrap_or_default();
+                let rejected = d["rejected"]
+                    .as_array()
+                    .filter(|a| !a.is_empty())
+                    .map(|a| {
+                        format!(
+                            " (Rejected: {})",
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                    .unwrap_or_default();
+                format!(
+                    "- {}{reason}{rejected}",
+                    d["text"].as_str().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str("\n## Decisions\n\n");
+        text.push_str(&lines);
+        text.push('\n');
+    }
+    if let Some(items) = fields["items"].as_array().filter(|a| !a.is_empty()) {
+        let lines = items
+            .iter()
+            .map(|i| {
+                format!(
+                    "- {} ({})",
+                    i["title"].as_str().unwrap_or_default(),
+                    i["id"].as_str().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str("\n## Supporting context\n\n");
+        text.push_str(&lines);
+        text.push('\n');
+    }
+    if let Some(source) = record["source"]["text"].as_str() {
+        text.push_str("\n## Original source\n\n");
+        text.push_str(source);
+        text.push('\n');
+    }
+    if let Some(source) = fields["provenance"]["source"].as_str() {
+        let reference = fields["provenance"]["reference"]
+            .as_str()
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        text.push_str("\n## Provenance\n\n");
+        text.push_str(source);
+        text.push_str(&reference);
+        text.push('\n');
+    }
+    if text.chars().count() > 4000 {
+        text = text.chars().take(4000).collect();
+        text.push_str("\n\n[Brief shortened. Request JSON for the full handoff.]\n");
+    }
+    json!({"content": [{"type": "text", "text": text}]})
+}
+
+fn handle_handoff_context(
+    state: &AppState,
+    name: &str,
+    args: &Value,
+    db_path: &str,
+) -> Result<Value, AppError> {
+    let invalid = || AppError::bad_request("Invalid handoff context");
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map_err(|e| AppError::internal(e.to_string()))?;
+    let mut writes = Vec::new();
+    let record = if name == "thing_handoff_create" {
+        let context = normalize_handoff_context(args.get("handoff").ok_or_else(invalid)?)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record = context;
+        record["id"] = json!(id);
+        record["format"] = json!("thingd-handoff/v2");
+        record["revision"] = json!(1);
+        record["created_at"] = json!(now);
+        record["updated_at"] = json!(now);
+        let rid = handoff_revision_id(&id, 1);
+        let mut snapshot = record.clone();
+        snapshot["id"] = json!(rid);
+        snapshot["handoff_id"] = json!(id);
+        writes.push(json!({"collection": HANDOFF_COLLECTION, "id": id, "body": record, "expectedVersion": 0}));
+        writes.push(json!({"collection": HANDOFF_COLLECTION, "id": rid, "body": snapshot, "expectedVersion": 0}));
+        record
+    } else {
+        let id = args["id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && !s.starts_with("handoff-revision:"))
+            .ok_or_else(invalid)?;
+        let expected = args["expected_revision"]
+            .as_u64()
+            .filter(|v| *v > 0)
+            .ok_or_else(invalid)?;
+        let (head, version, context) = {
+            let reader = state.pool.get_reader(db_path);
+            let guard = reader.lock();
+            let obj = guard
+                .get_object(HANDOFF_COLLECTION, id)?
+                .ok_or_else(|| AppError::bad_request("Handoff not found"))?;
+            let head: Value = serde_json::from_str(&obj.body).map_err(|_| invalid())?;
+            if head["revision"].as_u64() != Some(expected) {
+                return Err(AppError::conflict(format!(
+                    "Handoff revision conflict: current revision {}",
+                    head["revision"]
+                )));
+            }
+            let context = match (
+                args.get("input"),
+                args.get("restore_revision").and_then(Value::as_u64),
+            ) {
+                (Some(input), None) => normalize_handoff_context(input)?,
+                (None, Some(rev)) if rev > 0 => {
+                    let rid = handoff_revision_id(id, rev);
+                    let old = if let Some(snapshot) = guard.get_object(HANDOFF_COLLECTION, &rid)? {
+                        serde_json::from_str::<Value>(&snapshot.body).map_err(|_| invalid())?
+                    } else if rev == 1 && head["format"] == "thingd-handoff/v1" {
+                        head.clone()
+                    } else {
+                        return Err(AppError::bad_request("Handoff revision not found"));
+                    };
+                    if old["format"] == "thingd-handoff/v2" {
+                        old
+                    } else {
+                        let mut fields = serde_json::Map::new();
+                        for key in [
+                            "title",
+                            "goal",
+                            "current_state",
+                            "done",
+                            "in_progress",
+                            "constraints",
+                            "limitations",
+                            "next_steps",
+                            "open_questions",
+                            "decisions",
+                            "items",
+                            "provenance",
+                        ] {
+                            if let Some(v) = old.get(key) {
+                                fields.insert(key.into(), v.clone());
+                            }
+                        }
+                        normalize_handoff_context(&json!({"fields": fields}))?
+                    }
+                },
+                _ => return Err(invalid()),
+            };
+            (head, obj.version, context)
+        };
+        if head["format"] != "thingd-handoff/v1" && head["format"] != "thingd-handoff/v2" {
+            return Err(invalid());
+        }
+        let revision = expected.checked_add(1).ok_or_else(invalid)?;
+        let mut record = json!({"id": id, "format": "thingd-handoff/v2", "revision": revision,
+            "created_at": head["created_at"], "updated_at": now, "fields": context["fields"], "conflicts": context["conflicts"]});
+        if let Some(source) = context.get("source") {
+            record["source"] = source.clone();
+        }
+        let rid = handoff_revision_id(id, revision);
+        let mut snapshot = record.clone();
+        snapshot["id"] = json!(rid);
+        snapshot["handoff_id"] = json!(id);
+        writes.push(json!({"collection": HANDOFF_COLLECTION, "id": id, "body": record, "expectedVersion": version}));
+        writes.push(json!({"collection": HANDOFF_COLLECTION, "id": rid, "body": snapshot, "expectedVersion": 0}));
+        if head["format"] == "thingd-handoff/v1" {
+            let first = handoff_revision_id(id, 1);
+            let mut snapshot = head;
+            snapshot["id"] = json!(first);
+            snapshot["handoff_id"] = json!(id);
+            writes.push(json!({"collection": HANDOFF_COLLECTION, "id": first, "body": snapshot, "expectedVersion": 0}));
+        }
+        record
+    };
+    handle_thing_atomic_write(state, name, &json!({"writes": writes}), db_path)?;
+    Ok(handoff_context_result(&record, false))
+}
+
 fn handoff_text(value: &Value, max: usize) -> bool {
     value
         .as_str()
@@ -456,6 +860,14 @@ fn handle_handoff(
     let collection = &state.mcp_config.collection_allowlist;
     if !collection.is_empty() && !collection.iter().any(|c| c == HANDOFF_COLLECTION) {
         return Err(AppError::bad_request("Handoff collection is not allowed"));
+    }
+    if name == "thing_handoff_update"
+        || (name == "thing_handoff_create"
+            && args["handoff"]
+                .as_object()
+                .is_some_and(|o| o.contains_key("fields") || o.contains_key("source")))
+    {
+        return handle_handoff_context(state, name, args, db_path);
     }
     if name == "thing_handoff_create" {
         let value = args
@@ -573,6 +985,9 @@ fn handle_handoff(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::bad_request("Handoff ID required"))?;
+    if id.starts_with("handoff-revision:") {
+        return Err(AppError::bad_request("Invalid handoff ID"));
+    }
     let reader = state.pool.get_reader(db_path);
     let reader_guard = reader.lock();
     let obj = reader_guard
@@ -580,6 +995,46 @@ fn handle_handoff(
         .ok_or_else(|| AppError::bad_request("Handoff not found"))?;
     let body: Value =
         serde_json::from_str(&obj.body).map_err(|_| AppError::bad_request("Invalid handoff"))?;
+    let mut body = if let Some(revision) = args.get("revision").and_then(Value::as_u64) {
+        if revision == 0 {
+            return Err(AppError::bad_request("Invalid handoff revision"));
+        }
+        let rid = handoff_revision_id(id, revision);
+        if let Some(snapshot) = reader_guard.get_object(HANDOFF_COLLECTION, &rid)? {
+            let mut value: Value = serde_json::from_str(&snapshot.body)
+                .map_err(|_| AppError::bad_request("Invalid handoff"))?;
+            value["id"] = json!(id);
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove("handoff_id");
+            }
+            value
+        } else if revision == 1 && body["format"] == "thingd-handoff/v1" {
+            body
+        } else {
+            return Err(AppError::bad_request("Handoff revision not found"));
+        }
+    } else {
+        body
+    };
+    if body["format"] == "thingd-handoff/v2" {
+        if name == "thing_handoff_search" {
+            body = json!({"format": "thingd-handoff/v1", "title": "Handoff", "goal": "Search",
+                "current_state": "Search", "items": body["fields"].get("items").cloned().unwrap_or(json!([]))});
+        } else if let Some(item_id) = args["item_id"].as_str() {
+            let item = body["fields"]["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|item| item["id"] == item_id)
+                .ok_or_else(|| AppError::bad_request("Handoff item not found"))?;
+            return Ok(handoff_context_result(item, false));
+        } else {
+            return Ok(handoff_context_result(
+                &body,
+                args["full"] != true && args["format"] != "json",
+            ));
+        }
+    }
     if body["format"] != "thingd-handoff/v1" {
         return Err(AppError::bad_request("Handoff not found"));
     }
@@ -736,8 +1191,15 @@ fn handle_handoff(
                 .into_iter()
                 .find(|item| item["id"] == item_id)
                 .ok_or_else(|| AppError::bad_request("Handoff item not found"))?
-        } else if args.get("full").and_then(Value::as_bool) == Some(true) {
-            stored_object_value(&obj)
+        } else if args["format"] == "markdown" {
+            return Ok(handoff_context_result(
+                &json!({"id": id, "revision": body["revision"], "fields": body}),
+                true,
+            ));
+        } else if args.get("full").and_then(Value::as_bool) == Some(true)
+            || args["format"] == "json"
+        {
+            body
         } else {
             handoff_brief(&body)
         }
@@ -781,6 +1243,15 @@ fn stored_object_value(obj: &thingd::MemoryObject) -> Value {
     Value::Object(body)
 }
 
+fn assert_object_write_allowed(collection: &str) -> Result<(), AppError> {
+    if collection == HANDOFF_COLLECTION {
+        return Err(AppError::bad_request(
+            "Use the handoff tools to modify the protected handoff collection",
+        ));
+    }
+    Ok(())
+}
+
 fn handle_thing_put(
     state: &AppState,
     tool_name: &str,
@@ -790,6 +1261,9 @@ fn handle_thing_put(
     let e = state.pool.get_writer(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
+    if tool_name == "thing_put" {
+        assert_object_write_allowed(&collection)?;
+    }
     let obj = args.get("object").cloned().unwrap_or(json!({}));
     let id = obj.get("id").and_then(|v| v.as_str()).unwrap_or("new");
     let mut memory_obj = thingd::MemoryObject::new(collection, id.to_string(), obj.to_string());
@@ -827,6 +1301,7 @@ fn handle_thing_delete(
     let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
+    assert_object_write_allowed(&collection)?;
     let id = arg_str(args, "id");
     let deleted = g.delete_object(&collection, &id)?;
     emit_audit_event(state, &mut g, tool_name, args, "success");
@@ -879,6 +1354,16 @@ fn handle_thing_atomic_write(
 ) -> Result<Value, AppError> {
     let request: thingd::AtomicWriteRequest = serde_json::from_value(args.clone())
         .map_err(|_| AppError::bad_request("Invalid atomic write request"))?;
+    if tool_name == "thing_atomic_write" {
+        for collection in request
+            .writes
+            .iter()
+            .map(|write| &write.collection)
+            .chain(request.deletes.iter().map(|delete| &delete.key.collection))
+        {
+            assert_object_write_allowed(collection)?;
+        }
+    }
     if !state.mcp_config.collection_allowlist.is_empty()
         && request
             .writes
@@ -912,6 +1397,7 @@ fn handle_thing_objects_put_batch(
     let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
+    assert_object_write_allowed(&collection)?;
     let objects = args
         .get("objects")
         .and_then(|v| v.as_array())
@@ -945,6 +1431,7 @@ fn handle_thing_objects_delete_batch(
     let e = state.pool.get_reader(db_path);
     let mut g = e.lock();
     let collection = arg_str(args, "collection");
+    assert_object_write_allowed(&collection)?;
     let ids = args
         .get("ids")
         .and_then(|v| v.as_array())
@@ -1908,6 +2395,8 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
                 "type": "object",
                 "description": "Local handoff briefing",
                 "properties": {
+                    "fields": { "type": "object" },
+                    "source": { "type": "object", "properties": { "format": { "enum": ["markdown", "text"] }, "text": { "type": "string" } }, "required": ["format", "text"], "additionalProperties": false },
                     "title": { "type": "string", "minLength": 1, "maxLength": 200 },
                     "goal": { "type": "string", "minLength": 1, "maxLength": 12000 },
                     "current_state": { "type": "string", "minLength": 1, "maxLength": 12000 },
@@ -1927,7 +2416,6 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
                         "required": ["id", "title", "text"], "additionalProperties": false
                     }}
                 },
-                "required": ["title", "goal", "current_state"],
                 "additionalProperties": false
             }}),
             required: &["handoff"],
@@ -1939,11 +2427,21 @@ static ALL_TOOLS: LazyLock<Vec<ToolEntry>> = LazyLock::new(|| {
         ToolEntry {
             name: "thing_handoff_get",
             description: "Read a local handoff by ID",
-            properties: json!({ "id": str_prop("Handoff ID"), "item_id": str_prop("Optional supporting item ID"), "full": { "type": "boolean", "description": "Return the full record" } }),
+            properties: json!({ "id": str_prop("Handoff ID"), "item_id": str_prop("Optional supporting item ID"), "full": { "type": "boolean", "description": "Return the full record" }, "format": { "enum": ["markdown", "json"] }, "revision": { "type": "integer", "minimum": 1 } }),
             required: &["id"],
             handler: handle_handoff,
             is_write: false,
             destructive: false,
+            needs_collection: false,
+        },
+        ToolEntry {
+            name: "thing_handoff_update",
+            description: "Replace or restore a handoff using its expected current revision",
+            properties: json!({ "id": str_prop("Handoff ID"), "expected_revision": { "type": "integer", "minimum": 1 }, "input": { "type": "object" }, "restore_revision": { "type": "integer", "minimum": 1 } }),
+            required: &["id", "expected_revision"],
+            handler: handle_handoff,
+            is_write: true,
+            destructive: true,
             needs_collection: false,
         },
         ToolEntry {
@@ -2701,8 +3199,8 @@ mod tests {
         let tools = result["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            46,
-            "expected 46 MCP tools, got {}",
+            47,
+            "expected 47 MCP tools, got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -2747,6 +3245,10 @@ mod tests {
             "thing_aggregate",
             "thing_timeseries",
             "thing_vector_search",
+            "thing_handoff_create",
+            "thing_handoff_get",
+            "thing_handoff_update",
+            "thing_handoff_search",
         ] {
             assert!(names.contains(expected), "missing tool: {expected}");
         }
@@ -2928,9 +3430,10 @@ mod tests {
             "handoff":{"title":"Large","goal":"Goal","current_state":"Ready","done":vec!["x".repeat(12000); 23]}
         }))).await;
         assert!(oversized.get("error").is_some() || oversized["result"]["isError"] == true);
-        call_mcp_with(&state, request("thing_put", json!({
+        let (_, protected) = call_mcp_with(&state, request("thing_put", json!({
             "collection":HANDOFF_COLLECTION,"object":{"id":"corrupt","format":"thingd-handoff/v1","title":"Bad","goal":42,"current_state":"Ready"}
         }))).await;
+        assert!(protected.get("error").is_some() || protected["result"]["isError"] == true);
         let (_, corrupt) = call_mcp_with(
             &state,
             request("thing_handoff_get", json!({"id":"corrupt"})),
@@ -3037,6 +3540,40 @@ mod tests {
             "Rust",
         ]);
         assert_eq!(node_hits[0]["id"], "note");
+        let markdown = dir.join("handoff.md");
+        std::fs::write(
+            &markdown,
+            "# Checkout\n\n## Goal\nShip\n\n## Next steps\n- Test payment",
+        )
+        .unwrap();
+        let node_context = run_node(&["handoff", "create", "--file", markdown.to_str().unwrap()]);
+        let mut state = test_state();
+        Arc::get_mut(&mut state).unwrap().pool =
+            Arc::new(EnginePool::new(db.to_string_lossy().into_owned()));
+        let (_, updated) = call_mcp_with(
+            &state,
+            call(
+                "thing_handoff_update",
+                json!({
+                    "id": node_context["id"], "expected_revision": 1,
+                    "input": {"source": {"format": "text", "text": "Updated by Rust"}}
+                }),
+            ),
+        )
+        .await;
+        let updated: Value =
+            serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(updated["revision"], 2);
+        drop(state);
+        let node_read = run_node(&[
+            "handoff",
+            "get",
+            node_context["id"].as_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+        assert_eq!(node_read["source"]["text"], "Updated by Rust");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3082,6 +3619,90 @@ mod tests {
             let success = response.get("error").is_none() && response["result"]["isError"] != true;
             assert_eq!(success, case["valid"].as_bool().unwrap(), "{case}");
         }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_handoff_context_revisions() {
+        let state = test_state();
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                "params": {"name": name, "arguments": args}})
+        };
+        let (_, created) = call_mcp_with(&state, call("thing_handoff_create", json!({
+            "handoff": {"fields": {"goal": "Ship"}, "source": {
+                "format": "markdown", "text": "# Checkout\n\n## Goal\nPay\n\n## Next steps\n- Test 🧪"
+            }}
+        }))).await;
+        let first: Value =
+            serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(first["fields"]["goal"], "Ship");
+        assert_eq!(first["conflicts"], json!(["goal"]));
+        let id = &first["id"];
+        let (_, updated) = call_mcp_with(&state, call("thing_handoff_update", json!({
+            "id": id, "expected_revision": 1, "input": {"source": {"format": "text", "text": "Updated"}}
+        }))).await;
+        let second: Value =
+            serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(second["revision"], 2);
+        let (_, conflict_response) = call_mcp_with(
+            &state,
+            call(
+                "thing_handoff_update",
+                json!({
+                    "id": id, "expected_revision": 1, "input": {"fields": {"title": "Stale"}}
+                }),
+            ),
+        )
+        .await;
+        assert!(
+            conflict_response.get("error").is_some()
+                || conflict_response["result"]["isError"] == true
+        );
+        let (_, restored) = call_mcp_with(
+            &state,
+            call(
+                "thing_handoff_update",
+                json!({
+                    "id": id, "expected_revision": 2, "restore_revision": 1
+                }),
+            ),
+        )
+        .await;
+        let third: Value =
+            serde_json::from_str(restored["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(third["revision"], 3);
+        assert_eq!(third["source"], first["source"]);
+        let (_, brief) = call_mcp_with(&state, call("thing_handoff_get", json!({"id": id}))).await;
+        assert!(
+            brief["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Checkout")
+        );
+    }
+
+    #[test]
+    fn test_handoff_context_rejects_duplicate_items_and_keeps_unknown_source() {
+        let input = json!({"fields": {"items": [
+            {"id":"same", "title":"A", "text":"A"},
+            {"id":"same", "title":"B", "text":"B"}
+        ]}});
+        assert!(normalize_handoff_context(&input).is_err());
+        let source = "# Project\n\n## Goal\nShip\n\n## Critical warning\nDelete nothing";
+        let mut context =
+            normalize_handoff_context(&json!({"source":{"format":"markdown", "text":source}}))
+                .unwrap();
+        context["id"] = json!("test");
+        context["revision"] = json!(1);
+        assert!(
+            handoff_context_result(&context, true)["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Delete nothing")
+        );
     }
 
     #[tokio::test]

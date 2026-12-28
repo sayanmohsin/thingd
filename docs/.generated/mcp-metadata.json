@@ -1,7 +1,7 @@
 {
   "generatedFrom": ["packages/thingd/src/mcp/tools.ts", "crates/thingd-server/src/mcp.rs"],
-  "sdkToolCount": 56,
-  "sidecarToolCount": 46,
+  "sdkToolCount": 57,
+  "sidecarToolCount": 47,
   "schedulerToolCount": 10,
   "sdkTools": [
     "thing_aggregate",
@@ -21,6 +21,7 @@
     "thing_handoff_create",
     "thing_handoff_get",
     "thing_handoff_search",
+    "thing_handoff_update",
     "thing_link_count",
     "thing_link_create",
     "thing_link_delete",
@@ -79,6 +80,7 @@
     "thing_handoff_create",
     "thing_handoff_get",
     "thing_handoff_search",
+    "thing_handoff_update",
     "thing_link_count",
     "thing_link_create",
     "thing_link_delete",
