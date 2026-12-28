@@ -9,6 +9,14 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.97.1](https://github.com/sayanmohsin/thingd/compare/thingd-v0.97.0...thingd-v0.97.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* route handoffs through public CLI ([4ee2181](https://github.com/sayanmohsin/thingd/commit/4ee21811d92e29df3de9ffd2e7349fd7763cb394))
+* route handoffs through the public CLI ([5457362](https://github.com/sayanmohsin/thingd/commit/5457362b12579ee0c26df8df3459dc430665a831))
+
 ## [0.97.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.96.0...thingd-v0.97.0) (2026-12-27)
 
 
