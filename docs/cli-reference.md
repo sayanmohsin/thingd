@@ -402,10 +402,10 @@ Full env var reference: [runtime-env.md](./runtime-env.md)
 
 Full API reference: [api-spec/](./api-spec/)
 
-# Local handoffs
+# Agent handoffs
 
-See [Local handoffs](api-spec/handoff.md) for creating, reading and searching
-handoffs with the CLI and MCP.
+See the [handoff format](api-spec/handoff.md) and [agent handoff guide](guides/agent-handoffs.md)
+for local and Cloud workflows.
 
 | Command | Purpose |
 | --- | --- |
@@ -420,3 +420,36 @@ Use `--path <database>` and `--driver native` for a persistent local store.
 `--full` and `--item` cannot be combined. Single-item reads use JSON, so
 `--item` cannot be combined with `--markdown`. The list limit defaults to 20
 and accepts 1–100. The offset defaults to 0.
+
+After Cloud login, handoff commands use the selected Cloud instance. Select an
+instance with `thingd cloud instance use <project> <instance>`. Use `--local`
+or `--path <database>` for a local store. Cloud errors are reported without
+falling back to local storage.
+An explicit `--url` targets a Thingd store. Combining it with `--driver cloud`
+for a handoff is rejected. Select the hosted instance through Cloud login
+instead.
+
+Cloud handoff commands require access to the hosted handoff service.
+
+| Command | Purpose |
+| --- | --- |
+| `thingd handoff review <id>` | Inspect the draft, version and grants. |
+| `thingd handoff edit <id> --version <n> --file <path\|->` | Update a draft with its current version. |
+| `thingd handoff share <id> --version <n> [--item <id>] [--bearer]` | Publish a reviewed revision and create a read link. Repeat `--item` to select multiple items. |
+| `thingd handoff invite` | Create a temporary upload link. |
+| `thingd handoff revoke <id> <grant-id>` | Disable a link. |
+| `thingd handoff upload <url> --file <path\|->` | Submit a draft to an upload link. |
+| `thingd handoff read <url> [--markdown]` | Read a shared brief. |
+| `thingd handoff read-item <url> <item-id> [--offset <n>] [--maxBytes <n>]` | Read a page of an item. |
+| `thingd handoff read-search <url> <query>` | Search shared items. |
+| `thingd handoff item <id> <item-id> [--revision <n>] [--offset <n>] [--maxBytes <n>]` | Read a page of a hosted item. |
+| `thingd handoff transfer <id> --to local` | Copy a Cloud handoff to the local store. |
+| `thingd handoff transfer <id> --to cloud --local` | Copy a local handoff to Cloud. |
+| `thingd handoff endpoint` | Print the Cloud handoff MCP endpoint. |
+| `thingd handoff credentials issue --scopes read,write` | Issue a scoped agent credential. |
+| `thingd handoff credentials list` / `revoke <id>` | List or revoke agent credentials. |
+
+Read links require authentication by default. `--bearer` explicitly allows
+anyone holding the link to read its selected content. Links expire and can be
+revoked. Keep URLs and credentials private. Cloud credentials are sent to read
+links only when their origin matches the configured Cloud API origin.

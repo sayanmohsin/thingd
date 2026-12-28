@@ -122,6 +122,11 @@ Usage:
   thingd handoff export <id>
   thingd handoff get <id>
   thingd handoff search <id> <query>
+  thingd handoff item <id> <item-id> [--offset <n>] [--maxBytes <n>]
+  thingd handoff review <id> | share <id> --version <n> [--bearer] [--item <id>]
+  thingd handoff invite | upload <url> --file <path|-> | read <url> [--markdown]
+  thingd handoff transfer <id> --to local|cloud [--local]
+  thingd handoff endpoint | credentials issue --scopes read,write
   thingd status [--url <url>]
   thingd tools --url <url>
   thingd install [--raw] [--claude] [--cursor] [--antigravity]
@@ -221,6 +226,8 @@ const BOOLEAN_FLAGS = new Set([
   "pretty",
   "markdown",
   "full",
+  "local",
+  "bearer",
   "allow-unauthenticated",
   "raw",
   "claude",

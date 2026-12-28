@@ -2,20 +2,45 @@ import type { CloudConfig } from "./cloud-config.js";
 
 const DEFAULT_API_URL = "https://api.thingd.cloud";
 
+export function cloudFetch(
+  url: string | URL,
+  options: RequestInit,
+  fetcher: typeof fetch = fetch
+): Promise<Response> {
+  return fetcher(url, {
+    ...options,
+    redirect: "error",
+    signal: options.signal ?? AbortSignal.timeout(15000),
+  });
+}
+
 type ApiOptions = {
   method?: string;
   body?: unknown;
 };
 
-function secureApiBase(value: string): string {
-  const url = new URL(value);
+export function secureCloudUrl(value: string): URL {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error("Invalid Cloud URL.");
+  }
   const loopback = ["localhost", "127.0.0.1", "::1", "[::1]"].includes(url.hostname);
   if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback)) {
     throw new Error(
       "Thingd Cloud API must use HTTPS (HTTP is allowed only for loopback development)"
     );
   }
-  if (url.username || url.password || url.search || url.hash) {
+  if (url.username || url.password) {
+    throw new Error("Cloud URL must not contain credentials.");
+  }
+  return url;
+}
+
+function secureApiBase(value: string): string {
+  const url = secureCloudUrl(value);
+  if (url.search || url.hash) {
     throw new Error(
       "Thingd Cloud API URL must not contain credentials, query parameters, or fragments"
     );
@@ -163,11 +188,10 @@ async function request<T>(config: CloudConfig, path: string, opts: ApiOptions = 
     "content-type": "application/json",
   };
 
-  const res = await fetch(url, {
+  const res = await cloudFetch(url, {
     method: opts.method ?? "GET",
     headers,
     body: opts.body ? JSON.stringify(opts.body) : undefined,
-    redirect: "error",
   });
 
   if (!res.ok) {
@@ -467,6 +491,7 @@ export type ResolvedInstance = {
   projectId: string;
   projectSlug: string;
   instanceSlug: string;
+  instanceId: string;
 };
 
 /**
@@ -495,6 +520,7 @@ export async function resolveFirstInstance(config: CloudConfig): Promise<Resolve
             projectId: project.id,
             projectSlug: project.slug,
             instanceSlug: instance.slug,
+            instanceId: instance.id,
           };
         }
       } catch {
@@ -572,6 +598,7 @@ export async function resolveAllInstances(config: CloudConfig): Promise<Resolved
               projectId: project.id,
               projectSlug: project.slug,
               instanceSlug: instance.slug,
+              instanceId: instance.id,
             });
           }
         }

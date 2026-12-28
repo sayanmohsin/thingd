@@ -5,10 +5,10 @@ continue. It captures the goal, current state, decisions and next steps, with
 supporting notes that can be retrieved separately. The local CLI and both Thingd
 MCP runtimes use the same `thingd-handoff/v1` JSON format.
 
-Use a handoff when you want to move work between sessions or agents that can
-access the same Thingd store. A handoff ID identifies the snapshot within that
-store. It is not a shareable link or an access credential. To move a snapshot to
-a different store, export and import it using a trusted transfer method.
+Use a handoff to move work between sessions or agents. An ID identifies a
+snapshot within its store and grants no access. Cloud handoffs use a separate
+hosted store with optional temporary links. Moving between stores requires an
+explicit transfer.
 
 ## Create a handoff with the CLI
 
@@ -90,6 +90,52 @@ provenance, Thingd records its original ID, revision and timestamp as
 provenance. A file passed to `--file` can also be read from standard input by
 using `--file -`. Existing provenance is preserved. Import supports the
 `thingd-handoff/v1` export format at revision 1.
+
+## Use Thingd Cloud
+
+Sign in and select an instance. Hosted handoffs must be available to your
+account.
+
+```bash
+thingd cloud login
+thingd cloud instance use <project> <instance>
+thingd handoff create --file handoff.json
+thingd handoff review <id>
+thingd handoff share <id> --version <version> --item payment
+thingd handoff read '<read-url>'
+thingd handoff revoke <id> <grant-id>
+```
+
+Review the returned draft and use its version when sharing. Sharing creates a
+reviewed revision and returns the secret URL once. The default link requires
+authentication. Use `--bearer` only when anyone holding the URL should be able
+to read its selected content. Omit `--item` to include all items. A version
+conflict requires another review. Use `thingd handoff invite` to create a
+separate write-only upload URL, then
+`thingd handoff upload '<upload-url>' --file handoff.json`.
+An upload does not publish the draft. Review and share it separately.
+
+After login, handoff commands default to Cloud. Use `--local` or `--path`
+to select local storage. Transfer creates a new ID in the destination and
+preserves existing provenance or records the source ID and timestamp.
+
+```bash
+thingd handoff transfer <cloud-id> --to local --path ./handoff-db
+thingd handoff transfer <local-id> --to cloud --local --path ./handoff-db
+```
+
+The hosted MCP endpoint is printed by `thingd handoff endpoint`. Configure an
+HTTP MCP client with an Authorization bearer credential. Owners can issue a
+scoped credential using `thingd handoff credentials issue --scopes read,write`.
+Store the returned token securely. Read scope allows listing and retrieval,
+and write scope allows creating drafts. Review and sharing require owner
+authorization. Revoke credentials with `thingd handoff credentials revoke <id>`.
+
+For noninteractive agents, set `THINGD_CLOUD_URL` to the API origin,
+`THINGD_CLOUD_TOKEN` to the scoped credential, and
+`THINGD_CLOUD_PROJECT` and `THINGD_CLOUD_INSTANCE` to IDs. These settings
+override saved Cloud credentials for handoffs. Use HTTPS outside loopback.
+Link URLs can appear in shell history and logs. Treat them as secrets.
 
 ## Access and trust
 
