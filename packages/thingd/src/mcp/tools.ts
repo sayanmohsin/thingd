@@ -2,13 +2,20 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { encodeAtomicWriteResult } from "../atomic-write.js";
 import {
+  buildHandoffBrief,
   createHandoff,
-  getHandoff,
   HANDOFF_COLLECTION,
   handoffInputSchema,
-  readHandoffBrief,
   searchHandoff,
+  searchHandoffItems,
 } from "../handoff.js";
+import {
+  createHandoffContext,
+  handoffContextInput,
+  readHandoffContext,
+  renderHandoffContext,
+  updateHandoffContext,
+} from "../handoff-context.js";
 import type { ThingD } from "../thingd.js";
 import {
   appendMcpAuditEvent,
@@ -26,6 +33,10 @@ const auditInputSchema = {
   actor: z.string().min(1).optional(),
   source: z.string().min(1).optional(),
 };
+
+function contextJsonResult(value: Record<string, unknown>) {
+  return { ...jsonResult(value), structuredContent: value };
+}
 
 export type RegisterThingdToolsOptions = {
   audit?: ThingdMcpAuditOptions | false;
@@ -59,23 +70,35 @@ export function registerThingdTools(
     }
   }
 
+  function assertObjectWriteAllowed(collection: string): void {
+    assertCollectionAllowed(collection);
+    if (collection === HANDOFF_COLLECTION) {
+      throw new Error("Use the handoff tools to modify the protected handoff collection.");
+    }
+  }
+
   server.registerTool(
     "thing_handoff_create",
     {
       description: "Save a new local handoff snapshot. Include only context approved for storage.",
-      inputSchema: { handoff: handoffInputSchema },
+      inputSchema: { handoff: z.union([handoffInputSchema, handoffContextInput]) },
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     },
     async ({ handoff }) => {
       assertWriteAllowed();
       assertCollectionAllowed(HANDOFF_COLLECTION);
-      const stored = await createHandoff(db, handoff);
+      const stored =
+        "fields" in handoff || "source" in handoff
+          ? await createHandoffContext(db, handoff)
+          : await createHandoff(db, handoff);
       await appendMcpAuditEvent(db, audit, {
         action: "objects.put",
         target: { collection: HANDOFF_COLLECTION, id: stored.id },
-        result: { collection: HANDOFF_COLLECTION, id: stored.id, version: stored.version },
+        result: { collection: HANDOFF_COLLECTION, id: stored.id },
       });
-      return jsonResult(stored);
+      return "format" in stored && stored.format === "thingd-handoff/v2"
+        ? contextJsonResult(stored)
+        : jsonResult(stored);
     }
   );
   server.registerTool(
@@ -86,18 +109,70 @@ export function registerThingdTools(
         id: z.string().min(1),
         item_id: z.string().min(1).optional(),
         full: z.boolean().optional(),
+        format: z.enum(["markdown", "json"]).optional(),
+        revision: z.number().int().positive().optional(),
       },
       annotations: { readOnlyHint: true, idempotentHint: true },
     },
-    async ({ id, item_id, full }) => {
+    async ({ id, item_id, full, format, revision }) => {
       assertCollectionAllowed(HANDOFF_COLLECTION);
       if (full && item_id !== undefined) {
         throw new Error("Choose full or item_id");
       }
-      if (full) {
-        return jsonResult(await getHandoff(db, id));
+      const context = await readHandoffContext(db, id, revision);
+      if (context.format === "thingd-handoff/v2") {
+        if (item_id) {
+          const fields = context.fields as { items?: Array<{ id: string }> };
+          const item = fields.items?.find((entry) => entry.id === item_id);
+          if (!item) {
+            throw new Error("Handoff item not found");
+          }
+          return contextJsonResult(item);
+        }
+        return format === "json" || full
+          ? contextJsonResult(context)
+          : { content: [{ type: "text" as const, text: renderHandoffContext(context) }] };
       }
-      return jsonResult(await readHandoffBrief(db, id, item_id));
+      if (format === "markdown") {
+        return { content: [{ type: "text" as const, text: renderHandoffContext(context) }] };
+      }
+      if (full || format === "json") {
+        return jsonResult(context);
+      }
+      return jsonResult(buildHandoffBrief(context, item_id));
+    }
+  );
+  server.registerTool(
+    "thing_handoff_update",
+    {
+      description: "Replace a handoff or restore a revision using the expected current revision.",
+      inputSchema: {
+        id: z.string().min(1),
+        expected_revision: z.number().int().positive(),
+        input: handoffContextInput.optional(),
+        restore_revision: z.number().int().positive().optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    },
+    async ({ id, expected_revision, input, restore_revision }) => {
+      assertWriteAllowed();
+      assertCollectionAllowed(HANDOFF_COLLECTION);
+      if ((input === undefined) === (restore_revision === undefined)) {
+        throw new Error("Provide exactly one of input or restore_revision");
+      }
+      const stored = await updateHandoffContext(
+        db,
+        id,
+        expected_revision,
+        restore_revision ?? input,
+        restore_revision !== undefined
+      );
+      await appendMcpAuditEvent(db, audit, {
+        action: "objects.put",
+        target: { collection: HANDOFF_COLLECTION, id },
+        result: { collection: HANDOFF_COLLECTION, id },
+      });
+      return contextJsonResult(stored);
     }
   );
   server.registerTool(
@@ -109,6 +184,10 @@ export function registerThingdTools(
     },
     async ({ id, query }) => {
       assertCollectionAllowed(HANDOFF_COLLECTION);
+      const context = await readHandoffContext(db, id);
+      if (context.format === "thingd-handoff/v2") {
+        return jsonResult(searchHandoffItems((context.fields as { items?: unknown }).items, query));
+      }
       return jsonResult(await searchHandoff(db, id, query));
     }
   );
@@ -196,7 +275,7 @@ export function registerThingdTools(
     },
     async ({ collection, object, actor, source, expectedVersion }) => {
       assertWriteAllowed();
-      assertCollectionAllowed(collection);
+      assertObjectWriteAllowed(collection);
       const stored = await db.put(collection, object, { expectedVersion });
       await appendMcpAuditEvent(db, audit, {
         action: "objects.put",
@@ -236,7 +315,7 @@ export function registerThingdTools(
     },
     async ({ collection, id, actor, source }) => {
       assertWriteAllowed();
-      assertCollectionAllowed(collection);
+      assertObjectWriteAllowed(collection);
       const result = await db.delete(collection, id);
       await appendMcpAuditEvent(db, audit, {
         action: "objects.delete",
@@ -915,10 +994,10 @@ export function registerThingdTools(
     async (request) => {
       assertWriteAllowed();
       for (const write of request.writes ?? []) {
-        assertCollectionAllowed(write.collection);
+        assertObjectWriteAllowed(write.collection);
       }
       for (const deletion of request.deletes ?? []) {
-        assertCollectionAllowed(deletion.key.collection);
+        assertObjectWriteAllowed(deletion.key.collection);
       }
       // MCP transports use the same engine response as the Rust sidecar.
       const result = await db.atomicWrite(request);
@@ -949,7 +1028,7 @@ export function registerThingdTools(
     },
     async ({ collection, objects, actor, source }) => {
       assertWriteAllowed();
-      assertCollectionAllowed(collection);
+      assertObjectWriteAllowed(collection);
       const result = await db.putBatch(collection, objects);
       await appendMcpAuditEvent(db, audit, {
         action: "objects.put_batch",
@@ -981,7 +1060,7 @@ export function registerThingdTools(
     },
     async ({ collection, ids, actor, source }) => {
       assertWriteAllowed();
-      assertCollectionAllowed(collection);
+      assertObjectWriteAllowed(collection);
       const deleted = await db.deleteBatch(collection, ids);
       await appendMcpAuditEvent(db, audit, {
         action: "objects.delete_batch",

@@ -88,7 +88,7 @@ test("Node handoff MCP accepts and rejects shared contract cases", async () => {
 });
 
 test("handoff search centers matches and briefs identify shortened fields", async () => {
-  const { client, server } = await connectTestClient();
+  const { client, server, db } = await connectTestClient();
   try {
     const created = await callJsonTool(client, "thing_handoff_create", { handoff: {
       title: "Long", goal: "😀".repeat(1001), current_state: "Ready",
@@ -115,14 +115,19 @@ test("handoff search centers matches and briefs identify shortened fields", asyn
       handoff: { title: "Large", goal: "Goal", current_state: "Ready", done: Array(23).fill("x".repeat(12000)) },
     } });
     assert.equal(oversized.isError, true);
-    await callJsonTool(client, "thing_put", { collection: "thingd_handoffs", object: {
+    await db.put("thingd_handoffs", {
       id: "corrupt", format: "thingd-handoff/v1", title: "Bad", goal: 42, current_state: "Ready",
+    });
+    const protectedWrite = await client.callTool({ name: "thing_put", arguments: {
+      collection: "thingd_handoffs", object: { id: "corrupt" },
     } });
+    assert.equal(protectedWrite.isError, true);
     const corrupt = await client.callTool({ name: "thing_handoff_get", arguments: { id: "corrupt" } });
     assert.equal(corrupt.isError, true);
   } finally {
     await client.close();
     await server.close();
+    await db.close();
   }
 });
 
@@ -248,6 +253,7 @@ async function connectTestClient() {
   return {
     client,
     server,
+    db,
   };
 }
 

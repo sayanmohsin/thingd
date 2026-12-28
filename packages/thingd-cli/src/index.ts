@@ -116,11 +116,14 @@ export type ConnectionOptions = {
 const HELP_TEXT = `${logoLine()}Admin and operator CLI for thingd.
 
 Usage:
-  thingd handoff create --file <json-path|->
+  thingd handoff create --file <path|-> [--input-format json|markdown|text]
   thingd handoff import --file <json-path|->
   thingd handoff list [--limit <n>] [--offset <n>]
   thingd handoff export <id>
-  thingd handoff get <id>
+  thingd handoff get <id> [--format markdown|json] [--revision <n>]
+  thingd handoff update <id> --expected-revision <n> --file <path|->
+  thingd handoff restore <id> --expected-revision <n> --revision <n>
+  thingd handoff history <id> [--limit <n>] [--offset <n>]
   thingd handoff search <id> <query>
   thingd handoff item <id> <item-id> [--offset <n>] [--maxBytes <n>]
   thingd handoff review <id> | share <id> --version <n> [--bearer] [--item <id>]
