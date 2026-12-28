@@ -96,11 +96,16 @@ export function normalizeHandoffContext(input: unknown) {
     );
     let section: string | undefined;
     for (const line of value.source.text.split(/\r?\n/)) {
-      const heading = /^(#{1,6}) (.+?)\s*$/.exec(line);
-      if (heading?.[2]?.trim()) {
-        section = headings.get((heading[2] ?? "").trim().toLowerCase());
-        if (heading[1] === "#" && !section) {
-          extracted.title ??= (heading[2] ?? "").trim();
+      let level = 0;
+      while (line[level] === "#") {
+        level++;
+      }
+      const heading =
+        level >= 1 && level <= 6 && line[level] === " " ? line.slice(level + 1).trim() : "";
+      if (heading) {
+        section = headings.get(heading.toLowerCase());
+        if (level === 1 && !section) {
+          extracted.title ??= heading;
         }
       } else if (section && line.trim()) {
         const content = line.trim().replace(/^[-*]\s+/, "");

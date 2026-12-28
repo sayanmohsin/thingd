@@ -70,6 +70,14 @@ test("the default brief exposes unrecognized source and rejects duplicate item I
   } }), /unique/);
 });
 
+test("markdown headings handle long whitespace without losing content", () => {
+  const source = { format: "markdown", text: `# Project\n## Goal\nShip\n## ${" ".repeat(11900)}Unknown` };
+  const normalized = normalizeHandoffContext({ source });
+  assert.equal(normalized.fields.title, "Project");
+  assert.equal(normalized.fields.goal, "Ship");
+  assert.deepEqual(normalized.source, source);
+});
+
 test("concurrent updates preserve a single revision", async () => {
   const db = await ThingD.open({ driver: "memory" });
   try {
