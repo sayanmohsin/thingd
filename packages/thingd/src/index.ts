@@ -19,7 +19,20 @@ export {
   readHandoffBrief,
   renderHandoffMarkdown,
   searchHandoff,
+  searchHandoffItems,
 } from "./handoff.js";
+export {
+  createHandoffContext,
+  exportHandoffContext,
+  HandoffRevisionConflict,
+  handoffContextInput,
+  importHandoffContext,
+  listHandoffRevisions,
+  normalizeHandoffContext,
+  readHandoffContext,
+  renderHandoffContext,
+  updateHandoffContext,
+} from "./handoff-context.js";
 export {
   appendMcpAuditEvent,
   createThingdMcpServer,

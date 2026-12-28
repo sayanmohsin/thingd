@@ -9,9 +9,9 @@ knowing SQL or internal storage details.
 
 ## Current Status
 
-**56 SDK MCP tools** are exposed via stdio and Streamable HTTP. The Rust sidecar exposes 46 core tools.
+**57 SDK MCP tools** are exposed via stdio and Streamable HTTP. The Rust sidecar exposes 47 core tools.
 
-The separate Rust sidecar MCP registry exposes 46 engine tools. The 10 scheduler
+The separate Rust sidecar MCP registry exposes 47 engine tools. The 10 scheduler
 tools are implemented by the Node SDK runtime and are intentionally not part of
 the Rust sidecar surface yet.
 

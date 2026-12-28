@@ -55,6 +55,10 @@ export async function createHandoff(db: ThingD, input: unknown) {
 
 export async function readHandoffBrief(db: ThingD, id: string, itemId?: string) {
   const handoff = await getHandoff(db, id);
+  return buildHandoffBrief(handoff, itemId);
+}
+
+export function buildHandoffBrief(handoff: Record<string, unknown>, itemId?: string) {
   const items = handoffInputSchema.shape.items.parse(handoff.items);
   if (itemId !== undefined) {
     const item = items.find((entry) => entry.id === itemId);
@@ -180,15 +184,28 @@ export async function listHandoffs(db: ThingD, limit = 20, offset = 0) {
   ) {
     throw new Error("Limit must be 1–100 and offset must be nonnegative");
   }
-  const records = await db.listObjects(HANDOFF_COLLECTION, { limit, offset });
-  return records
-    .filter((record) => record.format === "thingd-handoff/v1")
-    .map((record) => ({
-      id: record.id,
-      title: record.title,
-      created_at: record.created_at,
-      revision: record.revision,
-    }));
+  const records: Array<Record<string, unknown>> = [];
+  let cursor = 0;
+  while (records.length < offset + limit) {
+    const page = await db.listObjects(HANDOFF_COLLECTION, { limit: 100, offset: cursor });
+    records.push(
+      ...page.filter(
+        (record) =>
+          !record.id.startsWith("handoff-revision:") &&
+          (record.format === "thingd-handoff/v1" || record.format === "thingd-handoff/v2")
+      )
+    );
+    cursor += page.length;
+    if (page.length < 100) {
+      break;
+    }
+  }
+  return records.slice(offset, offset + limit).map((record) => ({
+    id: record.id,
+    title: record.title ?? (record.fields as Record<string, unknown> | undefined)?.title,
+    created_at: record.created_at,
+    revision: record.revision,
+  }));
 }
 
 export function exportHandoff(record: Record<string, unknown>) {
@@ -245,11 +262,15 @@ export async function importHandoff(db: ThingD, data: unknown) {
 }
 
 export async function searchHandoff(db: ThingD, id: string, query: string) {
+  const handoff = await getHandoff(db, id);
+  return searchHandoffItems(handoff.items, query);
+}
+
+export function searchHandoffItems(input: unknown, query: string) {
   if (!query.trim() || Array.from(query).length > 1000) {
     throw new Error("Query must contain 1 to 1000 characters");
   }
-  const handoff = await getHandoff(db, id);
-  const items = handoffInputSchema.shape.items.parse(handoff.items);
+  const items = handoffInputSchema.shape.items.parse(input ?? []);
   const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
   return items
     .map((item) => {

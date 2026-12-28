@@ -61,7 +61,7 @@ routes, not a separate registry.
           ▼            ▼            ▼            ▼            ▼
     ┌─────────────────────────────────────────────────────────────┐
     │           Protocol Adapters (per-language)                   │
-    │  REST API (/v1/*)  │  MCP Server (46 sidecar / 56 Node tools) │
+    │  REST API (/v1/*)  │  MCP Server (47 sidecar / 57 Node tools) │
     └─────────────────────────┬───────────────────────────────────┘
                               │
                   ┌───────────┼───────────┐
