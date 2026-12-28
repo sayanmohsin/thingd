@@ -3,6 +3,9 @@
 A handoff saves a task briefing in a Thingd collection. The CLI and MCP use the
 same `thingd-handoff/v1` format. Local access follows the permissions of the
 underlying store or MCP connection. A handoff ID does not grant access.
+The SDK exports `portableHandoffSchema` to validate portable documents and
+`prepareHandoffImport` to prepare their contents and provenance for a new
+handoff. Importing creates a new ID.
 For a complete walkthrough, see [Agent handoffs](../guides/agent-handoffs.md).
 
 ## Create and read

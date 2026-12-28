@@ -219,24 +219,29 @@ export function exportHandoff(record: Record<string, unknown>) {
   };
 }
 
-export async function importHandoff(db: ThingD, data: unknown) {
-  const portable = z
-    .object({
-      format: z.literal("thingd-handoff/v1"),
-      revision: z.literal(1),
-      id: z.string().min(1),
-      created_at: z.string().min(1),
-      handoff: handoffInputSchema,
-    })
-    .strict()
-    .parse(data);
-  return createHandoff(db, {
+export const portableHandoffSchema = z
+  .object({
+    format: z.literal("thingd-handoff/v1"),
+    revision: z.literal(1),
+    id: z.string().min(1),
+    created_at: z.string().min(1),
+    handoff: handoffInputSchema,
+  })
+  .strict();
+
+export function prepareHandoffImport(data: unknown) {
+  const portable = portableHandoffSchema.parse(data);
+  return {
     ...portable.handoff,
     provenance: portable.handoff.provenance ?? {
       source: "Imported handoff",
       reference: `${portable.id} revision ${portable.revision} at ${portable.created_at}`,
     },
-  });
+  };
+}
+
+export async function importHandoff(db: ThingD, data: unknown) {
+  return createHandoff(db, prepareHandoffImport(data));
 }
 
 export async function searchHandoff(db: ThingD, id: string, query: string) {

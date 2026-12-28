@@ -14,6 +14,8 @@ export {
   handoffInputSchema,
   importHandoff,
   listHandoffs,
+  portableHandoffSchema,
+  prepareHandoffImport,
   readHandoffBrief,
   renderHandoffMarkdown,
   searchHandoff,

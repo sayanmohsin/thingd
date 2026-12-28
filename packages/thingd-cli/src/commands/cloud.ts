@@ -133,6 +133,7 @@ async function pickAndSaveInstance(context: CliContext, cloudConfig: CloudConfig
     cloudConfig.projectId = selected.projectId;
     cloudConfig.projectSlug = selected.projectSlug;
     cloudConfig.instanceSlug = selected.instanceSlug;
+    cloudConfig.instanceId = selected.instanceId;
     writeCloudConfig(cloudConfig);
     context.stdout.write(
       `  Instance: ${pc.cyan(selected.projectSlug)}/${pc.cyan(selected.instanceSlug)}\n`
@@ -750,6 +751,7 @@ async function runInstance(context: CliContext): Promise<void> {
     config.projectId = project.id;
     config.projectSlug = project.slug;
     config.instanceSlug = instance.slug;
+    config.instanceId = instance.id;
     writeCloudConfig(config);
     context.stdout.write(
       pc.green(`✓ Active instance: ${pc.cyan(project.slug)}/${pc.cyan(instance.slug)}\n`) +

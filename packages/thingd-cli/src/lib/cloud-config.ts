@@ -21,6 +21,8 @@ export type CloudConfig = {
   projectSlug?: string;
   /** Active instance slug (set when instanceUrl is resolved). */
   instanceSlug?: string;
+  /** Active Cloud instance ID, used by hosted handoff routes. */
+  instanceId?: string;
   /** @deprecated Old JWT — still read as fallback if no userToken. */
   token?: string;
   /** @deprecated Old project API key — still read as fallback if no userToken or token. */
