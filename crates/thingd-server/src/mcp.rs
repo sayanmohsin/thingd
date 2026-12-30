@@ -464,8 +464,7 @@ fn normalize_handoff_context(input: &Value) -> Result<Value, AppError> {
                     let content = trimmed
                         .strip_prefix(['-', '*'])
                         .filter(|rest| rest.starts_with(char::is_whitespace))
-                        .map(str::trim_start)
-                        .unwrap_or(trimmed);
+                        .map_or(trimmed, str::trim_start);
                     if content.is_empty() {
                         continue;
                     }
@@ -555,7 +554,11 @@ fn handoff_context_result(record: &Value, markdown: bool) -> Value {
                 value.as_str().unwrap_or_default().to_string()
             };
             if !content.is_empty() {
-                text.push_str(&format!("\n## {label}\n\n{content}\n"));
+                text.push_str("\n## ");
+                text.push_str(label);
+                text.push_str("\n\n");
+                text.push_str(&content);
+                text.push('\n');
             }
         }
     }
@@ -587,7 +590,9 @@ fn handoff_context_result(record: &Value, markdown: bool) -> Value {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        text.push_str(&format!("\n## Decisions\n\n{lines}\n"));
+        text.push_str("\n## Decisions\n\n");
+        text.push_str(&lines);
+        text.push('\n');
     }
     if let Some(items) = fields["items"].as_array().filter(|a| !a.is_empty()) {
         let lines = items
@@ -601,17 +606,24 @@ fn handoff_context_result(record: &Value, markdown: bool) -> Value {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        text.push_str(&format!("\n## Supporting context\n\n{lines}\n"));
+        text.push_str("\n## Supporting context\n\n");
+        text.push_str(&lines);
+        text.push('\n');
     }
     if let Some(source) = record["source"]["text"].as_str() {
-        text.push_str(&format!("\n## Original source\n\n{source}\n"));
+        text.push_str("\n## Original source\n\n");
+        text.push_str(source);
+        text.push('\n');
     }
     if let Some(source) = fields["provenance"]["source"].as_str() {
         let reference = fields["provenance"]["reference"]
             .as_str()
             .map(|s| format!(" · {s}"))
             .unwrap_or_default();
-        text.push_str(&format!("\n## Provenance\n\n{source}{reference}\n"));
+        text.push_str("\n## Provenance\n\n");
+        text.push_str(source);
+        text.push_str(&reference);
+        text.push('\n');
     }
     if text.chars().count() > 4000 {
         text = text.chars().take(4000).collect();
@@ -1187,7 +1199,7 @@ fn handle_handoff(
         } else if args.get("full").and_then(Value::as_bool) == Some(true)
             || args["format"] == "json"
         {
-            body.clone()
+            body
         } else {
             handoff_brief(&body)
         }
@@ -3187,8 +3199,8 @@ mod tests {
         let tools = result["result"]["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
-            46,
-            "expected 46 MCP tools, got {}",
+            47,
+            "expected 47 MCP tools, got {}",
             tools.len()
         );
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -3233,6 +3245,10 @@ mod tests {
             "thing_aggregate",
             "thing_timeseries",
             "thing_vector_search",
+            "thing_handoff_create",
+            "thing_handoff_get",
+            "thing_handoff_update",
+            "thing_handoff_search",
         ] {
             assert!(names.contains(expected), "missing tool: {expected}");
         }
@@ -3630,7 +3646,7 @@ mod tests {
             serde_json::from_str(updated["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(second["revision"], 2);
-        let (_, stale) = call_mcp_with(
+        let (_, conflict_response) = call_mcp_with(
             &state,
             call(
                 "thing_handoff_update",
@@ -3640,7 +3656,10 @@ mod tests {
             ),
         )
         .await;
-        assert!(stale.get("error").is_some() || stale["result"]["isError"] == true);
+        assert!(
+            conflict_response.get("error").is_some()
+                || conflict_response["result"]["isError"] == true
+        );
         let (_, restored) = call_mcp_with(
             &state,
             call(

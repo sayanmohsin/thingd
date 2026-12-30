@@ -9,6 +9,23 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.97.2](https://github.com/sayanmohsin/thingd/compare/thingd-v0.97.1...thingd-v0.97.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* avoid polynomial regex in handoff headings ([cd01245](https://github.com/sayanmohsin/thingd/commit/cd0124530e0dcd95ef385ea4231a465eff22eba3))
+* preserve and version handoff context ([f194808](https://github.com/sayanmohsin/thingd/commit/f194808b21cbc82dc49206383d9837568bf28436))
+* preserve and version handoff context ([2bf331f](https://github.com/sayanmohsin/thingd/commit/2bf331f8356e6e766e0598121fa6d91a4698ff7a))
+
+## [0.97.1](https://github.com/sayanmohsin/thingd/compare/thingd-v0.97.0...thingd-v0.97.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* route handoffs through public CLI ([4ee2181](https://github.com/sayanmohsin/thingd/commit/4ee21811d92e29df3de9ffd2e7349fd7763cb394))
+* route handoffs through the public CLI ([5457362](https://github.com/sayanmohsin/thingd/commit/5457362b12579ee0c26df8df3459dc430665a831))
+
 ## [0.97.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.96.0...thingd-v0.97.0) (2026-12-27)
 
 
