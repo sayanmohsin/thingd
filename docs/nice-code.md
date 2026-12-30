@@ -42,9 +42,13 @@ own Markdown checks through `pnpm check:docs`. The [capability catalog](./capabi
 links public contracts and guides. Run `pnpm test:docs-governance` to test the
 catalog checker. For a pull request, CI also runs
 `node scripts/check-capability-docs.mjs --base <full-commit-sha>` to report
-potential documentation gaps. Source-change and duplicate suggestions require
-review and do not block a merge. Missing catalog entries and broken references
-fail the documentation check. The comparison includes tracked changes only.
+potential documentation gaps, including an architecture review when runtime or
+deployment sources change without an architecture update. Source-change and
+duplicate suggestions require review and do not block a merge. Missing catalog
+entries, broken references, or a missing architecture guide fail the documentation
+check. The comparison includes tracked changes only. An updated guide does not
+prove its content is accurate; reviewers must assess whether the change affects
+the architecture.
 
 ## CI behavior
 

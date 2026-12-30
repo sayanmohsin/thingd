@@ -17,6 +17,7 @@ function fixture(t, rows = ids.map((id) => `| \`${id}\` | Description | SDK | [C
     ...rows,
   ].join("\n"));
   writeFileSync(path.join(root, "docs/contract.md"), "Contract");
+  writeFileSync(path.join(root, "docs/architecture.md"), "Architecture");
   return root;
 }
 
@@ -34,6 +35,10 @@ test("validates catalog references and required capabilities", (t) => {
   assert.match(errors, /invalid row/);
   assert.match(errors, /add source review paths for capability new-feature/);
   assert.match(errors, /missing required capability handoffs/);
+  rmSync(path.join(root, "docs/architecture.md"));
+  assert.match(checkCapabilities(root).errors.join("\n"), /Missing docs\/architecture\.md/);
+  rmSync(path.join(root, "docs/capabilities.md"));
+  assert.deepEqual(checkCapabilities(root).errors, ["Missing docs/architecture.md", "Missing docs/capabilities.md"]);
 });
 
 test("flags duplicate documents and advises on relevant source changes", (t) => {
@@ -44,7 +49,16 @@ test("flags duplicate documents and advises on relevant source changes", (t) => 
   assert.match(checkCapabilities(root).warnings.join("\n"), /Possible duplicate documents/);
   const entries = parseCatalog("| ID | Capability | Interfaces | Contract | Guide | Availability |\n| --- | --- | --- | --- | --- | --- |\n| `handoffs` | Briefs | CLI | [Contract](contract.md) | — | Local |");
   const source = "packages/thingd/src/handoff.ts";
-  assert.equal(reviewChanges(entries, [source]).length, 1);
-  assert.deepEqual(reviewChanges(entries, [source, "docs/contract.md"]), []);
-  assert.deepEqual(reviewChanges(entries, [source, "docs/capabilities.md"]), []);
+  assert.equal(reviewChanges(entries, [source]).length, 2);
+  assert.equal(reviewChanges(entries, [source, "docs/contract.md"]).length, 1);
+  assert.equal(reviewChanges(entries, [source, "docs/capabilities.md"]).length, 1);
+  assert.deepEqual(reviewChanges(entries, [source, "docs/contract.md", "docs/architecture.md"]), []);
+});
+
+test("advises on architecture sources without requiring unrelated doc changes", () => {
+  for (const file of ["crates/thingd/src/store.rs", "packages/thingd-client/src/index.ts", "bindings/go/thingdb.go", "deploy/docker-compose.yml", "Cargo.toml"]) {
+    assert.match(reviewChanges([], [file]).join("\n"), /docs\/architecture\.md: review architecture/);
+    assert.deepEqual(reviewChanges([], [file, "docs/architecture.md"]), []);
+  }
+  assert.deepEqual(reviewChanges([], ["docs/faq.md", "tests/integration.test.mjs"]), []);
 });

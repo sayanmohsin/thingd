@@ -19,6 +19,7 @@ thingd Cloud is a separate private repository built on the released public API.
 ## Source of truth
 
 - Public API contracts: `docs/api-spec/`.
+- System structure and runtime boundaries: `docs/architecture.md`.
 - Public contributor and integration guidance: `docs/agent-implementation-guide.md`.
 - Public runtime behavior: source, tests, and user-facing docs in this repo.
 - Private engine planning and cross-repository handoff: `thingd-cloud/docs/thingd/`.
@@ -32,10 +33,17 @@ MCP independent from REST and keep Cloud concerns out of the engine crate.
 Required workflow:
 
 1. Inspect `git status` and preserve unrelated changes.
-2. Read the applicable API spec and trace existing behavior before editing.
+2. Consult `docs/architecture.md` for every repository task; read the applicable
+   API spec and trace existing behavior before editing.
 3. Update contracts, implementation, adapters, tests, and docs together.
 4. Run focused checks, then the proportionate repository checks.
 5. Review the diff and public-document boundary before handoff.
+
+When a change affects design, architecture, behavior, interfaces, deployment,
+or contributor workflows, update the affected public contracts, guides, and
+`docs/architecture.md` in the same change. Check existing documentation for
+stale claims and links; keep detailed behavior in its canonical contract or
+guide rather than duplicating it in the architecture overview.
 
 ## Commands
 

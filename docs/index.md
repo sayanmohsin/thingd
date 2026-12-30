@@ -52,7 +52,7 @@ features:
     <p class="home-eyebrow">UNDER THE HOOD</p>
     <h2 id="storage-title">Start local. Choose your storage.</h2>
     <p>Use disposable memory for experiments or the native engine for durable local data. RocksDB is the default durable backend; ThingDB is an experimental opt-in.</p>
-    <div class="home-storage-links"><a href="/storage-backends.html">Compare storage modes →</a><a href="/api-spec/thingdb.html">Explore standalone ThingDB →</a></div>
+    <div class="home-storage-links"><a href="/storage-backends.html">Compare storage modes →</a><a href="/architecture.html">Explore the architecture →</a><a href="/api-spec/thingdb.html">Explore standalone ThingDB →</a></div>
     <p class="home-note">ThingDB is also available as an embedded Rust key-value database. Its durable format is experimental and has no pre-1.0 stability promise.</p>
   </section>
 
