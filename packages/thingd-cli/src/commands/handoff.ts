@@ -1,14 +1,22 @@
 import { createReadStream, existsSync } from "node:fs";
 import {
   createHandoff,
+  createHandoffContext,
   exportHandoff,
+  exportHandoffContext,
   getHandoff,
   importHandoff,
+  importHandoffContext,
+  listHandoffRevisions,
   listHandoffs,
   prepareHandoffImport,
   readHandoffBrief,
+  readHandoffContext,
+  renderHandoffContext,
   renderHandoffMarkdown,
   searchHandoff,
+  searchHandoffItems,
+  updateHandoffContext,
 } from "@thingd/sdk";
 import {
   type CliContext,
@@ -52,6 +60,34 @@ async function readInput(context: CliContext, file: string | undefined): Promise
     chunks.push(buffer);
   }
   return parseInput(Buffer.concat(chunks).toString("utf8"));
+}
+
+async function readContextInput(context: CliContext, file: string | undefined): Promise<unknown> {
+  if (!file) {
+    throw new Error("Provide --file <path|->.");
+  }
+  const input = file === "-" ? context.stdin : createReadStream(file);
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of input) {
+    const buffer = Buffer.from(chunk);
+    size += buffer.length;
+    if (size > 256 * 1024) {
+      throw new Error("Handoff exceeds 256 KiB.");
+    }
+    chunks.push(buffer);
+  }
+  const content = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
+  const format =
+    stringFlag(context.parsed, "input-format") ??
+    (file.endsWith(".md") ? "markdown" : file.endsWith(".txt") ? "text" : "json");
+  if (format === "markdown" || format === "text") {
+    return { source: { format, text: content } };
+  }
+  if (format !== "json") {
+    throw new Error("Input format must be json, markdown or text.");
+  }
+  return parseInput(content);
 }
 
 function numberOption(value: string | undefined, name: string): number | undefined {
@@ -99,7 +135,7 @@ async function runLink(context: CliContext, action: string): Promise<void> {
   }
   let body: unknown;
   if (action === "upload") {
-    body = await readInput(context, stringFlag(context.parsed, "file") ?? "-");
+    body = await readContextInput(context, stringFlag(context.parsed, "file") ?? "-");
   } else if (action === "read-item") {
     url.pathname += `/items/${segment(requiredToken(context.parsed, 3, "item id"))}`;
     for (const name of ["offset", "maxBytes"]) {
@@ -144,11 +180,19 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
     return;
   }
   if (action === "create" || action === "import") {
-    const input = await readInput(context, stringFlag(context.parsed, "file"));
+    const input =
+      action === "create"
+        ? await readContextInput(context, stringFlag(context.parsed, "file"))
+        : await readInput(context, stringFlag(context.parsed, "file"));
+    const v2 =
+      input &&
+      typeof input === "object" &&
+      "format" in input &&
+      input.format === "thingd-handoff/v2";
     output(
       await request("/handoffs", {
         method: "POST",
-        body: action === "import" ? prepareHandoffImport(input) : input,
+        body: action === "import" && !v2 ? prepareHandoffImport(input) : input,
       })
     );
     return;
@@ -190,6 +234,9 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
       "item",
       "review",
       "edit",
+      "update",
+      "restore",
+      "history",
       "share",
       "revoke",
       "delete",
@@ -201,6 +248,10 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
   const id = requiredToken(context.parsed, 2, "handoff id");
   const path = `/handoffs/${segment(id)}`;
   const revision = numberOption(stringFlag(context.parsed, "revision"), "revision");
+  const outputFormat = stringFlag(context.parsed, "format");
+  if (outputFormat !== undefined && outputFormat !== "json" && outputFormat !== "markdown") {
+    throw new Error("Output format must be json or markdown.");
+  }
   const query = new URLSearchParams();
   if (revision !== undefined) {
     query.set("revision", String(revision));
@@ -210,7 +261,8 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
   } else if (
     action === "get" &&
     !hasFlag(context.parsed, "full") &&
-    !hasFlag(context.parsed, "markdown")
+    !hasFlag(context.parsed, "markdown") &&
+    outputFormat === undefined
   ) {
     const item = stringFlag(context.parsed, "item");
     if (item !== undefined) {
@@ -220,23 +272,57 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
       if (maxBytes !== undefined) {
         query.set("maxBytes", String(maxBytes));
       }
-      output(await request(`${path}/brief?${query}`));
+      const brief = await request(`${path}/brief?${query}`);
+      if (
+        brief &&
+        typeof brief === "object" &&
+        "format" in brief &&
+        brief.format === "thingd-handoff/v2" &&
+        !hasFlag(context.parsed, "json") &&
+        maxBytes === undefined
+      ) {
+        query.set("format", "markdown");
+        writeText(
+          context.stdout,
+          String(await request(`${path}/brief?${query}`, { markdown: true }))
+        );
+      } else {
+        output(brief);
+      }
     }
   } else if (action === "export" || action === "get" || action === "transfer") {
     if (action === "get" && stringFlag(context.parsed, "item") !== undefined) {
       throw new Error("Choose --item or --full/--markdown.");
     }
-    const markdown = hasFlag(context.parsed, "markdown");
+    const markdown =
+      outputFormat === "markdown" ||
+      (outputFormat === undefined && hasFlag(context.parsed, "markdown"));
     query.set("format", markdown ? "markdown" : "json");
     const result = await request(`${path}/export?${query}`, { markdown });
     if (action === "transfer") {
       if (stringFlag(context.parsed, "to") !== "local" || markdown) {
         throw new Error("Cloud transfer requires --to local and JSON output.");
       }
-      await withDb(localContext(context), async (db) => output(await importHandoff(db, result)));
+      const v2 =
+        result &&
+        typeof result === "object" &&
+        "format" in result &&
+        result.format === "thingd-handoff/v2";
+      await withDb(localContext(context), async (db) =>
+        output(v2 ? await importHandoffContext(db, result) : await importHandoff(db, result))
+      );
     } else if (markdown) {
       writeText(context.stdout, String(result));
     } else if (action === "get") {
+      if (
+        result &&
+        typeof result === "object" &&
+        "format" in result &&
+        result.format === "thingd-handoff/v2"
+      ) {
+        output(result);
+        return;
+      }
       const portable = result as {
         format: string;
         revision: number;
@@ -265,6 +351,43 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
         body: { query: context.parsed.tokens.slice(3).join(" "), revision },
       })
     );
+  } else if (action === "history") {
+    for (const name of ["before", "limit"]) {
+      const value = numberOption(stringFlag(context.parsed, name), name);
+      if (value !== undefined) {
+        query.set(name, String(value));
+      }
+    }
+    output(await request(`${path}/draft-history?${query}`));
+  } else if (action === "update" || action === "restore") {
+    const expectedRevision = numberOption(
+      stringFlag(context.parsed, "expected-revision"),
+      "expected-revision"
+    );
+    if (!expectedRevision) {
+      throw new Error("Provide --expected-revision <n>.");
+    }
+    if (action === "restore") {
+      if (!revision) {
+        throw new Error("Provide --revision <n>.");
+      }
+      output(
+        await request(`${path}/draft-restore`, {
+          method: "POST",
+          body: { expectedRevision, revision },
+        })
+      );
+    } else {
+      output(
+        await request(`${path}/draft-revision`, {
+          method: "PUT",
+          body: {
+            expectedRevision,
+            handoff: await readContextInput(context, stringFlag(context.parsed, "file")),
+          },
+        })
+      );
+    }
   } else if (action === "edit") {
     const version = numberOption(stringFlag(context.parsed, "version"), "version");
     if (!version) {
@@ -273,7 +396,10 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
     output(
       await request(`${path}/draft`, {
         method: "PUT",
-        body: { version, handoff: await readInput(context, stringFlag(context.parsed, "file")) },
+        body: {
+          version,
+          handoff: await readContextInput(context, stringFlag(context.parsed, "file")),
+        },
       })
     );
   } else if (action === "share") {
@@ -312,6 +438,8 @@ export async function runHandoff(context: CliContext): Promise<void> {
     "offset",
     "revision",
     "version",
+    "expected-revision",
+    "before",
     "maxBytes",
     "to",
     "scopes",
@@ -384,13 +512,17 @@ export async function runHandoff(context: CliContext): Promise<void> {
     const id = requiredToken(context.parsed, 2, "handoff id");
     const cloud = await resolveHandoffCloud(readCloudConfig(), context.env);
     await withDb(localContext(context), async (db) => {
-      const portable = exportHandoff(await getHandoff(db, id));
+      const record = await readHandoffContext(db, id);
+      const portable =
+        record.format === "thingd-handoff/v2"
+          ? exportHandoffContext(record)
+          : prepareHandoffImport(exportHandoff(await getHandoff(db, id)));
       writeJson(
         context.stdout,
         await handoffRequest(new URL(`${cloud.origin}${cloud.root}/handoffs`), {
           method: "POST",
           token: cloud.token,
-          body: prepareHandoffImport(portable),
+          body: portable,
         }),
         context.pretty
       );
@@ -411,12 +543,74 @@ export async function runHandoff(context: CliContext): Promise<void> {
     });
     return;
   }
-  if (action === "create" || action === "import") {
-    const input = await readInput(context, stringFlag(context.parsed, "file"));
+  if (action === "update" || action === "restore") {
+    const id = requiredToken(context.parsed, 2, "handoff id");
+    const expected = numberOption(
+      stringFlag(context.parsed, "expected-revision"),
+      "expected-revision"
+    );
+    if (!expected) {
+      throw new Error("Provide --expected-revision <n>.");
+    }
+    let input =
+      action === "restore"
+        ? numberOption(stringFlag(context.parsed, "revision"), "revision")
+        : await readContextInput(context, stringFlag(context.parsed, "file"));
+    if (input === undefined) {
+      throw new Error("Provide --revision <n>.");
+    }
+    if (
+      action === "update" &&
+      input &&
+      typeof input === "object" &&
+      !("fields" in input) &&
+      !("source" in input)
+    ) {
+      input = { fields: input };
+    }
     await withDb(context, async (db) => {
       writeJson(
         context.stdout,
-        action === "import" ? await importHandoff(db, input) : await createHandoff(db, input),
+        await updateHandoffContext(db, id, expected, input, action === "restore"),
+        context.pretty
+      );
+    });
+    return;
+  }
+  if (action === "create" || action === "import") {
+    const input =
+      action === "import"
+        ? await readInput(context, stringFlag(context.parsed, "file"))
+        : await readContextInput(context, stringFlag(context.parsed, "file"));
+    await withDb(context, async (db) => {
+      writeJson(
+        context.stdout,
+        action === "import"
+          ? input &&
+            typeof input === "object" &&
+            "format" in input &&
+            input.format === "thingd-handoff/v2"
+            ? await importHandoffContext(db, input)
+            : await importHandoff(db, input)
+          : input && typeof input === "object" && !("fields" in input) && !("source" in input)
+            ? await createHandoff(db, input)
+            : await createHandoffContext(db, input),
+        context.pretty
+      );
+    });
+    return;
+  }
+  if (action === "history") {
+    const id = requiredToken(context.parsed, 2, "handoff id");
+    await withDb(context, async (db) => {
+      writeJson(
+        context.stdout,
+        await listHandoffRevisions(
+          db,
+          id,
+          numberOption(stringFlag(context.parsed, "limit"), "limit"),
+          numberOption(stringFlag(context.parsed, "offset"), "offset")
+        ),
         context.pretty
       );
     });
@@ -430,7 +624,14 @@ export async function runHandoff(context: CliContext): Promise<void> {
   const id = requiredToken(context.parsed, 2, "handoff id");
   await withDb(context, async (db) => {
     if (action === "export") {
-      writeJson(context.stdout, exportHandoff(await getHandoff(db, id)), context.pretty);
+      const record = await readHandoffContext(db, id);
+      writeJson(
+        context.stdout,
+        record.format === "thingd-handoff/v2"
+          ? exportHandoffContext(record)
+          : exportHandoff(await getHandoff(db, id)),
+        context.pretty
+      );
     } else if (action === "get") {
       if (hasFlag(context.parsed, "full") && stringFlag(context.parsed, "item") !== undefined) {
         throw new Error("Choose --full or --item");
@@ -438,17 +639,56 @@ export async function runHandoff(context: CliContext): Promise<void> {
       if (stringFlag(context.parsed, "item") !== undefined && hasFlag(context.parsed, "markdown")) {
         throw new Error("Use JSON output to read a single item");
       }
-      const handoff = hasFlag(context.parsed, "full")
-        ? await getHandoff(db, id)
-        : await readHandoffBrief(db, id, stringFlag(context.parsed, "item"));
-      if (hasFlag(context.parsed, "markdown")) {
-        writeText(context.stdout, renderHandoffMarkdown(handoff));
+      const revision = numberOption(stringFlag(context.parsed, "revision"), "revision");
+      const handoff = await readHandoffContext(db, id, revision);
+      const format = stringFlag(context.parsed, "format");
+      if (format !== undefined && format !== "markdown" && format !== "json") {
+        throw new Error("Output format must be json or markdown.");
+      }
+      if (
+        (format === "markdown" ||
+          (format === undefined &&
+            (handoff.format === "thingd-handoff/v2" || hasFlag(context.parsed, "markdown")))) &&
+        !hasFlag(context.parsed, "json") &&
+        !hasFlag(context.parsed, "full") &&
+        !stringFlag(context.parsed, "item")
+      ) {
+        writeText(
+          context.stdout,
+          handoff.format === "thingd-handoff/v2"
+            ? renderHandoffContext(handoff)
+            : renderHandoffMarkdown(handoff)
+        );
       } else {
-        writeJson(context.stdout, handoff, context.pretty);
+        const itemId = stringFlag(context.parsed, "item");
+        if (itemId !== undefined && handoff.format === "thingd-handoff/v2") {
+          const item = (handoff.fields as { items?: Array<{ id: string }> }).items?.find(
+            (entry) => entry.id === itemId
+          );
+          if (!item) {
+            throw new Error("Handoff item not found.");
+          }
+          writeJson(context.stdout, item, context.pretty);
+        } else {
+          writeJson(
+            context.stdout,
+            handoff.format === "thingd-handoff/v1" &&
+              revision === undefined &&
+              !hasFlag(context.parsed, "full")
+              ? await readHandoffBrief(db, id, itemId)
+              : handoff,
+            context.pretty
+          );
+        }
       }
     } else if (action === "search") {
       const query = context.parsed.tokens.slice(3).join(" ");
-      writeJson(context.stdout, await searchHandoff(db, id, query), context.pretty);
+      const record = await readHandoffContext(db, id);
+      const results =
+        record.format === "thingd-handoff/v2"
+          ? searchHandoffItems((record.fields as { items?: unknown }).items, query)
+          : await searchHandoff(db, id, query);
+      writeJson(context.stdout, results, context.pretty);
     } else {
       throw new Error("Unknown handoff action. Use create, get, search, list, export, or import.");
     }

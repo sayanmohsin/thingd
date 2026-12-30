@@ -1,5 +1,5 @@
 {
-  "profiles": ["default", "rust", "typescript", "react", "svelte", "nestjs", "web"],
+  "profiles": ["default", "rust", "go", "typescript", "react", "svelte", "nestjs", "web"],
   "ignore": [
     "target/**",
     ".nice-code/**",

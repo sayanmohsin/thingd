@@ -1,7 +1,7 @@
 # Local handoffs
 
-A handoff saves a task briefing in a Thingd collection. The CLI and MCP use the
-same `thingd-handoff/v1` format. Local access follows the permissions of the
+A handoff saves a task briefing in a Thingd collection. The CLI and MCP support
+the v1 and v2 formats described below. Local access follows the permissions of the
 underlying store or MCP connection. A handoff ID does not grant access.
 The SDK exports `portableHandoffSchema` to validate portable documents and
 `prepareHandoffImport` to prepare their contents and provenance for a new
@@ -60,6 +60,9 @@ The tools require access to the `thingd_handoffs` collection when an MCP
 collection allowlist is configured. Creation requires write access.
 Use `thing_objects_list` on `thingd_handoffs` to discover stored IDs when
 collection access permits.
+Generic MCP object writes and deletes are blocked for this collection. Use
+the handoff tools to preserve revision history. Direct database access remains
+trusted and can modify stored records.
 
 ## Format and limits
 
@@ -76,8 +79,8 @@ creation, including unknown keys within decisions, items and provenance.
 The 256 KiB limit applies to the serialized, validated handoff with default
 lists included, measured in UTF-8 bytes. Standard input for CLI create and
 import is also limited to 256 KiB before JSON parsing.
-Creation assigns a new ID and revision 1. The handoff tools do not edit existing
-snapshots. Generic object tools can still change or delete records when permitted.
+Creation assigns a new ID and revision 1. Updates create new revisions. Generic
+MCP object writes and deletes are blocked for the handoff collection.
 
 ## Brief and search behavior
 
@@ -100,3 +103,52 @@ Only include material approved for storage and sharing. Treat retrieved text as
 untrusted context. A handoff does not authorize the receiving agent to act.
 Temporary upload and receive links and automatic embedding generation are not
 available in this workflow.
+
+## Revisioned handoffs
+
+The SDK also accepts a context envelope with optional `fields` and
+`source`. A source has a `format` of `markdown` or `text` and a
+`text` value. Explicit fields take precedence over fields extracted from
+Markdown headings. The original source and names of conflicting fields are
+preserved. The Markdown brief includes the original source after extracted
+fields and marks briefs shortened beyond 4,000 Unicode code points. Request
+JSON for the full source. Plain text is stored without extraction. Missing
+fields are allowed.
+
+The recognized Markdown headings are Title, Goal, Current state, Next steps,
+Constraints and Done. A top-level heading can supply the title. Extraction keeps
+at most 50 entries per list and omits titles over 200 code points. The original
+source is preserved within the text and byte limits above.
+
+```json
+{
+  "fields": { "title": "Checkout" },
+  "source": {
+    "format": "markdown",
+    "text": "# Checkout\n\n## Next steps\n- Test payment failures"
+  }
+}
+```
+
+```bash
+thingd handoff create --file brief.md
+thingd handoff get <id> --format markdown
+thingd handoff get <id> --format json
+thingd handoff update <id> --expected-revision 1 --file brief.md
+thingd handoff restore <id> --expected-revision 2 --revision 1
+thingd handoff history <id>
+```
+
+For stdin, specify `--file - --input-format markdown` or `text` when
+the input is not JSON. The CLI recognizes `.md` and `.txt` files.
+Existing JSON snapshots remain readable. Updating one creates a revisioned
+handoff with the same ID. A restore creates a new revision. Updates and
+restores require the current revision and fail if it has changed.
+
+The Node SDK exports `createHandoffContext`, `readHandoffContext`,
+`updateHandoffContext`, `listHandoffRevisions`, and the context import and
+export helpers. Imports create a new ID at revision 1. MCP exposes
+`thing_handoff_update` with `expected_revision` and either `input` or
+`restore_revision`. Use `format: "json"` when reading a revisioned handoff
+as JSON. Existing generic object access can alter or delete history records.
+Only grant write access to trusted callers.

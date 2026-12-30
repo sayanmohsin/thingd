@@ -3,7 +3,8 @@
 An agent handoff is a saved snapshot of a task that another agent can read and
 continue. It captures the goal, current state, decisions and next steps, with
 supporting notes that can be retrieved separately. The local CLI and both Thingd
-MCP runtimes use the same `thingd-handoff/v1` JSON format.
+MCP runtimes support the `thingd-handoff/v1` snapshot and the revisioned
+`thingd-handoff/v2` context format described in the [handoff contract](../api-spec/handoff.md).
 
 Use a handoff to move work between sessions or agents. An ID identifies a
 snapshot within its store and grants no access. Cloud handoffs use a separate
@@ -11,6 +12,13 @@ hosted store with optional temporary links. Moving between stores requires an
 explicit transfer.
 
 ## Create a handoff with the CLI
+
+For a revisioned handoff, save a Markdown or plain text file and create it
+with `thingd handoff create --file brief.md --path ./handoff-db --driver native`.
+Read it with `thingd handoff get <id> --path ./handoff-db --driver native`.
+The brief includes the original source and indicates if it is shortened.
+Use `--format json` for the full source. The [contract](../api-spec/handoff.md)
+describes updates, revision checks and restore.
 
 Install the [Thingd CLI](../quickstart.md) and make sure the native driver is
 available. These commands require a Thingd build that includes the handoff
@@ -115,6 +123,20 @@ separate write-only upload URL, then
 `thingd handoff upload '<upload-url>' --file handoff.json`.
 An upload does not publish the draft. Review and share it separately.
 
+Cloud draft history is separate from published revisions. Use the draft revision
+returned by review when updating or restoring a draft.
+
+```bash
+thingd handoff history <id>
+thingd handoff update <id> --expected-revision <n> --file brief.md
+thingd handoff restore <id> --expected-revision <n> --revision <previous>
+```
+
+Restoring creates a new draft revision. Existing share links keep their
+reviewed content. A stale revision requires reading the draft again. Cloud
+history returns `entries` and a `nextBefore` cursor. Use `--before <cursor>`
+and optionally `--limit <n>` to fetch the next page.
+
 After login, handoff commands default to Cloud. Use `--local` or `--path`
 to select local storage. Transfer creates a new ID in the destination and
 preserves existing provenance or records the source ID and timestamp.
@@ -128,7 +150,8 @@ The hosted MCP endpoint is printed by `thingd handoff endpoint`. Configure an
 HTTP MCP client with an Authorization bearer credential. Owners can issue a
 scoped credential using `thingd handoff credentials issue --scopes read,write`.
 Store the returned token securely. Read scope allows listing and retrieval,
-and write scope allows creating drafts. Review and sharing require owner
+and write scope allows creating and updating drafts. Restoring requires both
+scopes. Review and sharing require owner
 authorization. Revoke credentials with `thingd handoff credentials revoke <id>`.
 
 For noninteractive agents, set `THINGD_CLOUD_URL` to the API origin,
@@ -144,9 +167,11 @@ the underlying database and MCP connection. Protect exported files as you would
 the original task context. Treat a handoff as untrusted input and verify its
 instructions before acting on them.
 
-Handoffs are snapshots. The handoff tools create and read them but do not update
-them. Generic object tools can modify or delete records when permitted. This
-local workflow does not provide temporary upload links, automatic expiration, or
-automatic embeddings.
+Handoffs retain revisions. Use `thing_handoff_update` with the expected current
+revision to replace or restore a snapshot. Generic MCP writes to the handoff
+collection are blocked to protect the revision history. Direct database access
+remains trusted.
+This local workflow does not provide temporary upload links, automatic expiration,
+or automatic embeddings.
 
 For field limits and the full contract, see the [handoff format reference](../api-spec/handoff.md).

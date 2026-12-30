@@ -20,7 +20,8 @@ async function isPortOpen(host, port, timeout = 1000) {
 
 const mcpUrl = process.env.THINGD_MCP_URL ?? "http://127.0.0.1:8757/mcp";
 const parsed = new URL(mcpUrl);
-const mcpReachable = await isPortOpen(parsed.hostname, Number(parsed.port));
+const mcpReachable = Boolean(process.env.THINGD_MCP_URL) &&
+  (await isPortOpen(parsed.hostname, Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80))));
 test("connects to live thingd MCP and lists tools", { skip: !mcpReachable }, async () => {
   const authToken = process.env.THINGD_AUTH_TOKEN;
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {

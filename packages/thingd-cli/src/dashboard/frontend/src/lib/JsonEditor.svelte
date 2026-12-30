@@ -371,7 +371,7 @@
   .json-editor-tabs {
     display: flex;
     gap: 4px;
-    background: rgba(0, 0, 0, 0.25);
+    background: var(--glass-highlight);
     padding: 2px;
     border-radius: var(--radius-sm);
     border: 1px solid var(--glass-border);
@@ -394,13 +394,13 @@
 
   .json-tab-btn:hover {
     color: var(--text-main);
-    background: rgba(255, 255, 255, 0.03);
+    background: var(--glass-bg);
   }
 
   .json-tab-btn.active {
-    background: rgba(99, 102, 241, 0.15);
-    color: white;
-    box-shadow: inset 0 0 0 1px rgba(99, 102, 241, 0.25);
+    background: var(--color-primary-glow);
+    color: var(--color-primary);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--color-primary) 35%, transparent);
   }
 
   .tab-icon {
