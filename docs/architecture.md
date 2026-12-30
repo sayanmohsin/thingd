@@ -8,6 +8,30 @@ Capabilities vary by runtime, driver, backend, and enabled features. The
 [capability catalog](./capabilities.md) and [API specifications](./api-spec/index.md)
 define the public contract.
 
+## Project ownership and scope
+
+Thingd is an Apache-2.0 open-source project built by
+[Sayan Mohsin](https://sayanmohsin.com). This repository contains the public
+engine, its interfaces and clients, the sidecar, deployment examples, and
+documentation. The managed Thingd Cloud product is maintained separately and
+builds on the public engine and interfaces.
+
+The following are Thingd project components, developed in this repository:
+
+| Component | Project implementation |
+| --- | --- |
+| Thingd engine | Rust semantic layer for objects, events, queues, links, schemas, search, vectors, and replication. |
+| ThingDB | Rust embedded ordered key/value engine, with RAM and experimental durable modes; Node, C, and Go bindings are included. |
+| Access and tooling | Node SDK, native binding, HTTP client, Rust sidecar, REST and MCP adapters, CLI, dashboard, and schema tooling. |
+| Public operations | Self-hosting examples, release automation, API specifications, and user documentation. |
+
+These components use third-party libraries and services. In particular,
+RocksDB and Tantivy are external storage and search dependencies; Axum, Tokio,
+and napi-rs provide server and native-binding infrastructure. They are not
+Thingd-authored databases or frameworks. See the package manifests and
+[repository history](https://github.com/sayanmohsin/thingd/commits/main/) for
+dependencies and contributions.
+
 ## System overview
 
 ```text
@@ -123,6 +147,39 @@ copies committed changes from a durable local store to a recovery shadow.
 The local store remains authoritative; restoring is operator-initiated and an
 unsynchronized tail may be missing. It is separate from both replication modes
 above and does not replace independent backups.
+
+## Public deployment and services
+
+The following describes the public repository's configured release and
+deployment paths. Workflow definitions show intended automation, not proof
+that a particular release or deployment is currently healthy.
+
+| Service or runtime | Role | Configuration or reference |
+| --- | --- | --- |
+| GitHub and GitHub Actions | Source hosting, CI, security checks, release automation, and documentation builds. | [CI](https://github.com/sayanmohsin/thingd/blob/main/.github/workflows/ci.yml), [release workflow](https://github.com/sayanmohsin/thingd/blob/main/.github/workflows/release.yml). |
+| GitHub Pages | Publishes the VitePress documentation after relevant changes reach `main`; the configured public documentation URL is [engine.thingd.cloud](https://engine.thingd.cloud). | [Docs workflow](https://github.com/sayanmohsin/thingd/blob/main/.github/workflows/deploy-docs.yml). |
+| npm and crates.io | Distribute the Node packages and Rust crates, including the SDK and ThingDB. | [Release process](./release.md). |
+| Docker Hub | Distributes the Thingd sidecar container image. | [Docker Hub guide](./docker-hub.md). |
+| Thingd Cloud | Provides a separate managed hosting product using public Thingd interfaces. | [Thingd Cloud](https://thingd.cloud). |
+
+For self-hosting, the repository provides Docker Compose and Kubernetes
+examples. Compose starts a leader and follower with separate persistent volumes
+and loopback-bound host ports. Kubernetes examples show an application sidecar
+and a leader/follower topology. A Caddy reverse-proxy example terminates HTTPS
+in front of the sidecar; Caddy is optional and the sidecar still requires
+appropriate authentication. These are deployment templates, not an inventory of
+running instances. See [deployment examples](https://github.com/sayanmohsin/thingd/tree/main/deploy),
+[Docker runtime](./docker-runtime.md), and [security](./security.md).
+
+Review the examples before use: the Kubernetes manifests reference a GHCR
+image, while the release workflow publishes `sayanmohsin/thingd` to Docker
+Hub. The Caddy example matches `/mcp/*` and `/health`; the current sidecar
+routes include `/mcp` and `/healthz`. Set the image and proxy routes to match
+the deployment being used.
+
+PostgreSQL is optional for Shadow Mode; it is not required for the embedded
+engine or the default durable backend. Applications can also connect to a
+remote sidecar over HTTP rather than embedding a local engine.
 
 ## Source map
 
