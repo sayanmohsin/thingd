@@ -165,9 +165,9 @@ the server publicly. Check that guide for current product support and setup.
 ### Configure a public HTTPS endpoint
 
 ```text
-# deploy/proxy/Caddyfile
+# Caddy example for a sidecar on the same host
 example.com {
-  reverse_proxy /mcp* localhost:8757
+  reverse_proxy /mcp localhost:8757
   reverse_proxy /healthz localhost:8757
 }
 ```
@@ -185,6 +185,8 @@ docker run -d \
 
 Configure the reverse proxy to reach `127.0.0.1:8757` and publish only its
 HTTPS endpoint.
+The repository's [Caddy example](https://github.com/sayanmohsin/thingd/blob/main/deploy/proxy/Caddyfile)
+uses the same routes with a `thingd-leader` upstream for a shared network.
 Then follow OpenAI's current custom-app setup flow with
 `https://example.com/mcp` and the bearer token. Avoid placing the token in the
 URL or source control.

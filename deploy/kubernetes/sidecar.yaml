@@ -25,7 +25,7 @@ spec:
                   key: THINGD_AUTH_TOKEN
 
         - name: thingd
-          image: ghcr.io/sayanmohsin/thingd:latest
+          image: sayanmohsin/thingd:latest
           env:
             - name: THINGD_PATH
               value: /data/thingd.db

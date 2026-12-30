@@ -171,11 +171,10 @@ appropriate authentication. These are deployment templates, not an inventory of
 running instances. See [deployment examples](https://github.com/sayanmohsin/thingd/tree/main/deploy),
 [Docker runtime](./docker-runtime.md), and [security](./security.md).
 
-Review the examples before use: the Kubernetes manifests reference a GHCR
-image, while the release workflow publishes `sayanmohsin/thingd` to Docker
-Hub. The Caddy example matches `/mcp/*` and `/health`; the current sidecar
-routes include `/mcp` and `/healthz`. Set the image and proxy routes to match
-the deployment being used.
+The Kubernetes examples use the `sayanmohsin/thingd` Docker Hub image. The
+Caddy example forwards the sidecar's `/mcp` and `/healthz` routes. Configure
+the domain and upstream for the deployment, and pin an image version when
+reproducible rollouts are needed.
 
 PostgreSQL is optional for Shadow Mode; it is not required for the embedded
 engine or the default durable backend. Applications can also connect to a

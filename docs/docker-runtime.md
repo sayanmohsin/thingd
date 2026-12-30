@@ -217,7 +217,9 @@ HTTP request using the standard library.
 - [deploy/kubernetes/leader-follower.yaml](https://github.com/sayanmohsin/thingd/blob/main/deploy/kubernetes/leader-follower.yaml)
   shows explicit leader/follower runtime env.
 - [deploy/proxy/Caddyfile](https://github.com/sayanmohsin/thingd/blob/main/deploy/proxy/Caddyfile) shows a TLS reverse proxy
-  shape.
+  forwarding `/mcp` and `/healthz` to the leader. The Kubernetes examples use
+  the Docker Hub `sayanmohsin/thingd` image; pin a release tag or digest for
+  reproducible deployments.
 
 ## Failover
 

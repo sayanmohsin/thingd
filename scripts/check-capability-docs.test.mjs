@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { checkCapabilities, parseCatalog, reviewChanges } from "./check-capability-docs.mjs";
 
 const ids = ["objects", "queues", "events", "links", "search", "vectors", "handoffs", "replication", "scheduling", "thingdb"];
@@ -61,4 +62,25 @@ test("advises on architecture sources without requiring unrelated doc changes", 
     assert.deepEqual(reviewChanges([], [file, "docs/architecture.md"]), []);
   }
   assert.deepEqual(reviewChanges([], ["docs/faq.md", "tests/integration.test.mjs"]), []);
+});
+
+test("deployment examples use published images and sidecar proxy routes", () => {
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const read = (file) => readFileSync(path.join(root, file), "utf8");
+  const release = read(".github/workflows/release.yml");
+  const image = release.match(/^\s+(\S+):latest\s*$/m)?.[1];
+  assert.ok(image, "release workflow must declare a latest image tag");
+  for (const file of ["deploy/kubernetes/sidecar.yaml", "deploy/kubernetes/leader-follower.yaml"]) {
+    const thingdImages = [...read(file).matchAll(/^\s*- name: thingd\s*\n\s*image:\s*(\S+)/gm)]
+      .map((match) => match[1]);
+    assert.ok(thingdImages.length, `${file} must contain a Thingd image`);
+    assert.ok(thingdImages.every((entry) => entry === `${image}:latest`), `${file} must use the published image`);
+  }
+  const server = read("crates/thingd-server/src/server.rs");
+  const proxy = read("deploy/proxy/Caddyfile");
+  for (const [matcher, route] of [["mcp", "/mcp"], ["health", "/healthz"]]) {
+    assert.ok(server.includes(`.route("${route}"`), `sidecar must expose ${route}`);
+    assert.match(proxy, new RegExp(`@${matcher}\\s*\\{\\s*path\\s+${route}\\s*\\}`));
+    assert.match(proxy, new RegExp(`reverse_proxy\\s+@${matcher}\\s+thingd-leader:8757`));
+  }
 });
