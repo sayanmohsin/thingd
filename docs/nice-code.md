@@ -37,8 +37,15 @@ scans the full source tree. Nice Code is a development-only dependency; it is
 not part of the Thingd runtime or published packages and does not modify
 Thingd source files.
 
-Nice Code 0.5.1 provides documentation governance guidance. Thingd runs its
-own Markdown checks through `pnpm check:docs`. The [capability catalog](./capabilities.md)
+Thingd configures Nice Code's documentation guidance in
+[`guidance.json`](../.nice-code/guidance.json) and provides review context in
+[`NICE-CODE.md`](https://github.com/sayanmohsin/thingd/blob/main/NICE-CODE.md). Run `pnpm check:nice-code:guidance` directly,
+or run `pnpm check:docs` to include it with the project documentation checks.
+Missing required documents and the documentation check script fail the guidance
+check. Nice Code's Markdown link findings are advisory. Neither check proves a
+document accurately describes the implementation.
+
+The [capability catalog](./capabilities.md)
 links public contracts and guides. Run `pnpm test:docs-governance` to test the
 catalog checker. For a pull request, CI also runs
 `node scripts/check-capability-docs.mjs --base <full-commit-sha>` to report
@@ -55,7 +62,7 @@ The Nice Code workflow runs on pull requests and pushes to `main` and
 `development`, and on manual dispatches. It uploads SARIF findings to GitHub
 Code Scanning and preserves a JSON report as a workflow artifact.
 
-The initial policy is advisory: findings are visible but do not block a pull
+The source review policy is advisory: findings are visible but do not block a pull
 request. A missing checker or malformed report does fail the review job so
 that the signal cannot silently disappear. CI runs a full scan and surfaces
 failed native checks as warnings. The repository's regular checks remain
@@ -64,6 +71,10 @@ responsible for enforcing those checks. Findings are classified as
 not that the code is incorrect. Review each finding in context: fixture
 credentials and static log messages can trigger security patterns without
 containing real secrets.
+
+The separate CI lint job runs `pnpm check:docs`, including the configured
+guidance checks. Error-level guidance findings fail that command; review-level
+findings are reported for inspection.
 
 The repository-specific [`.nice-code.json`](../.nice-code.json) excludes
 generated, vendored, build-output, and database paths. Its explicit profiles include

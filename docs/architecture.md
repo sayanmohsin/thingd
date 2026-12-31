@@ -197,3 +197,7 @@ remote sidecar over HTTP rather than embedding a local engine.
 
 Keep this overview aligned with implementation changes. Detailed guarantees and
 operational procedures belong in their linked specifications and guides.
+Contributor and agent workflows start in `AGENTS.md`. Public release
+verification follows [the release process](./release.md). Dashboard design
+guidance is in [`DESIGN.md`](https://github.com/sayanmohsin/thingd/blob/main/DESIGN.md), and verification options are in
+[Testing](./testing.md).

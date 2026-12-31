@@ -23,7 +23,8 @@ Current implementation:
 - the HTTP MCP runtime supports `single`, `leader`, and `follower` bridge modes.
 - `examples/nestjs-basic` demonstrates the NestJS 12 app integration shape.
 
-Do not present the public Node package as production-ready persistent storage yet.
+Describe persistence according to the selected driver and backend, and verify
+availability for the target platform and release before making readiness claims.
 
 ## Mental Model
 
@@ -59,8 +60,9 @@ RocksDB is the default durable backend; durable ThingDB is an experimental,
 explicit opt-in. See [Storage backends](./storage-backends.md).
 The SDK can opt into sidecar mode with `driver: "cloud"` or automatically when
 `THINGD_URL` is set.
-The HTTP MCP runtime can run as a bridge follower and forward MCP traffic to a
-configured leader. It does not yet replicate local follower stores.
+The CLI HTTP MCP runtime can run as a bridge follower, forward writes to a
+configured leader, and pull replication events into its local store. See
+[Docker runtime](./docker-runtime.md#bridge-mode) for topology and limits.
 
 ## Integration Checklist
 
@@ -312,14 +314,16 @@ For agent value and patterns, read [why-agents.md](./why-agents.md) and
 - Add or update tests in `packages/thingd/test/thingd.test.mjs` for behavior changes.
 - Update README/docs when changing integration behavior.
 - Do not use internal store classes from app examples unless the example is explicitly about custom stores.
-- Do not present native persistence as the default SDK path until prebuilds and package loading are production-ready.
+- Explicitly select and verify the native driver when an application requires
+  durable local persistence. See [Storage backends](./storage-backends.md).
 - Do not add a separate app-facing API to `thingd-native`; keep the public API in `thingd`.
 - Do not claim exactly-once queue delivery. The queue is at-least-once.
 - Do not hide distributed-system tradeoffs. Multi-pod writes need server/sidecar or primary-writer mode.
 - Do not add multi-primary cluster behavior. Cluster mode uses leader-writer with forwarding and event replication.
 - Do not add generic textbook structures as public features unless they map to an AI-native workflow primitive.
 - Keep sidecar environment variables and Kubernetes examples aligned with the deployed runtime configuration.
-- Keep package publish behavior in `release.config.mjs` and `docs/release.md` aligned.
+- Keep package publish behavior in `.github/workflows/release.yml` and
+  [release guidance](./release.md) aligned.
 - For CLI work, create a dedicated package and use the public SDK instead of reaching into internal stores.
 - Keep CLI command behavior documented in [cli-reference.md](./cli-reference.md).
 

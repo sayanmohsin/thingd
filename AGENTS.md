@@ -45,6 +45,27 @@ or contributor workflows, update the affected public contracts, guides, and
 stale claims and links; keep detailed behavior in its canonical contract or
 guide rather than duplicating it in the architecture overview.
 
+## Choose the owning guidance
+
+- Engine, SDK, sidecar or storage changes: read `docs/architecture.md` and the
+  relevant `docs/api-spec/` contract. Trace the affected adapters and tests.
+- CLI and public UI changes: read the relevant public guide and existing
+  component implementation before introducing a pattern. For the dashboard,
+  also read `DESIGN.md`.
+- Publishing or dependency changes: read `docs/release.md`. A local build or
+  merged PR does not establish publication. Release Please publishes from
+  `main` after the release PR merges.
+- Hosted integration and private planning belong in the separate Cloud
+  repository. Cloud may prepare against local changes, but must verify the
+  public release before claiming adoption. Keep private evidence in Cloud.
+- Run `pnpm check` for formatting and code standards, and `pnpm check:docs`
+  for public documentation and boundary checks. Use the focused checks for
+  affected interfaces and release metadata.
+
+These entry instructions apply to Codex, OpenCode, Antigravity and Cursor.
+Read the root instructions and any `AGENTS.md` files on the path to the
+edited file. More specific instructions take precedence for that subtree.
+
 ## Commands
 
 ```bash
@@ -60,6 +81,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
 Use `pnpm check:docs` for documentation and public-boundary validation.
+See `docs/testing.md` for choosing focused and broader checks.
 
 ## External actions
 
@@ -99,7 +121,6 @@ Use semantic branch prefixes such as `feature/<name>`, `fix/<name>`,
 
 ## Common miss patterns
 
-- **AGENTS.md version examples** — `Version specifier propagation` examples must match the current workspace `[workspace.package].version` in `Cargo.toml`.
 - **Release dependency sync** — run `pnpm check:cargo-versions`; Release Please uses `scripts/sync-cargo-local-dependency-versions.mjs` to update every local Cargo path dependency, including `thingd-schema`.
 - **MCP tool count** — update in `packages/thingd/src/constants.ts` only; VitePress docs use `{{ $themeConfig.mcpToolCount }}` from `docs/.vitepress/config.ts`
 - **Sidecar REST gap** — every REST endpoint in `docs/api-spec/rest-api.md` must exist in `crates/thingd-server/src/rest.rs`
@@ -119,8 +140,10 @@ interfaces change. Search existing docs before adding a page. Link to the
 canonical explanation and remove superseded copies after checking references.
 When adding a capability, register its source paths in the catalog checker.
 Run `pnpm check:docs` and `pnpm test:docs-governance`. Review advisory duplicate
-and source-change findings against the implementation. Keep private planning
-and hosted business rules outside this repository.
+and source-change findings against the implementation. `NICE-CODE.md` links
+review context, and `pnpm check:docs` runs its configured guidance checks.
+Review advisory link findings against the existing documentation checks. Keep
+private planning and hosted business rules outside this repository.
 
 After any implementation, audit public docs for staleness. Derive MCP tool
 counts from the registries and generated metadata; historical counts are not
@@ -144,10 +167,8 @@ Checklist of files to audit:
 ### Version specifier propagation
 
 When `[workspace.package].version` bumps in `Cargo.toml`, path deps with exact version specs must follow:
-```
-crates/thingd-server/Cargo.toml: thingd = { path = "../thingd", version = "0.93" }
-packages/thingd-native/Cargo.toml: thingd = { path = "../../crates/thingd", version = "0.93" }
-```
+Read the current dependency versions from the manifests and synchronize them
+with `pnpm check:cargo-versions` after a workspace version bump.
 Search with `rg 'version = "0\.xx"' crates/ packages/` after every version bump.
 
 ### Rust patterns learned
@@ -158,7 +179,7 @@ Search with `rg 'version = "0\.xx"' crates/ packages/` after every version bump.
 | Auth middleware | Read token from `AppState` (set once at startup from config) | `std::env::var("THINGD_AUTH_TOKEN")` per request (TOCTOU race) |
 | Middleware using `State` | `middleware::from_fn_with_state(Arc::clone(&state), handler)` | `middleware::from_fn(handler)` — won't compile with State extractor |
 | Request timeout in axum 0.8 | `ServiceBuilder::new().layer(HandleErrorLayer::new(...)).layer(TimeoutLayer::new(...)).into_inner()` | Bare `TimeoutLayer` — error type is incompatible with axum's Router |
-| CI pre-push fix | `cargo fmt --all && git add -A && git commit --amend --no-edit && git push --force-with-lease` | Using `--no-verify` skips important checks |
+| CI formatting failure | Run `cargo fmt --all` and rerun the failed check | Bypassing checks with `--no-verify` |
 
 ### CLI testability
 
@@ -166,7 +187,10 @@ Search with `rg 'version = "0\.xx"' crates/ packages/` after every version bump.
 - TUI should call `db.listQueues()` instead of accessing `store.queues` via `as unknown as` casts
 - The `call_mcp_with()` test helper pattern in `mcp.rs` is reusable for new MCP tool tests
 
-## Docker No pnpm, no Node.js in the image — just a static Rust binary on `scratch`. The binary is compiled on the CI runner and copied into the build context before `docker buildx`.
+## Docker
+
+The image contains a static Rust binary on `scratch`. CI compiles the binary
+and copies it into the build context before `docker buildx`.
 
 ## Publishing
 
