@@ -26,7 +26,7 @@ spec:
     spec:
       containers:
         - name: thingd
-          image: ghcr.io/sayanmohsin/thingd:latest
+          image: sayanmohsin/thingd:latest
           env:
             - name: THINGD_PATH
               value: /data/thingd.db
@@ -89,7 +89,7 @@ spec:
     spec:
       containers:
         - name: thingd
-          image: ghcr.io/sayanmohsin/thingd:latest
+          image: sayanmohsin/thingd:latest
           env:
             - name: THINGD_PATH
               value: /data/thingd.db

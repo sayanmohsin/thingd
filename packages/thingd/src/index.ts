@@ -1,11 +1,13 @@
 // MCP server (tool handlers + factory)
 
+export * from "./change-subscription.js";
 export { MCP_TOOL_COUNT } from "./constants.js";
 export {
   type EventListenerOptions,
   type EventListenerSource,
   listenEvents,
 } from "./event-listener.js";
+export { type EventSubscriptionOptions, subscribeHttpEvents } from "./event-subscription.js";
 export {
   createHandoff,
   exportHandoff,

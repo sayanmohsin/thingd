@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "checks": [
+    { "id": "agents", "type": "required-file", "path": "AGENTS.md", "level": "error" },
+    {
+      "id": "architecture",
+      "type": "required-file",
+      "path": "docs/architecture.md",
+      "level": "error"
+    },
+    {
+      "id": "capabilities",
+      "type": "required-file",
+      "path": "docs/capabilities.md",
+      "level": "error"
+    },
+    {
+      "id": "api-contracts",
+      "type": "required-file",
+      "path": "docs/api-spec/index.md",
+      "level": "error"
+    },
+    {
+      "id": "integration-guide",
+      "type": "required-file",
+      "path": "docs/agent-implementation-guide.md",
+      "level": "error"
+    },
+    { "id": "security", "type": "required-file", "path": "docs/security.md", "level": "error" },
+    { "id": "security-policy", "type": "required-file", "path": "SECURITY.md", "level": "error" },
+    { "id": "contributing", "type": "required-file", "path": "CONTRIBUTING.md", "level": "error" },
+    { "id": "dashboard-design", "type": "required-file", "path": "DESIGN.md", "level": "error" },
+    { "id": "testing", "type": "required-file", "path": "docs/testing.md", "level": "error" },
+    { "id": "release", "type": "required-file", "path": "docs/release.md", "level": "error" },
+    { "id": "review-context", "type": "required-file", "path": "NICE-CODE.md", "level": "error" },
+    {
+      "id": "docs-check",
+      "type": "required-script",
+      "path": "package.json",
+      "script": "check:docs",
+      "level": "error"
+    },
+    { "id": "docs-links", "type": "markdown-links", "prefix": "docs", "level": "review" }
+  ]
+}

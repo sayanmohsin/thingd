@@ -1,3 +1,4 @@
+import { type ChangeSubscriptionOptions, subscribeLocalChanges } from "./change-subscription.js";
 import { HttpThingStore } from "./client/http-thing-store.js";
 import { Scheduler } from "./scheduler.js";
 import { InMemoryThingStore } from "./stores/in-memory-thing-store.js";
@@ -139,6 +140,33 @@ export class ThingD implements LocalThingDConnection {
   }
 
   readonly scheduler: SchedulerFacade;
+
+  readonly changes = {
+    configure: async (retention: number | null): Promise<void> => {
+      this.ensureWritable();
+      if (!this.store.configureChanges) {
+        throw new Error("Configure change capture on the underlying engine");
+      }
+      return this.store.configureChanges(retention);
+    },
+    subscribe: (options: ChangeSubscriptionOptions) => {
+      if (this.store.subscribeChanges) {
+        return this.store.subscribeChanges(options);
+      }
+      const { readChanges, changeSnapshot } = this.store;
+      if (!readChanges || !changeSnapshot) {
+        throw new Error("Change capture is unsupported by this driver");
+      }
+      return subscribeLocalChanges(
+        {
+          readChanges: readChanges.bind(this.store),
+          changeSnapshot: changeSnapshot.bind(this.store),
+          wakeups: this.store.changeWakeups,
+        },
+        options
+      );
+    },
+  };
 
   /** Return the native PostgreSQL shadow health and last committed cursor. */
   async shadowStatus(): Promise<ThingDShadowStatus | null> {

@@ -265,4 +265,5 @@ scans also run weekly:
 
 ## Vulnerability Reporting
 
-If you discover a security vulnerability in thingd, please report it by opening an issue at https://github.com/sayanmohsin/thingd/issues with the label `security`.
+See the [security reporting policy](https://github.com/sayanmohsin/thingd/blob/main/SECURITY.md) for private reporting and
+version support. Avoid posting vulnerability details in a public issue.

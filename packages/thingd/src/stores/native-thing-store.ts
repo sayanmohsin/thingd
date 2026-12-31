@@ -41,6 +41,9 @@ import type {
 } from "../types.js";
 
 type NativeThingStoreBinding = {
+  configureChanges?(retention?: number): void;
+  readChangesJson?(cursor: string | undefined, limit: number): string;
+  changeSnapshotJson?(collections: string): string;
   atomicWriteJson?(request: string): string;
   close(): void;
   shadowStatusJson?(): string | null;
@@ -285,13 +288,48 @@ const DEFAULT_LEASE_MS = 30_000;
 const NATIVE_PACKAGE_NAME = "@thingd/native";
 
 export class NativeThingStore implements ThingStore {
+  readonly changeWakeups = new ChangeWakeups();
+  async configureChanges(retention: number | null): Promise<void> {
+    if (!this.binding.configureChanges) {
+      throw new Error("Change capture requires a newer native driver");
+    }
+    this.binding.configureChanges(retention ?? undefined);
+  }
+
+  async readChanges(
+    cursor: import("../change-subscription.js").ChangeCursor | undefined,
+    limit: number
+  ): Promise<import("../change-subscription.js").ChangePage> {
+    if (!this.binding.readChangesJson) {
+      throw new Error("Change capture requires a newer native driver");
+    }
+    return parseJson(
+      this.binding.readChangesJson(cursor ? JSON.stringify(cursor) : undefined, limit)
+    );
+  }
+
+  async changeSnapshot(
+    collection: string
+  ): Promise<
+    [
+      import("../change-subscription.js").ChangeCursor,
+      import("../change-subscription.js").ChangeObject[],
+    ]
+  > {
+    if (!this.binding.changeSnapshotJson) {
+      throw new Error("Change capture requires a newer native driver");
+    }
+    return parseJson(this.binding.changeSnapshotJson(JSON.stringify([collection])));
+  }
   async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
     if (!this.binding.atomicWriteJson) {
       throw new Error("Atomic writes require a newer native driver");
     }
-    return decodeAtomicWriteResult(
+    const result = decodeAtomicWriteResult(
       parseJson(this.binding.atomicWriteJson(JSON.stringify(request)))
     );
+    this.changeWakeups.notify();
+    return result;
   }
   static async restoreShadow(
     options: ThingDShadowRestoreOptions
@@ -378,6 +416,7 @@ export class NativeThingStore implements ThingStore {
 
   async close(): Promise<void> {
     this.binding.close();
+    this.changeWakeups.notify();
   }
 
   async shadowStatus(): Promise<ThingDShadowStatus | null> {
@@ -415,6 +454,7 @@ export class NativeThingStore implements ThingStore {
       )
     );
 
+    this.changeWakeups.notify();
     return objectFromNative(record);
   }
 
@@ -431,9 +471,11 @@ export class NativeThingStore implements ThingStore {
   }
 
   async delete(collection: string, id: string): Promise<ThingDeleteResult> {
-    return {
-      deleted: this.binding.deleteObject(collection, id),
-    };
+    const deleted = this.binding.deleteObject(collection, id);
+    if (deleted) {
+      this.changeWakeups.notify();
+    }
+    return { deleted };
   }
 
   async listObjects<T = StoredMemoryObject>(
@@ -461,6 +503,7 @@ export class NativeThingStore implements ThingStore {
       this.binding.appendEventJson(stream, JSON.stringify(event))
     );
 
+    this.changeWakeups.notify();
     return eventFromNative(record);
   }
 
@@ -644,17 +687,21 @@ export class NativeThingStore implements ThingStore {
   async putObjectsBatch(
     objects: Array<{ collection: string; id: string; body: string }>
   ): Promise<StoredMemoryObject[]> {
-    return parseJson<NativeObjectRecord[]>(
+    const result = parseJson<NativeObjectRecord[]>(
       this.binding.putObjectsBatchJson(JSON.stringify(objects))
     ).map(objectFromNative);
+    this.changeWakeups.notify();
+    return result;
   }
 
   async appendEventsBatch(
     events: Array<{ stream: string; eventType: string; body: string }>
   ): Promise<StoredMemoryEvent[]> {
-    return parseJson<NativeEventRecord[]>(
+    const result = parseJson<NativeEventRecord[]>(
       this.binding.appendEventsBatchJson(JSON.stringify(events))
     ).map(eventFromNative);
+    this.changeWakeups.notify();
+    return result;
   }
 
   async pushJobsBatch(
@@ -691,14 +738,20 @@ export class NativeThingStore implements ThingStore {
 
   async putBatch(collection: string, objects: MemoryObject[]): Promise<StoredMemoryObject[]> {
     const inputs = objects.map((obj) => ({ collection, id: obj.id, body: JSON.stringify(obj) }));
-    return parseJson<NativeObjectRecord[]>(
+    const result = parseJson<NativeObjectRecord[]>(
       this.binding.putObjectsBatchJson(JSON.stringify(inputs))
     ).map(objectFromNative);
+    this.changeWakeups.notify();
+    return result;
   }
 
   async deleteBatch(collection: string, ids: string[]): Promise<number> {
     const keys = ids.map((id) => [collection, id]);
-    return this.binding.deleteObjectsBatchJson(JSON.stringify(keys));
+    const count = this.binding.deleteObjectsBatchJson(JSON.stringify(keys));
+    if (count > 0) {
+      this.changeWakeups.notify();
+    }
+    return count;
   }
 
   async createLink(
@@ -1025,3 +1078,5 @@ function serializeFilter(filter: Record<string, unknown> | undefined): string | 
   }
   return JSON.stringify(cleaned);
 }
+
+import { ChangeWakeups } from "../change-subscription.js";

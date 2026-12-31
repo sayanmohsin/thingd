@@ -123,6 +123,20 @@ separate write-only upload URL, then
 `thingd handoff upload '<upload-url>' --file handoff.json`.
 An upload does not publish the draft. Review and share it separately.
 
+Cloud draft history is separate from published revisions. Use the draft revision
+returned by review when updating or restoring a draft.
+
+```bash
+thingd handoff history <id>
+thingd handoff update <id> --expected-revision <n> --file brief.md
+thingd handoff restore <id> --expected-revision <n> --revision <previous>
+```
+
+Restoring creates a new draft revision. Existing share links keep their
+reviewed content. A stale revision requires reading the draft again. Cloud
+history returns `entries` and a `nextBefore` cursor. Use `--before <cursor>`
+and optionally `--limit <n>` to fetch the next page.
+
 After login, handoff commands default to Cloud. Use `--local` or `--path`
 to select local storage. Transfer creates a new ID in the destination and
 preserves existing provenance or records the source ID and timestamp.
@@ -136,7 +150,8 @@ The hosted MCP endpoint is printed by `thingd handoff endpoint`. Configure an
 HTTP MCP client with an Authorization bearer credential. Owners can issue a
 scoped credential using `thingd handoff credentials issue --scopes read,write`.
 Store the returned token securely. Read scope allows listing and retrieval,
-and write scope allows creating drafts. Review and sharing require owner
+and write scope allows creating and updating drafts. Restoring requires both
+scopes. Review and sharing require owner
 authorization. Revoke credentials with `thingd handoff credentials revoke <id>`.
 
 For noninteractive agents, set `THINGD_CLOUD_URL` to the API origin,

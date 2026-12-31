@@ -1,259 +1,208 @@
 # Architecture
 
-thingd is a **polymorphic data engine** — one engine with runtime-specific adapters and storage backends. Node.js and Rust expose overlapping SDK, REST, and MCP surfaces; browser WASM uses the portable in-memory engine and does not provide the server's REST or MCP endpoints.
+Thingd is an embedded data engine with several access paths: applications can use
+the Rust engine or Node.js SDK in-process, or connect to a standalone sidecar
+through REST or MCP. The browser/edge HTTP client connects to a server; the
+portable SDK memory implementation runs locally without durable storage.
+Capabilities vary by runtime, driver, backend, and enabled features. The
+[capability catalog](./capabilities.md) and [API specifications](./api-spec/index.md)
+define the public contract.
 
-## Core principle: everything behind the trait
+The opt-in change journal records object changes and event appends with the
+underlying commit. Subscribers use scoped cursors and bounded replay through
+the sidecar or embedded SDK. See the [subscription guide](./guides/change-subscriptions.md)
+for snapshot, retention, and runtime boundaries.
 
-All storage operations go through the `ThingStore` trait — six sub-traits that define the complete data surface:
+## Project ownership and scope
 
-```
-ObjectStore       put/get/list/delete objects in collections
-QueueStore        push/claim/ack/nack durable jobs
-EventLog          append/read events per stream
-Searcher          full-text search with metadata filters
-LinkStore         create/query directed graph edges
-AggregateStore    aggregate, group-by, time bucketing
-```
+Thingd is an Apache-2.0 open-source project built by
+[Sayan Mohsin](https://sayanmohsin.com). This repository contains the public
+engine, its interfaces and clients, the sidecar, deployment examples, and
+documentation. The managed Thingd Cloud product is maintained separately and
+builds on the public engine and interfaces.
 
-These six traits are unified under the `ThingStore` supertrait. The engine never imports concrete backend types outside of the factory:
+The following are Thingd project components, developed in this repository:
 
-```rust
-pub type SharedEngine = Arc<Mutex<Box<dyn ThingStore + Send>>>;
+| Component | Project implementation |
+| --- | --- |
+| Thingd engine | Rust semantic layer for objects, events, queues, links, schemas, search, vectors, and replication. |
+| ThingDB | Rust embedded ordered key/value engine, with RAM and experimental durable modes; Node, C, and Go bindings are included. |
+| Access and tooling | Node SDK, native binding, HTTP client, Rust sidecar, REST and MCP adapters, CLI, dashboard, and schema tooling. |
+| Public operations | Self-hosting examples, release automation, API specifications, and user documentation. |
 
-pub fn create_engine(db_path: &str) -> Result<Box<dyn ThingStore + Send>> {
-    if db_path == ":memory:" || db_path.is_empty() {
-        return Ok(Box::new(
-            PersistentEngine::open_in_memory_with_backend(PersistentBackend::ThingDb)?,
-        ));
-    }
-    Ok(Box::new(PersistentEngine::open_with_options(db_path, options)?))
-}
-```
+These components use third-party libraries and services. In particular,
+RocksDB and Tantivy are external storage and search dependencies; Axum, Tokio,
+and napi-rs provide server and native-binding infrastructure. They are not
+Thingd-authored databases or frameworks. See the package manifests and
+[repository history](https://github.com/sayanmohsin/thingd/commits/main/) for
+dependencies and contributions.
 
-## Storage backends
+## System overview
 
-thingd exposes a backend-neutral persistent boundary. Memory/WASM storage and
-durable local storage are separate modes; durable local storage currently has
-RocksDB as the default implementation and ThingDB as an experimental opt-in.
-Adding another durable backend means implementing the same storage boundary:
-
-```
-Native/server:    ThingDB RAM (default disposable mode) + PersistentEngine (durable local storage)
-Reference/WASM:   MemoryEngine (portable reference, browser/edge, no file I/O)
-```
-
-| Backend | Type | Persist | WASM | Use case |
-|---------|------|---------|------|----------|
-| **ThingDB RAM** | ordered in-process keyspaces | No | No | Default native/server memory mode |
-| **MemoryEngine** | `BTreeMap` + `Vec` | No | Yes | Reference, cache, WASM, testing |
-| **PersistentEngine + RocksDB** | durable local storage | Yes | No | Default production and single-node deployments |
-| **PersistentEngine + ThingDB** | experimental Rust-native local storage | Yes | No | Opt-in testing and development |
-
-### persistent storage layout
-
-The persistent engine uses embedded storage behind the backend-neutral
-`ThingStore` contract. RocksDB is compiled into the server or native addon and
-remains the default; it is not a separate runtime service. ThingDB can be
-selected with `THINGD_STORAGE_BACKEND=thingdb`, but it has a separate format and
-must be created fresh or populated through logical repack. It does not open
-RocksDB files directly. Legacy native directories are not opened by the current
-runtime and require recovery through an archived release or a logical export.
-
-The persistent engine stores objects, events, queues, links, search data, and vectors
-under one configured storage directory. The layout is an implementation detail and
-may change between engine versions:
-
-The directory also contains `.thingd-storage.json`, a Thingd-owned compatibility
-manifest. The underlying storage engine's internal `version` file is not a
-Thingd API contract. Operators should use `thingd-server --check <path>` before
-restoring or moving a directory between embedded and standalone deployments.
-
-| Area | Key format | Value | Operations |
-|----------|-----------|-------|------------|
-| `objects` | `{collection}\0{id}` | serialized `MemoryObject` | prefix scan by collection, point get/put/delete |
-| `events` | `{stream}\0{seq:8BE}` | serialized `MemoryEvent` | prefix scan by stream, sequence counter |
-| `queue_jobs` | `{queue}\0{id}` | serialized `QueueJob` | prefix scan by queue, point update for claim/ack/nack |
-| `links_by_id` | `{link_id}` | serialized `Link` | point get/put/delete |
-| `links_from` | `{from_ref}\0{type}\0{link_id}` | `()` | prefix scan for outgoing neighbors |
-| `links_to` | `{to_ref}\0{type}\0{link_id}` | `()` | prefix scan for incoming neighbors |
-
-Callers should use the public store traits and backup/restore commands rather than
-depending on internal files or directory entries.
-
-The `ThingStore` trait ensures the storage backend is invisible above the engine layer. If a different persistence implementation emerges, it can implement the six traits without changing callers.
-
-## Full-text search: Tantivy
-
-thingd uses **Tantivy** (pure Rust, BM25 ranking) for full-text search.
-
-```
-Search index directory:  {data_dir}/search/
-On write:               commit primary storage, then enqueue a coalesced mutation
-On delete:              enqueue the delete after primary storage commits
-On startup:             verify index consistency, rebuild if stale
+```text
+Rust application ────────────────────────────────┐
+Node application ── @thingd/sdk ── native addon ─┤
+                       │                         │
+                       ├── TypeScript memory     │
+                       └── HTTP driver ──┐       │
+Browser / edge ── @thingd/client ── HTTP ┤       │
+CLI / agent ── MCP or HTTP ─────────────┤       │
+                                        ▼       │
+                           thingd-server REST + MCP
+                                        │       │
+                                        ▼       ▼
+                            Rust ThingStore interface
+                                        │
+                       ┌────────────────┴────────────────┐
+                       ▼                                 ▼
+               MemoryEngine                PersistentEngine semantic layer
+                (reference)                     │                    │
+                                         ThingDB RAM         durable storage
+                                                             RocksDB or ThingDB
 ```
 
-Tantivy is derived, eventually consistent state. A bounded background worker
-commits queued mutations in batches; it never delays or rejects a durable
-primary write. While mutations are pending, failed, or overflowing the queue,
-search falls back to a bounded primary-store scan and diagnostics report stale
-search state. `persistent-no-rebuild` is read-only for Tantivy and always uses
-fallback search so writes never touch the index.
+The diagram shows principal paths, not a promise of identical features on every
+path. The CLI can also open a local SDK store and serve MCP over stdio; it does
+not require a sidecar for that path. The SDK exposes an MCP server backed by
+its configured store. The sidecar implements MCP independently of REST; both
+operate on the engine rather than requiring one protocol to call the other.
 
-Tantivy is used by either durable backend for full-text search and is
-feature-gated with `search`. The index is derived state: if an older SDK created an incompatible
-schema (including one without `doc_key`), thingd discards only the Tantivy
-directory and rebuilds it from the durable object and event records. Primary data
-is not migrated or discarded.
+## Engine and storage
 
-## Vector search: persisted cosine similarity
+The Rust `ThingStore` interface composes eight traits: `ObjectStore`,
+`EventLog`, `QueueStore`, `Searcher`, `LinkStore`, `AggregateStore`,
+`VectorStore`, and `SchemaStore`. It also defines operations such as atomic
+writes and replication-related behavior. Backend support and default methods
+may differ, so implementing the traits alone does not imply complete feature
+parity. See [the data model](./api-spec/data-model.md) and
+[atomic writes](./guides/atomic-writes.md) for behavioral guarantees.
 
-thingd stores optional object vectors in persistent storage and ranks matches by cosine similarity. The current implementation scans the collection exactly; HNSW/ANN is a future scale milestone.
+`PersistentEngine` provides Thingd's semantic operations over embedded storage
+adapters. Native and server `:memory:` mode uses ThingDB RAM; durable storage
+uses RocksDB by default, with durable ThingDB available as an experimental
+opt-in. `MemoryEngine` is the portable Rust reference implementation. The SDK
+also has a separate TypeScript memory store. These in-memory modes are lost when
+the process exits. The standalone `thingdb` crate is a lower-level ordered
+key/value engine, not the Thingd semantic API. Storage formats are distinct;
+see [Storage backends](./storage-backends.md) for selection, compatibility,
+and repack guidance.
 
-```
-Storage:    vectors persisted alongside objects
-Features:   metadata filtering and exact cosine ranking
-Use case:   agent semantic memory, similarity search over embeddings
-WASM:       in-memory vector search remains the browser-compatible path
-```
+For an unspecified SDK driver, a local path uses the native addon when it is
+available. If it is unavailable, the SDK warns and falls back to a temporary
+TypeScript memory store; explicitly selecting `native` instead fails when the
+addon is unavailable. An HTTP URL selects the HTTP-backed `cloud` driver.
+Applications that require persistence should explicitly select and verify the
+native driver rather than assume a local path is durable.
 
-New MCP tools when vectors are enabled:
+Persistent full-text search uses a derived Tantivy index when the search feature
+is enabled. For unencrypted durable storage, primary writes commit independently
+of background index updates; when the index is stale, the engine can fall back
+to a bounded primary-store scan. Encrypted storage keeps its search index in
+memory rather than persisting a Tantivy directory. Vector search stores supplied
+embeddings and currently uses exact cosine similarity. See the
+[search contract](./api-spec/search.md) for semantics and limitations.
 
-- `thing_vector_search` — kNN search by embedding vector with optional metadata filter
+## Runtime and request paths
 
-Vector search is additive — it doesn't replace keyword FTS. Search queries can combine both signals.
+| Surface | Main implementation | Boundary |
+| --- | --- | --- |
+| Rust embedded | `crates/thingd` | Engine and storage execute in the application process. |
+| Node SDK | `packages/thingd` | `ThingD` selects a native, memory, or HTTP-backed driver. |
+| Native binding | `packages/thingd-native` | N-API bridge between the Node SDK and Rust engine. |
+| Sidecar | `crates/thingd-server` | Standalone Rust server exposes REST and MCP, with an engine pool and runtime configuration. |
+| Browser/edge client | `packages/thingd-client` | HTTP client for a reachable Thingd server; it does not embed the server. |
+| CLI | `packages/thingd-cli` | Operator commands, dashboard, and MCP integration use the relevant SDK or server interfaces. |
 
-## WASM/browser target
+The Node SDK and Rust sidecar expose MCP tools across objects, handoffs,
+events, queues, search, graph links, aggregation, schema, NLQ, vectors, and
+indexing. Scheduling tools are SDK-only. The sidecar's handoff tools use its
+`ThingStore` interface. Native persistence options, including encryption, are
+resolved before the store opens.
 
-The Rust core compiles to `wasm32-unknown-unknown` with the **MemoryEngine** backend. No file I/O is available in WASM — all data lives in memory for the session duration. This target does not include the Node SDK bindings or the sidecar's REST and MCP servers; browser and edge integrations use the separately published HTTP client when connecting to a server.
+The two MCP implementations have overlapping but distinct registries. Consult
+[MCP tools](./api-spec/mcp-tools.md) and [MCP server](./mcp-server.md) for
+supported operations and transports, and the [REST API](./api-spec/rest-api.md)
+for HTTP endpoints. The [storage guide](./storage-backends.md) describes the
+portable SDK memory path and runtime-specific backend choices.
 
-```
-Target:       wasm32-unknown-unknown
-Backend:      MemoryEngine (HashMap + Vec)
-Transport:    MCP over stdio, or embedded as a JS module
-Use cases:    Browser agent clients, state cache, edge workers
-```
+Persistent native storage can optionally use encryption. Sidecar authentication
+and access controls are separate from storage encryption; logical exports have
+different protection from encrypted physical backups. See the
+[data model](./api-spec/data-model.md#persistence-and-encryption) and
+[MCP security guidance](./mcp-server.md) for the relevant boundaries.
 
-Future: an IndexedDB persist adapter for browser WASM, enabling cross-session durability in the browser.
+## Deployment and replication boundaries
 
-## Cloud hosting
+A local application can embed the engine or run a sidecar; a container runs the
+sidecar with storage mounted separately for persistence. The sidecar also
+supports leader/follower cluster mode: a leader handles writes, while followers
+forward MCP writes and pull replication events for eventually consistent local
+reads. This is not a Raft consensus guarantee. See
+[Docker runtime](./docker-runtime.md#bridge-mode) for configuration and limits.
 
-[thingd Cloud](https://thingd.cloud) is the managed hosted version of thingd. Same engine, same API — zero infrastructure to manage. Create projects, issue API keys, and connect agents to hosted thingd instances through an HTTPS MCP endpoint with audit logging, scoped access control, and tenant isolation.
+Provider-neutral Thingd-to-Thingd replication is a separate protocol with
+explicit source and replica roles, cursors, snapshot recovery, and conflict
+handling. See the [replication contract](./api-spec/replication.md). Managed
+[thingd Cloud](https://thingd.cloud) builds hosted services around public
+Thingd interfaces; hosted authentication, tenancy, billing, and operations are
+owned outside this repository.
 
-### Replication boundary
+Separately, optional [PostgreSQL Shadow Mode](./shadow-mode.md) asynchronously
+copies committed changes from a durable local store to a recovery shadow.
+The local store remains authoritative; restoring is operator-initiated and an
+unsynchronized tail may be missing. It is separate from both replication modes
+above and does not replace independent backups.
 
-Thingd-to-Thingd replication is provider-neutral: one instance is explicitly
-configured as the authoritative source and another as the replica. The source
-and target may both be local, self-hosted, or hosted. The protocol carries
-objects, deletes, application events, source metadata, cursors, and idempotency
-keys; stale cursors recover through snapshots. Replicas reject direct writes,
-and divergent target state is quarantined rather than overwritten.
+## Public deployment and services
 
-`thingd.cloud` is the protected/default hosted provider. Cloud-specific tenant,
-instance-selection, policy, and audit checks belong to thingd-cloud; the open
-source engine only implements the provider-neutral replication contract.
+The following describes the public repository's configured release and
+deployment paths. Workflow definitions show intended automation, not proof
+that a particular release or deployment is currently healthy.
 
-## MCP server
+| Service or runtime | Role | Configuration or reference |
+| --- | --- | --- |
+| GitHub and GitHub Actions | Source hosting, CI, security checks, release automation, and documentation builds. | [CI](https://github.com/sayanmohsin/thingd/blob/main/.github/workflows/ci.yml), [release workflow](https://github.com/sayanmohsin/thingd/blob/main/.github/workflows/release.yml). |
+| GitHub Pages | Publishes the VitePress documentation after relevant changes reach `main`; the configured public documentation URL is [engine.thingd.cloud](https://engine.thingd.cloud). | [Docs workflow](https://github.com/sayanmohsin/thingd/blob/main/.github/workflows/deploy-docs.yml). |
+| npm and crates.io | Distribute the Node packages and Rust crates, including the SDK and ThingDB. | [Release process](./release.md). |
+| Docker Hub | Distributes the Thingd sidecar container image. | [Docker Hub guide](./docker-hub.md). |
+| Thingd Cloud | Provides a separate managed hosting product using public Thingd interfaces. | [Thingd Cloud](https://thingd.cloud). |
 
-The Node SDK MCP server ships **57 tools** across objects, handoffs, events, queues, search, graph links, aggregation, schema, NLQ, vectors, indexing, and scheduling. The Rust sidecar ships 47 tools, including handoff tools backed by the same `ThingStore` trait. Native persistence options, including encryption, are resolved before either MCP runtime starts.
+For self-hosting, the repository provides Docker Compose and Kubernetes
+examples. Compose starts a leader and follower with separate persistent volumes
+and loopback-bound host ports. Kubernetes examples show an application sidecar
+and a leader/follower topology. A Caddy reverse-proxy example terminates HTTPS
+in front of the sidecar; Caddy is optional and the sidecar still requires
+appropriate authentication. These are deployment templates, not an inventory of
+running instances. See [deployment examples](https://github.com/sayanmohsin/thingd/tree/main/deploy),
+[Docker runtime](./docker-runtime.md), and [security](./security.md).
 
-```
-Object CRUD:    thing_get, thing_put, thing_delete, thing_objects_list
-Batch ops:      thing_objects_put_batch, thing_objects_delete_batch, thing_objects_get_batch
-Search:         thing_search
-Events:         thing_events_append, thing_events_list, thing_events_page
-Queues:         thing_queue_push, thing_queue_claim, thing_queue_claim_batch, thing_queue_ack, thing_queue_ack_batch, thing_queue_nack
-                thing_queue_list, thing_queue_dead
-Graph links:    thing_link_create, thing_link_get, thing_link_delete
-                thing_link_neighbors, thing_link_count
-Discovery:      thing_list_collections, thing_list_streams, thing_list_queues
-Counts:         thing_count_objects, thing_count_objects_in_collection
-                thing_count_events, thing_count_active_jobs, thing_count_dead_jobs
-Indexes:        thing_create_index, thing_list_indexes
-Analytics:      thing_aggregate, thing_timeseries
-Schema + NLQ:   thing_schema, thing_nlq
-Vector:         thing_vector_upsert, thing_vector_search (when vectors enabled)
-```
+The Kubernetes examples use the `sayanmohsin/thingd` Docker Hub image. The
+Caddy example forwards the sidecar's `/mcp` and `/healthz` routes. Configure
+the domain and upstream for the deployment, and pin an image version when
+reproducible rollouts are needed.
 
-MCP transport: stdio (local agents) and Streamable HTTP (remote agents).
+PostgreSQL is optional for Shadow Mode; it is not required for the embedded
+engine or the default durable backend. Applications can also connect to a
+remote sidecar over HTTP rather than embedding a local engine.
 
-See [mcp-server.md](./mcp-server.md) for the full reference.
+## Source map
 
-## Deployment modes
+| Path | Responsibility |
+| --- | --- |
+| `crates/thingd` | Semantic engine, store traits, storage adapters, search, and replication. |
+| `crates/thingdb` | Standalone ordered key/value storage engine. |
+| `crates/thingd-schema` | Schema parsing and validation. |
+| `crates/thingd-server` | Sidecar configuration, REST, MCP, engine pool, and cluster mode. |
+| `packages/thingd` | Node SDK, drivers, and SDK MCP implementation. |
+| `packages/thingd-native` | Native Thingd N-API binding. |
+| `packages/thingd-client` | Portable HTTP client. |
+| `packages/thingd-cli` | CLI and dashboard. |
+| `packages/thingdb-node`, `bindings/thingdb-ffi`, `bindings/go` | ThingDB Node and C bindings, and Go integration. |
+| `docs/api-spec` | Public contracts for the exposed behavior. |
 
-```
-┌───────────────────────────────────────────────────────────────┐
-│                     thingd binary                              │
-│  ┌─────────────┐  ┌──────────────┐  ┌──────────────┐          │
-│  │ CLI + TUI   │  │ MCP (stdio)  │  │ Server/REST  │          │
-│  │ (operator)  │  │ (AI agents)  │  │ (HTTP/gRPC)  │          │
-│  └──────┬──────┘  └──────┬───────┘  └──────┬───────┘          │
-│         │               │                  │                   │
-│  ┌──────┴───────────────┴──────────────────┴────────────────┐ │
-│  │                ThingStore trait (6 sub-traits)             │ │
-│  └──────┬───────────────────────────────┬────────────────────┘ │
-│         │ InMemory                     │ persistent                 │
-│         │ (cache, WASM)                │ (production, persist) │
-│         │ in-memory speed              │ durable local storage  │
-│         │ + Tantivy (FTS)              │ + Tantivy (FTS)       │
-│         │ + in-memory vectors          │ + persistent vectors       │
-│         └──────────────────────────────┘───────────────────────┘
-```
-
-| Mode | How | Backend |
-|------|-----|---------|
-| **Rust embedded** | `use thingd::{PersistentEngine, ObjectStore}` | RocksDB by default, ThingDB experimental opt-in, or InMemory |
-| **Node.js embedded** | `await ThingD.open({path:"./thingd-data",driver:"native"})` | RocksDB durable storage by default |
-| **MCP sidecar** | `thingd mcp` | PersistentEngine with optional storage codec |
-| **REST sidecar** | `thingd-server` (axum) | PersistentEngine |
-| **Docker** | `docker run thingd/thingd-server` | PersistentEngine on a persistent volume |
-| **Browser/edge** | `@thingd/client` + SDK memory store | InMemory |
-| **WASM agent** | compiled to `wasm32-unknown-unknown` | InMemory |
-| **Cluster** | leader/follower via Raft (`open-raft`) | persistent + Raft log |
-| **thingd.cloud** | managed hosted | persistent per workspace |
-
-## Multi-pod / clustering
-
-Clustering uses **Raft consensus** via `open-raft`:
-
-```
-Leader:     accepts writes, replicates log to followers
-Followers:  serve read queries, forward writes to leader
-```
-
-Queue operations (`claim_job`, `ack_job`) require linearizability — they go through the leader. Read operations (`get_object`, `search`) dispatch to any follower.
-
-The cluster log is stored alongside the persistent data. The state machine is the
-`ThingStore` trait — clustering wraps it, not replaces it.
-
-## Package layout
-
-```
-crates/
-  thingd/              Rust engine — traits, InMemory, persistent, Tantivy, vectors
-  thingd-server/       Rust sidecar — axum REST + MCP + cluster
-
-packages/
-  thingd/              Node.js SDK (@thingd/sdk) — three driver backends
-  thingd-client/       Zero-dep HTTP REST client (@thingd/client)
-  thingd-native/       Private napi-rs native binding
-  thingd-cli/          CLI, TUI dashboard, MCP servers
-```
-
-## Swappable backend guarantee
-
-To add a new storage backend:
-
-1. Implement the six traits (`ObjectStore`, `QueueStore`, `EventLog`, `Searcher`, `LinkStore`, `AggregateStore`)
-2. Add one match arm in `create_engine()`
-3. No other code changes
-
-The **only** files that know about concrete backend types:
-
-- `crates/thingd/src/lib.rs` — re-exports the backend
-- `crates/thingd-server/src/engine.rs` — `create_engine()` factory
-
-Everything else uses `Box<dyn ThingStore + Send>` and never sees the concrete type.
-
-See [Storage backends](./storage-backends.md) for runtime selection, format
-compatibility, and logical repack procedures.
+Keep this overview aligned with implementation changes. Detailed guarantees and
+operational procedures belong in their linked specifications and guides.
+Contributor and agent workflows start in `AGENTS.md`. Public release
+verification follows [the release process](./release.md). Dashboard design
+guidance is in [`DESIGN.md`](https://github.com/sayanmohsin/thingd/blob/main/DESIGN.md), and verification options are in
+[Testing](./testing.md).

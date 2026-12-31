@@ -1,3 +1,5 @@
+import { type ChangeSubscriptionOptions, subscribeHttpChanges } from "./change-subscription.js";
+import { type EventSubscriptionOptions, subscribeHttpEvents } from "./event-subscription.js";
 import type {
   AggregateOptions,
   AggregateResult,
@@ -315,12 +317,28 @@ export class ThingdClient {
     return this.request("GET", `/events/page?${params}`);
   }
 
+  readonly changes = {
+    subscribe: (options: ChangeSubscriptionOptions) =>
+      subscribeHttpChanges(
+        this.base,
+        options,
+        this.token ? { authorization: `Bearer ${this.token}` } : {}
+      ),
+  };
+
   readonly events = {
     append: (stream: string, event: MemoryEvent) => this.appendEvent(stream, event),
     list: <T = StoredMemoryEvent>(stream?: string, options?: ListEventsOptions) =>
       this.listEvents<T>(stream, options),
     listPage: <T = StoredMemoryEvent>(stream: string, options?: ListEventsPageOptions) =>
       this.listEventsPage<T>(stream, options),
+    subscribe: (stream: string, options?: EventSubscriptionOptions) =>
+      subscribeHttpEvents(
+        this.base,
+        stream,
+        options,
+        this.token ? { authorization: `Bearer ${this.token}` } : {}
+      ),
   };
 
   // ── Queues ───────────────────────────────────────────

@@ -1,5 +1,7 @@
 //! In-memory storage adapter used for API design and tests.
 
+use crate::change_cursor::ChangeState;
+use crate::{ChangeGroup, ChangePage, StoreChange};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::model::{
@@ -32,6 +34,9 @@ use crate::{
 /// ```
 #[derive(Clone, Default)]
 pub struct MemoryEngine {
+    change_notifier: crate::ChangeNotifier,
+    change_state: Option<ChangeState>,
+    change_groups: VecDeque<ChangeGroup>,
     objects: BTreeMap<ObjectKey, MemoryObject>,
     events: Vec<MemoryEvent>,
     queues: BTreeMap<String, VecDeque<QueueJob>>,
@@ -50,9 +55,85 @@ impl MemoryEngine {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn record_changes(&mut self, changes: Vec<StoreChange>) -> ThingdResult<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        if let Some(state) = self.change_state.as_mut() {
+            let next = state.advance()?;
+            self.change_groups.push_back(ChangeGroup {
+                cursor: next.cursor(),
+                changes,
+            });
+            while self
+                .change_groups
+                .front()
+                .is_some_and(|group| group.cursor.position <= next.floor)
+            {
+                self.change_groups.pop_front();
+            }
+            *state = next;
+            self.change_notifier.notify();
+        }
+        Ok(())
+    }
 }
 
 impl crate::ThingStore for MemoryEngine {
+    fn change_notifier(&self) -> Option<crate::ChangeNotifier> {
+        Some(self.change_notifier.clone())
+    }
+
+    fn configure_changes(&mut self, retention: Option<u64>) -> ThingdResult<()> {
+        if let Some(retention) = retention {
+            let fresh = ChangeState::new(retention)?;
+            if let Some(state) = self.change_state.as_mut() {
+                state.retention = retention;
+                state.floor = state.floor.max(state.head.saturating_sub(retention));
+                while self
+                    .change_groups
+                    .front()
+                    .is_some_and(|group| group.cursor.position <= state.floor)
+                {
+                    self.change_groups.pop_front();
+                }
+            } else {
+                self.change_state = Some(fresh);
+            }
+        } else {
+            self.change_state = None;
+            self.change_groups.clear();
+        }
+        self.change_notifier.notify();
+        Ok(())
+    }
+
+    fn read_changes(
+        &self,
+        cursor: Option<&crate::ChangeCursor>,
+        limit: usize,
+    ) -> ThingdResult<ChangePage> {
+        let state = self
+            .change_state
+            .as_ref()
+            .ok_or_else(|| ThingdError::Conflict("change capture is disabled".into()))?;
+        if let Some(cursor) = cursor {
+            state.validate(cursor)?;
+        }
+        let after = cursor.map_or(state.floor, |cursor| cursor.position);
+        Ok(ChangePage {
+            groups: self
+                .change_groups
+                .iter()
+                .filter(|group| group.cursor.position > after)
+                .take(limit)
+                .cloned()
+                .collect(),
+            head: state.cursor(),
+        })
+    }
+
     fn atomic_write(
         &mut self,
         writes: Vec<crate::ConditionalObjectWrite>,
@@ -74,6 +155,7 @@ impl crate::ThingStore for MemoryEngine {
         }
         // Stage on a private copy so validation failures cannot expose partial writes.
         let mut staged = self.clone();
+        let change_state = staged.change_state.take();
         let mut deleted = Vec::with_capacity(deletions.len());
         for delete in deletions {
             let current = staged.get_object(&delete.key.collection, &delete.key.id)?;
@@ -96,11 +178,40 @@ impl crate::ThingStore for MemoryEngine {
             })
             .collect::<ThingdResult<Vec<_>>>()?;
         let events = staged.append_events_batch(events)?;
+        let mut changes: Vec<_> = deleted
+            .iter()
+            .filter(|_| change_state.is_some())
+            .cloned()
+            .map(|key| StoreChange::ObjectDelete { key })
+            .collect();
+        changes.extend(
+            objects
+                .iter()
+                .filter(|_| change_state.is_some())
+                .cloned()
+                .map(|object| StoreChange::ObjectUpsert { object }),
+        );
+        changes.extend(
+            events
+                .iter()
+                .filter(|_| change_state.is_some())
+                .cloned()
+                .map(|event| StoreChange::EventAppend { event }),
+        );
         if let Some(config) = replication {
-            let changes =
+            let replication_events =
                 crate::store::atomic_replication_events(config, &objects, &deleted, &events)?;
-            staged.append_events_batch(changes)?;
+            let replicated = staged.append_events_batch(replication_events)?;
+            // Replication events are part of the same committed transaction.
+            changes.extend(
+                replicated
+                    .into_iter()
+                    .filter(|_| change_state.is_some())
+                    .map(|event| StoreChange::EventAppend { event }),
+            );
         }
+        staged.change_state = change_state;
+        staged.record_changes(changes)?;
         *self = staged;
         Ok(crate::AtomicWriteResult {
             objects,
@@ -152,7 +263,11 @@ impl ObjectStore for MemoryEngine {
         } else {
             self.vectors.remove(&vec_key);
         }
-
+        if self.change_state.is_some() {
+            self.record_changes(vec![StoreChange::ObjectUpsert {
+                object: object.clone(),
+            }])?;
+        }
         Ok(object)
     }
 
@@ -195,7 +310,10 @@ impl ObjectStore for MemoryEngine {
             }
         }
         let key = object.key.clone();
-        let stored = self.put_object(object.clone())?;
+        let state = self.change_state.take();
+        let stored = self.put_object(object.clone());
+        self.change_state = state;
+        let stored = stored?;
         let mut replicated = stored;
         if object.version > 0 {
             replicated.version = object.version;
@@ -207,6 +325,11 @@ impl ObjectStore for MemoryEngine {
             replicated.updated_at = object.updated_at;
         }
         self.objects.insert(key, replicated.clone());
+        if self.change_state.is_some() {
+            self.record_changes(vec![StoreChange::ObjectUpsert {
+                object: replicated.clone(),
+            }])?;
+        }
         Ok(replicated)
     }
 
@@ -335,10 +458,13 @@ impl ObjectStore for MemoryEngine {
     fn delete_object(&mut self, collection: &str, id: &str) -> ThingdResult<bool> {
         self.vectors
             .remove(&(collection.to_string(), id.to_string()));
-        Ok(self
-            .objects
-            .remove(&ObjectKey::new(collection, id))
-            .is_some())
+        let removed = self.objects.remove(&ObjectKey::new(collection, id));
+        if let Some(object) = removed.as_ref() {
+            self.record_changes(vec![StoreChange::ObjectDelete {
+                key: object.key.clone(),
+            }])?;
+        }
+        Ok(removed.is_some())
     }
 
     fn count_objects(&self) -> ThingdResult<u64> {
@@ -542,6 +668,11 @@ impl EventLog for MemoryEngine {
         }
 
         self.events.push(event.clone());
+        if self.change_state.is_some() {
+            self.record_changes(vec![StoreChange::EventAppend {
+                event: event.clone(),
+            }])?;
+        }
         Ok(event)
     }
 

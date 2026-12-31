@@ -234,6 +234,9 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
       "item",
       "review",
       "edit",
+      "update",
+      "restore",
+      "history",
       "share",
       "revoke",
       "delete",
@@ -348,6 +351,43 @@ async function runCloudHandoff(context: CliContext, action: string): Promise<voi
         body: { query: context.parsed.tokens.slice(3).join(" "), revision },
       })
     );
+  } else if (action === "history") {
+    for (const name of ["before", "limit"]) {
+      const value = numberOption(stringFlag(context.parsed, name), name);
+      if (value !== undefined) {
+        query.set(name, String(value));
+      }
+    }
+    output(await request(`${path}/draft-history?${query}`));
+  } else if (action === "update" || action === "restore") {
+    const expectedRevision = numberOption(
+      stringFlag(context.parsed, "expected-revision"),
+      "expected-revision"
+    );
+    if (!expectedRevision) {
+      throw new Error("Provide --expected-revision <n>.");
+    }
+    if (action === "restore") {
+      if (!revision) {
+        throw new Error("Provide --revision <n>.");
+      }
+      output(
+        await request(`${path}/draft-restore`, {
+          method: "POST",
+          body: { expectedRevision, revision },
+        })
+      );
+    } else {
+      output(
+        await request(`${path}/draft-revision`, {
+          method: "PUT",
+          body: {
+            expectedRevision,
+            handoff: await readContextInput(context, stringFlag(context.parsed, "file")),
+          },
+        })
+      );
+    }
   } else if (action === "edit") {
     const version = numberOption(stringFlag(context.parsed, "version"), "version");
     if (!version) {
@@ -398,6 +438,8 @@ export async function runHandoff(context: CliContext): Promise<void> {
     "offset",
     "revision",
     "version",
+    "expected-revision",
+    "before",
     "maxBytes",
     "to",
     "scopes",

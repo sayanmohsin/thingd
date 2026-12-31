@@ -44,7 +44,10 @@ kubectl apply -f deploy/kubernetes/sidecar.yaml
 ```
 
 The sidecar example places `thingd` next to an app container and exposes it on
-`http://127.0.0.1:8757` inside the pod.
+`http://127.0.0.1:8757` inside the pod. Both Kubernetes examples use the
+`sayanmohsin/thingd:latest` Docker Hub image; pin a release tag or digest for a
+deployment that requires reproducible rollouts. The sidecar example uses
+`emptyDir`, so its data does not survive removal of the pod.
 
 Create one shared secret before applying the leader/follower manifest:
 
@@ -71,4 +74,7 @@ agent or ChatGPT
   -> thingd leader
 ```
 
-Keep `THINGD_AUTH_TOKEN` enabled behind the proxy.
+The example forwards `/mcp` and `/healthz` without changing their paths. Set
+the domain, contact email, and upstream address for your environment, and keep
+`THINGD_AUTH_TOKEN` enabled behind the proxy. The sidecar's `/healthz` route is
+public; MCP requests require authentication when configured.

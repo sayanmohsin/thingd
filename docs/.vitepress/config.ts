@@ -112,6 +112,7 @@ export default defineConfig({
           { text: "Bun native SDK", link: "/bun-native" },
           { text: "Bun and Hono", link: "/bun-hono" },
           { text: "Atomic Writes and Events", link: "/guides/atomic-writes" },
+          { text: "Change Subscriptions", link: "/guides/change-subscriptions" },
           { text: "Queue Deep Dive", link: "/guides/queues" },
           { text: "Clipboard history", link: "/use-cases/clipbuf" },
           { text: "Desktop agent", link: "/use-cases/desktop-agent" },

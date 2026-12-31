@@ -27,7 +27,7 @@ thingd-schema = { path = "../../crates/thingd-schema", version = "0.97" }
 napi = { version = "3.18.0", default-features = false, features = ["napi4"] }
 napi-derive = "3.9.0"
 serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+serde_json = "1.0.158"
 
 [build-dependencies]
 napi-build = "2.8.0"

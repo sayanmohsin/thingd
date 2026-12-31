@@ -112,6 +112,16 @@ test("CLI sends scoped hosted requests and surfaces failures", async () => {
     assert.deepEqual(JSON.parse(requests[2].body), { version: 2, mode: "authenticated", itemIds: ["a"] });
     assert.match(requests[3].path, /items\/a\?offset=4&maxBytes=256/);
     assert.deepEqual(JSON.parse(requests[4].body), { query: "payment retry" });
+    assert.equal((await invoke(["history", "h", "--revision", "1"])).code, 0);
+    assert.match(requests.at(-1).path, /draft-history\?revision=1/);
+    assert.equal((await invoke(["history", "h", "--before", "12", "--limit", "5"])).code, 0);
+    assert.match(requests.at(-1).path, /before=12/);
+    assert.match(requests.at(-1).path, /limit=5/);
+    assert.equal((await invoke(["update", "h", "--expected-revision", "2", "--file", "-"], '{"source":{"format":"markdown","text":"# Updated"}}')).code, 0);
+    assert.match(requests.at(-1).path, /draft-revision/);
+    assert.equal(JSON.parse(requests.at(-1).body).expectedRevision, 2);
+    assert.equal((await invoke(["restore", "h", "--expected-revision", "2", "--revision", "1"])).code, 0);
+    assert.deepEqual(JSON.parse(requests.at(-1).body), { expectedRevision: 2, revision: 1 });
   } finally {
     globalThis.fetch = originalFetch;
   }

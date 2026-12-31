@@ -134,6 +134,36 @@ fn enforce_native_batch_limit(count: usize, label: &str) -> Result<()> {
 
 #[napi]
 impl NativeThingStore {
+    #[napi(js_name = "configureChanges")]
+    pub fn configure_changes(&self, retention: Option<u32>) -> Result<()> {
+        self.lock_store()?
+            .configure_changes(retention.map(u64::from))
+            .map_err(napi_error)
+    }
+
+    #[napi(js_name = "readChangesJson")]
+    pub fn read_changes_json(&self, cursor_json: Option<String>, limit: u32) -> Result<String> {
+        let cursor: Option<thingd::ChangeCursor> = cursor_json
+            .map(|value| serde_json::from_str(&value))
+            .transpose()
+            .map_err(napi_error)?;
+        let page = self
+            .lock_store()?
+            .read_changes(cursor.as_ref(), limit as usize)
+            .map_err(napi_error)?;
+        to_json(&page)
+    }
+
+    #[napi(js_name = "changeSnapshotJson")]
+    pub fn change_snapshot_json(&self, collections_json: String) -> Result<String> {
+        let collections: Vec<String> =
+            serde_json::from_str(&collections_json).map_err(napi_error)?;
+        let snapshot = self
+            .lock_store()?
+            .change_snapshot(Some(&collections))
+            .map_err(napi_error)?;
+        to_json(&snapshot)
+    }
     #[napi(js_name = "restoreShadow")]
     pub fn restore_shadow(
         provider: String,

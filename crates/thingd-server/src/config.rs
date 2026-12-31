@@ -872,6 +872,11 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if let Ok(value) = std::env::var("THINGD_CHANGE_RETENTION_GROUPS")
+            && !value.parse::<u64>().is_ok_and(|groups| groups <= 100_000)
+        {
+            return Err("THINGD_CHANGE_RETENTION_GROUPS must be between 0 and 100000".into());
+        }
         if self.server.port == 0 {
             return Err("server.port must be between 1 and 65535".into());
         }

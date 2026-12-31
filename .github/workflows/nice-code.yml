@@ -43,23 +43,25 @@ jobs:
 
       - name: Generate JSON review report
         id: json-report
-        continue-on-error: true
         env:
           NICE_CODE_FORMAT: json
         run: |
           mkdir -p artifacts
-          node scripts/check-nice-code.mjs > artifacts/nice-code.json
-          echo "Nice Code JSON exit status: $?"
+          status=0
+          node scripts/check-nice-code.mjs > artifacts/nice-code.json || status=$?
+          echo "Nice Code JSON exit status: $status"
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
 
       - name: Generate SARIF review report
         id: sarif-report
-        continue-on-error: true
         env:
           NICE_CODE_FORMAT: sarif
         run: |
           mkdir -p artifacts
-          node scripts/check-nice-code.mjs > artifacts/nice-code.sarif
-          echo "Nice Code SARIF exit status: $?"
+          status=0
+          node scripts/check-nice-code.mjs > artifacts/nice-code.sarif || status=$?
+          echo "Nice Code SARIF exit status: $status"
+          if [ "$status" -gt 1 ]; then exit "$status"; fi
 
       - name: Validate report files
         if: always()
@@ -73,6 +75,15 @@ jobs:
           }
           if (sarif.version !== "2.1.0" || !Array.isArray(sarif.runs)) {
             throw new Error("Nice Code SARIF report has an unexpected schema");
+          }
+          if (!Array.isArray(json.nativeTools)) {
+            throw new Error("Nice Code JSON report is missing native tool results");
+          }
+          for (const tool of json.nativeTools) {
+            if (tool.status === "FAIL") {
+              console.log(`::warning::Nice Code native check failed: ${tool.command}`);
+              console.log(tool.output);
+            }
           }
           console.log(`Validated ${json.findings.length} Nice Code findings.`);
           NODE

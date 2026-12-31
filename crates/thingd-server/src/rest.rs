@@ -207,6 +207,11 @@ pub(crate) async fn atomic_write(
     let result = guard
         .execute_atomic_write_with_replication(request, Some(&config))
         .map_err(AppError::from)?;
+    let tenant_id = crate::auth::extract_tenant_id(&headers, &state.tenant_config)?;
+    let db_path = state.tenant_config.resolve_db_path(tenant_id.as_deref());
+    for event in &result.events {
+        state.pool.notify_events(&db_path, &event.stream);
+    }
     ok(result)
 }
 
@@ -927,6 +932,9 @@ pub(crate) async fn append_event(
     let r = g
         .append_event(event)
         .map_err(|e| AppError::internal(e.to_string()))?;
+    let tenant_id = crate::auth::extract_tenant_id(&headers, &state.tenant_config)?;
+    let db_path = state.tenant_config.resolve_db_path(tenant_id.as_deref());
+    state.pool.notify_events(&db_path, &stream);
     if stream != REPLICATION_STREAM && !stream.starts_with("__thingd") {
         append_replication_change(
             &mut **g,
@@ -946,6 +954,305 @@ pub(crate) async fn append_event(
     ok(
         json!({ "id": r.sequence.to_string(), "stream": r.stream, "type": r.event_type, "sequence": r.sequence, "createdAt": r.created_at }),
     )
+}
+
+fn change_cursor_id(cursor: &thingd::ChangeCursor) -> String {
+    format!("{}:{}", cursor.generation, cursor.position)
+}
+
+fn change_feed_error(error: ThingdError) -> AppError {
+    match error {
+        ThingdError::Conflict(message) if message == "change capture is disabled" => {
+            AppError::bad_request(message)
+        },
+        other => AppError::from(other),
+    }
+}
+
+// Keep individual SSE frames below the clients' frame limit, including when a
+// single object or atomic transaction is large. The client reassembles the
+// JSON before exposing the original frame to its caller.
+async fn send_change_data(
+    tx: &mpsc::Sender<Result<Bytes, std::convert::Infallible>>,
+    kind: &str,
+    id: Option<&str>,
+    value: &Value,
+) -> bool {
+    const PART_BYTES: usize = 1024 * 1024;
+    let data = value.to_string();
+    let make_frame = |kind: &str, id: Option<&str>, data: &str| {
+        let id = id.map_or_else(String::new, |id| format!("id: {id}\n"));
+        Bytes::from(format!("{id}event: {kind}\ndata: {data}\n\n"))
+    };
+    if data.len() <= PART_BYTES {
+        return tx.send(Ok(make_frame(kind, id, &data))).await.is_ok();
+    }
+    let mut remaining = data.as_str();
+    while !remaining.is_empty() {
+        let mut end = remaining.len().min(PART_BYTES);
+        while !remaining.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (part, rest) = remaining.split_at(end);
+        let last = rest.is_empty();
+        let fragment = json!({ "kind": kind, "part": part, "last": last }).to_string();
+        if tx
+            .send(Ok(make_frame(
+                "fragment",
+                if last { id } else { None },
+                &fragment,
+            )))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        remaining = rest;
+    }
+    true
+}
+
+pub(crate) async fn subscribe_changes(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<Value>,
+) -> Result<Response, AppError> {
+    let scope = |name: &str| -> Result<Option<String>, AppError> {
+        params
+            .get(name)
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty() && !s.starts_with("__thingd"))
+                    .map(str::to_owned)
+                    .ok_or_else(|| AppError::bad_request(format!("invalid {name}")))
+            })
+            .transpose()
+    };
+    let collection = scope("collection")?;
+    let stream = scope("stream")?;
+    if collection.is_none() && stream.is_none() {
+        return Err(AppError::bad_request("collection or stream is required"));
+    }
+    let cursor = headers
+        .get("last-event-id")
+        .map(|value| {
+            let text = value
+                .to_str()
+                .map_err(|_| AppError::bad_request("invalid Last-Event-ID"))?;
+            let (generation, position) = text
+                .rsplit_once(':')
+                .ok_or_else(|| AppError::bad_request("invalid Last-Event-ID"))?;
+            let generation = Uuid::parse_str(generation)
+                .map_err(|_| AppError::bad_request("invalid change generation"))?
+                .to_string();
+            let position = position
+                .parse()
+                .map_err(|_| AppError::bad_request("invalid change position"))?;
+            Ok::<_, AppError>(thingd::ChangeCursor {
+                generation,
+                position,
+            })
+        })
+        .transpose()?;
+    let tenant = crate::auth::extract_tenant_id(&headers, &state.tenant_config)?;
+    let db_path = state.tenant_config.resolve_db_path(tenant.as_deref());
+    let pool = Arc::clone(&state.pool);
+    let mut wakeups = pool.subscribe_changes();
+    let engine = get_engine(&state, &headers)?;
+    let initial_snapshot = cursor.is_none() && collection.is_some();
+    let (mut cursor, snapshot) = {
+        let guard = engine.lock();
+        if let Some(cursor) = cursor {
+            guard
+                .read_changes(Some(&cursor), 0)
+                .map_err(change_feed_error)?;
+            (cursor, Vec::new())
+        } else if let Some(collection) = &collection {
+            let (cursor, objects) = guard
+                .change_snapshot(Some(std::slice::from_ref(collection)))
+                .map_err(change_feed_error)?;
+            (cursor, objects)
+        } else {
+            (
+                guard.read_changes(None, 0).map_err(change_feed_error)?.head,
+                Vec::new(),
+            )
+        }
+    };
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
+    tokio::spawn(async move {
+        let frame = |kind: &str, id: Option<&str>, data: &Value| {
+            let id = id.map_or_else(String::new, |id| format!("id: {id}\n"));
+            Bytes::from(format!("{id}event: {kind}\ndata: {data}\n\n"))
+        };
+        if initial_snapshot
+            && tx
+                .send(Ok(frame("snapshotStart", None, &json!({}))))
+                .await
+                .is_err()
+        {
+            return;
+        }
+        for page in snapshot.chunks(100) {
+            if !send_change_data(&tx, "snapshot", None, &json!(page)).await {
+                return;
+            }
+        }
+        let id = change_cursor_id(&cursor);
+        if tx
+            .send(Ok(frame("checkpoint", Some(&id), &json!(cursor))))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(15));
+        heartbeat.tick().await;
+        loop {
+            let page = { engine.lock().read_changes(Some(&cursor), 100) };
+            let Ok(page) = page else {
+                let _ = tx
+                    .send(Ok(frame(
+                        "reset",
+                        None,
+                        &json!({"reason": "reload required"}),
+                    )))
+                    .await;
+                return;
+            };
+            let count = page.groups.len();
+            for mut group in page.groups {
+                cursor = group.cursor.clone();
+                group.changes.retain(|change| match change {
+                    thingd::StoreChange::ObjectUpsert { object } => {
+                        collection.as_ref() == Some(&object.key.collection)
+                    },
+                    thingd::StoreChange::ObjectDelete { key } => {
+                        collection.as_ref() == Some(&key.collection)
+                    },
+                    thingd::StoreChange::EventAppend { event } => {
+                        stream.as_ref() == Some(&event.stream)
+                    },
+                });
+                let id = change_cursor_id(&cursor);
+                let sent = if group.changes.is_empty() {
+                    tx.send(Ok(frame("checkpoint", Some(&id), &json!(cursor))))
+                        .await
+                        .is_ok()
+                } else {
+                    send_change_data(&tx, "changes", Some(&id), &json!(group)).await
+                };
+                if !sent {
+                    return;
+                }
+            }
+            if count == 100 {
+                continue;
+            }
+            tokio::select! {
+                () = tx.closed() => return,
+                message = wakeups.recv() => match message {
+                    Ok(path) if pool.matches_path(&db_path, &path) => {},
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                    Err(_) => return,
+                },
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
+                _ = heartbeat.tick() => {
+                    if tx.send(Ok(Bytes::from_static(b": keep-alive\n\n"))).await.is_err() { return; }
+                },
+            }
+        }
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+            (header::HeaderName::from_static("x-accel-buffering"), "no"),
+        ],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response())
+}
+
+pub(crate) async fn subscribe_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<Value>,
+) -> Result<Response, AppError> {
+    let stream = params
+        .get("stream")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| AppError::bad_request("stream is required"))?
+        .to_owned();
+    let mut sequence = if let Some(value) = headers.get("last-event-id") {
+        value
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| AppError::bad_request("invalid Last-Event-ID"))?
+    } else if params.get("fromSequence").is_some() {
+        query_u64(&params, "fromSequence")
+            .ok_or_else(|| AppError::bad_request("invalid fromSequence"))?
+    } else {
+        0
+    };
+    let tenant = crate::auth::extract_tenant_id(&headers, &state.tenant_config)?;
+    let db_path = state.tenant_config.resolve_db_path(tenant.as_deref());
+    let engine = get_engine(&state, &headers)?;
+    let mut changes = state.pool.subscribe_events();
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::convert::Infallible>>(16);
+    tokio::spawn(async move {
+        loop {
+            let events = {
+                let guard = engine.lock();
+                guard.list_events(
+                    Some(&stream),
+                    ListEventsOptions {
+                        from_sequence: Some(sequence),
+                        limit: Some(100),
+                        ..Default::default()
+                    },
+                )
+            };
+            let Ok(events) = events else { break };
+            let count = events.len();
+            for event in events {
+                sequence = event.sequence;
+                let data = format!(
+                    "id: {}\nevent: event\ndata: {}\n\n",
+                    sequence,
+                    stored_event_json(&event)
+                );
+                if tx.send(Ok(Bytes::from(data))).await.is_err() {
+                    return;
+                }
+            }
+            if count == 100 {
+                continue;
+            }
+            tokio::select! {
+                () = tx.closed() => return,
+                message = changes.recv() => match message {
+                    Ok((path, stream_name)) if path == db_path && stream_name == stream => {},
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+                    Err(_) => return,
+                },
+                () = tokio::time::sleep(std::time::Duration::from_secs(15)) => {
+                    if tx.send(Ok(Bytes::from_static(b": keep-alive\n\n"))).await.is_err() { return; }
+                }
+            }
+        }
+    });
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache, no-transform"),
+        ],
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+        .into_response())
 }
 
 pub(crate) async fn list_events(
@@ -2961,6 +3268,174 @@ mod tests {
         (state_for_config(&config), config)
     }
 
+    #[tokio::test]
+    async fn large_change_data_is_fragmented_without_splitting_utf8() {
+        let (tx, mut rx) = mpsc::channel(16);
+        let value = json!({ "body": "🦀\"\n".repeat(200_000) });
+        assert!(send_change_data(&tx, "changes", Some("cursor"), &value).await);
+        drop(tx);
+        let mut parts = String::new();
+        let mut count = 0;
+        while let Some(Ok(bytes)) = rx.recv().await {
+            let frame = std::str::from_utf8(&bytes).unwrap();
+            assert!(frame.contains("event: fragment\n"));
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            let fragment: Value = serde_json::from_str(data).unwrap();
+            parts.push_str(fragment["part"].as_str().unwrap());
+            assert_eq!(frame.contains("id: cursor\n"), fragment["last"] == true);
+            count += 1;
+        }
+        assert!(count > 1);
+        assert_eq!(serde_json::from_str::<Value>(&parts).unwrap(), value);
+    }
+
+    #[tokio::test]
+    async fn change_subscription_snapshots_replays_and_filters() {
+        let (state, config) = test_state_and_config();
+        let engine = state.pool.get_writer(":memory:");
+        let start = {
+            let mut store = engine.lock();
+            store.configure_changes(Some(2)).unwrap();
+            store
+                .put_object(MemoryObject::new("items", "a", r#"{"value":1}"#))
+                .unwrap();
+            store.read_changes(None, 0).unwrap().head
+        };
+        let app = crate::server::build_router(Arc::clone(&state), &config);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/changes/subscribe?collection=items")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        async fn frame(body: &mut Body) -> String {
+            let data = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            String::from_utf8(data.to_vec()).unwrap()
+        }
+        assert!(frame(&mut body).await.contains("snapshotStart"));
+        assert!(frame(&mut body).await.contains(r#"\"value\":1"#));
+        assert!(frame(&mut body).await.contains("checkpoint"));
+        {
+            let mut store = engine.lock();
+            store
+                .put_object(MemoryObject::new("other", "hidden", "{}"))
+                .unwrap();
+            store
+                .put_object(MemoryObject::new("items", "a", r#"{"value":2}"#))
+                .unwrap();
+        }
+        state.pool.notify_changes(":memory:");
+        assert!(frame(&mut body).await.contains("checkpoint"));
+        let change = frame(&mut body).await;
+        assert!(change.contains("objectUpsert"));
+        assert!(!change.contains("hidden"));
+        let replay = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/changes/subscribe?collection=items")
+                    .header("last-event-id", change_cursor_id(&start))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let mut replay = replay.into_body();
+        assert!(frame(&mut replay).await.contains("checkpoint"));
+        assert!(frame(&mut replay).await.contains("checkpoint"));
+        assert!(frame(&mut replay).await.contains("objectUpsert"));
+        engine
+            .lock()
+            .put_object(MemoryObject::new("items", "b", "{}"))
+            .unwrap();
+        let expired = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/changes/subscribe?collection=items")
+                    .header("last-event-id", change_cursor_id(&start))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(expired.status(), StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn change_subscription_is_tenant_scoped() {
+        let root = std::env::temp_dir().join(format!("thingd-change-tenants-{}", Uuid::new_v4()));
+        let mut config = Config::default();
+        config.tenant.mode = crate::config::TenantMode::MultiTenant;
+        config.tenant.database_prefix = format!("{}/", root.display());
+        config.auth.token.clear();
+        for tenant in ["tenant-a", "tenant-b"] {
+            config
+                .auth
+                .tenant_tokens
+                .insert(tenant.into(), format!("{tenant}-token-long-enough"));
+        }
+        let state = state_for_config(&config);
+        let mut cursor = None;
+        for tenant in ["tenant-a", "tenant-b"] {
+            let path = config.tenant.resolve_db_path(Some(tenant));
+            let engine = state.pool.get_writer(&path);
+            let mut engine = engine.lock();
+            engine.configure_changes(Some(10)).unwrap();
+            engine
+                .put_object(MemoryObject::new("items", tenant, "{}"))
+                .unwrap();
+            if tenant == "tenant-a" {
+                cursor = Some(engine.read_changes(None, 0).unwrap().head);
+            }
+        }
+        let app = crate::server::build_router(Arc::clone(&state), &config);
+        let request = |tenant: &str, token: &str| {
+            Request::builder()
+                .uri("/v1/changes/subscribe?collection=items")
+                .header("x-tenant-id", tenant)
+                .header("authorization", format!("Bearer {token}"))
+        };
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                request("tenant-b", "tenant-a-token-long-enough")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let other_cursor = change_cursor_id(&cursor.unwrap());
+        let cross_tenant = app
+            .oneshot(
+                request("tenant-b", "tenant-b-token-long-enough")
+                    .header("last-event-id", other_cursor)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_tenant.status(), StatusCode::CONFLICT);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_if_match_updates_have_one_winner() {
         let (state, _) = test_state_and_config();
@@ -3815,6 +4290,56 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn subscription_replays_then_delivers_new_events() {
+        let (state, config) = test_state_and_config();
+        let app = crate::server::build_router(state, &config);
+        let append = |value: &'static str| {
+            Request::builder()
+                .method("POST")
+                .uri("/v1/events/live-test")
+                .header("content-type", "application/json")
+                .body(Body::from(value))
+                .unwrap()
+        };
+        app.clone()
+            .oneshot(append(r#"{"type":"first"}"#))
+            .await
+            .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/events/subscribe?stream=live-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let first = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(std::str::from_utf8(&first).unwrap().contains("first"));
+        app.clone()
+            .oneshot(append(r#"{"type":"second"}"#))
+            .await
+            .unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert!(std::str::from_utf8(&second).unwrap().contains("second"));
     }
 
     #[tokio::test]

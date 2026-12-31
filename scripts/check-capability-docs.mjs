@@ -5,6 +5,17 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 
 const catalogPath = "docs/capabilities.md";
+const architecturePath = "docs/architecture.md";
+
+// Changes here may alter runtime paths, boundaries, or deployment modes.
+// Review is advisory: most implementation changes do not alter architecture.
+const architectureSources = [
+  /^(?:crates\/[^/]+|packages\/[^/]+|bindings\/[^/]+)\/src\//,
+  /^bindings\/go\/.*\.go$/,
+  /^(?:crates\/[^/]+|packages\/[^/]+|bindings\/[^/]+)\/(?:Cargo\.toml|package\.json)$/,
+  /^deploy\//,
+  /^(?:Cargo\.toml|pnpm-workspace\.yaml|config\.example\.yaml|Dockerfile)$/,
+];
 
 // These paths connect public implementation areas to catalog entries for review.
 // Shared files may affect several capabilities. The result is advisory.
@@ -46,8 +57,9 @@ function markdownFiles(root, directory) {
 export function checkCapabilities(root) {
   const errors = [];
   const warnings = [];
+  if (!existsSync(path.join(root, architecturePath))) errors.push(`Missing ${architecturePath}`);
   const absoluteCatalog = path.join(root, catalogPath);
-  if (!existsSync(absoluteCatalog)) return { errors: [`Missing ${catalogPath}`], warnings, entries: [] };
+  if (!existsSync(absoluteCatalog)) return { errors: [...errors, `Missing ${catalogPath}`], warnings, entries: [] };
   const entries = parseCatalog(readFileSync(absoluteCatalog, "utf8"));
   const ids = new Set();
   for (const { id, cells } of entries) {
@@ -87,6 +99,12 @@ export function checkCapabilities(root) {
 export function reviewChanges(entries, changedFiles) {
   const changed = new Set(changedFiles);
   const warnings = [];
+  const architectureChanges = changedFiles.filter((file) =>
+    architectureSources.some((pattern) => pattern.test(file))
+  );
+  if (architectureChanges.length && !changed.has(architecturePath)) {
+    warnings.push(`${architecturePath}: review architecture for ${architectureChanges.join(", ")}`);
+  }
   for (const { id, cells } of entries) {
     if (!sourceAreas[id]) continue;
     const sources = changedFiles.filter((file) => sourceAreas[id].some((pattern) => pattern.test(file)));
@@ -108,7 +126,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   if (baseIndex !== -1) {
     const base = process.argv[baseIndex + 1];
     if (!base || !/^[a-f\d]{40}$/i.test(base)) throw new Error("--base requires a full commit SHA");
-    const files = execFileSync("git", ["diff", "--name-only", "--diff-filter=ACMR", base, "--"], {
+    const files = execFileSync("git", ["diff", "--name-only", "--no-renames", "--diff-filter=ACDMT", base, "--"], {
       cwd: root, encoding: "utf8",
     }).split("\n").filter(Boolean);
     result.warnings.push(...reviewChanges(result.entries, files));

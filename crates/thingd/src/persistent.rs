@@ -28,6 +28,7 @@ use std::cmp::Ordering as CmpOrdering;
 #[cfg(feature = "search")]
 use std::collections::BinaryHeap;
 
+use crate::change_cursor::ChangeState;
 use crate::encryption::{EncryptionConfig, StorageCodec, StorageCrypto, make_codec};
 use crate::error::ThingdResult;
 use crate::model::{
@@ -46,6 +47,7 @@ use crate::store::{
     RetentionOptions, RetentionReport, Searcher, StorageMaintenanceStatus,
 };
 use crate::store::{decode_event_page_cursor, encode_event_page_cursor, event_page_limit};
+use crate::{ChangeCursor, ChangeGroup, ChangePage, StoreChange};
 use crate::{
     CollectionSchema, FieldSchema, Link, MemoryEvent, MemoryObject, QueueClaimOptions, QueueJob,
     QueueJobStatus, QueueNackOptions, SearchHit, ThingdError, VectorSearchHit, VectorSearchOptions,
@@ -168,6 +170,9 @@ pub struct PersistentEngine {
     objects: Keyspace,
     events: Keyspace,
     event_meta: Keyspace,
+    change_feed: Keyspace,
+    change_state: Option<ChangeState>,
+    change_notifier: crate::ChangeNotifier,
     queue_jobs: Keyspace,
     ready_jobs: Keyspace,
     lease_jobs: Keyspace,
@@ -1103,8 +1108,13 @@ fn value_to_vec(v: Option<Slice>) -> Option<Vec<u8>> {
 }
 
 const RAW_QUEUE_ID_PREFIX: &[u8] = b"TDBQID1\0";
+const CHANGE_STATE_KEY: &[u8] = b"__thingd:changes:state";
 
 impl PersistentEngine {
+    pub(crate) fn change_notifier_handle(&self) -> crate::ChangeNotifier {
+        self.change_notifier.clone()
+    }
+
     #[cfg(all(test, feature = "shadow-journal"))]
     pub(crate) fn enable_shadow_journal_for_test(&self) -> ThingdResult<()> {
         self.db.enable_shadow_journal().map_err(Into::into)
@@ -1504,6 +1514,19 @@ impl PersistentEngine {
         let objects = db.keyspace("objects", KeyspaceCreateOptions::default)?;
         let events = db.keyspace("events", KeyspaceCreateOptions::default)?;
         let event_meta = db.keyspace("event_meta", KeyspaceCreateOptions::default)?;
+        // Use the existing default keyspace so older RocksDB versions can still
+        // open the database. The prefix is reserved for the change journal.
+        let change_feed = db.keyspace("default", KeyspaceCreateOptions::default)?;
+        let change_state: Option<ChangeState> = value_to_vec(change_feed.get(CHANGE_STATE_KEY)?)
+            .map(|value| {
+                let decoded = codec.decode_value("record", &value)?;
+                serde_json::from_slice(&decoded)
+                    .map_err(|error| ThingdError::Storage(error.to_string()))
+            })
+            .transpose()?;
+        if let Some(state) = &change_state {
+            state.validate(&state.cursor())?;
+        }
         let queue_jobs = db.keyspace("queue_jobs", KeyspaceCreateOptions::default)?;
         let ready_jobs = db.keyspace("ready_jobs", KeyspaceCreateOptions::default)?;
         let lease_jobs = db.keyspace(LEASE_KEYSPACE, KeyspaceCreateOptions::default)?;
@@ -1654,6 +1677,9 @@ impl PersistentEngine {
             objects,
             events,
             event_meta,
+            change_feed,
+            change_state,
+            change_notifier: crate::ChangeNotifier::default(),
             queue_jobs,
             ready_jobs,
             lease_jobs,
@@ -1989,6 +2015,7 @@ impl PersistentEngine {
                 &self.objects,
                 &self.events,
                 &self.event_meta,
+                &self.change_feed,
                 &self.queue_jobs,
                 &self.ready_jobs,
                 &self.lease_jobs,
@@ -2487,6 +2514,31 @@ impl PersistentEngine {
                 let key = destination.make_event_key(&event.stream, event.sequence);
                 let data = destination.serialize(&event)?;
                 destination.events.insert(&key, &data)?;
+            }
+
+            if let Some(state) = &source.change_state {
+                let mut batch = destination.db.batch();
+                for position in (state.floor..state.head).map(|position| position + 1) {
+                    let key = Self::change_group_key(position);
+                    let value = value_to_vec(source.change_feed.get(&key)?).ok_or_else(|| {
+                        ThingdError::Storage("missing retained change group".into())
+                    })?;
+                    let group: ChangeGroup = source.deserialize(&value)?;
+                    batch.insert_owned(
+                        &destination.change_feed,
+                        key,
+                        destination.serialize(&group)?,
+                    );
+                }
+                batch.insert(
+                    &destination.change_feed,
+                    CHANGE_STATE_KEY,
+                    destination.serialize(state)?,
+                );
+                batch
+                    .commit()
+                    .map_err(|error| ThingdError::Storage(error.to_string()))?;
+                destination.change_state = Some(state.clone());
             }
 
             for entry in source.schemas.iter() {
@@ -3604,6 +3656,13 @@ impl crate::SchemaStore for PersistentEngine {
 }
 
 impl PersistentEngine {
+    fn commit_change_state(&mut self, state: Option<ChangeState>) {
+        if let Some(state) = state {
+            self.change_state = Some(state);
+            self.change_notifier.notify();
+        }
+    }
+
     fn safe_replication_cursor(&self) -> ThingdResult<Option<u64>> {
         let mut minimum: Option<u64> = None;
         for entry in self.objects.iter() {
@@ -3675,6 +3734,110 @@ impl PersistentEngine {
 // ── ObjectStore ──────────────────────────────────────────────────────────────
 
 impl PersistentEngine {
+    fn change_group_key(position: u64) -> Vec<u8> {
+        let mut key = b"__thingd:changes:group:".to_vec();
+        key.extend_from_slice(&position.to_be_bytes());
+        key
+    }
+
+    fn encode_change_record<T: Serialize>(&self, value: &T) -> ThingdResult<Vec<u8>> {
+        let bytes =
+            serde_json::to_vec(value).map_err(|error| ThingdError::Storage(error.to_string()))?;
+        self.codec.encode_value("record", &bytes)
+    }
+
+    fn stage_changes(
+        &self,
+        batch: &mut crate::storage_backend::Batch,
+        changes: Vec<StoreChange>,
+    ) -> ThingdResult<Option<ChangeState>> {
+        let Some(state) = self.change_state.as_ref().filter(|_| !changes.is_empty()) else {
+            return Ok(None);
+        };
+        let next = state.advance()?;
+        let group = ChangeGroup {
+            cursor: next.cursor(),
+            changes,
+        };
+        batch.insert_owned(
+            &self.change_feed,
+            Self::change_group_key(next.head),
+            self.encode_change_record(&group)?,
+        );
+        for position in (state.floor..next.floor).map(|position| position + 1) {
+            batch.remove_owned(&self.change_feed, Self::change_group_key(position));
+        }
+        batch.insert(
+            &self.change_feed,
+            CHANGE_STATE_KEY,
+            self.encode_change_record(&next)?,
+        );
+        Ok(Some(next))
+    }
+
+    pub(crate) fn configure_change_feed(&mut self, retention: Option<u64>) -> ThingdResult<()> {
+        let mut batch = self.db.batch();
+        let next = if let Some(retention) = retention {
+            let fresh = ChangeState::new(retention)?;
+            let mut next = self.change_state.clone().unwrap_or(fresh);
+            next.retention = retention;
+            next.floor = next.floor.max(next.head.saturating_sub(retention));
+            let old_floor = self.change_state.as_ref().map_or(0, |state| state.floor);
+            for position in (old_floor..next.floor).map(|position| position + 1) {
+                batch.remove_owned(&self.change_feed, Self::change_group_key(position));
+            }
+            batch.insert(
+                &self.change_feed,
+                CHANGE_STATE_KEY,
+                self.encode_change_record(&next)?,
+            );
+            Some(next)
+        } else {
+            if let Some(state) = &self.change_state {
+                for position in (state.floor..state.head).map(|position| position + 1) {
+                    batch.remove_owned(&self.change_feed, Self::change_group_key(position));
+                }
+            }
+            batch.remove(&self.change_feed, CHANGE_STATE_KEY);
+            None
+        };
+        batch
+            .commit()
+            .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        self.change_state = next;
+        self.change_notifier.notify();
+        Ok(())
+    }
+
+    pub(crate) fn read_change_feed(
+        &self,
+        cursor: Option<&ChangeCursor>,
+        limit: usize,
+    ) -> ThingdResult<ChangePage> {
+        let state = self
+            .change_state
+            .as_ref()
+            .ok_or_else(|| ThingdError::Conflict("change capture is disabled".into()))?;
+        if let Some(cursor) = cursor {
+            state.validate(cursor)?;
+        }
+        let after = cursor.map_or(state.floor, |cursor| cursor.position);
+        let mut groups = Vec::new();
+        for position in (after..state.head).map(|position| position + 1).take(limit) {
+            let value = value_to_vec(self.change_feed.get(Self::change_group_key(position))?)
+                .ok_or_else(|| ThingdError::Storage("missing retained change group".into()))?;
+            let group: ChangeGroup = self.deserialize(&value)?;
+            if group.cursor.generation != state.generation || group.cursor.position != position {
+                return Err(ThingdError::Storage("invalid retained change group".into()));
+            }
+            groups.push(group);
+        }
+        Ok(ChangePage {
+            groups,
+            head: state.cursor(),
+        })
+    }
+
     pub(crate) fn write_objects_and_events(
         &mut self,
         writes: Vec<crate::ConditionalObjectWrite>,
@@ -3687,7 +3850,14 @@ impl PersistentEngine {
             .into_iter()
             .map(|write| (write.object, write.expected_version))
             .unzip();
-        self.write_batch(objects, Some(&versions), deletions, events, replication)
+        self.write_batch(
+            objects,
+            Some(&versions),
+            deletions,
+            events,
+            replication,
+            false,
+        )
     }
 
     fn write_batch(
@@ -3697,6 +3867,7 @@ impl PersistentEngine {
         deletions: Vec<crate::ConditionalObjectDelete>,
         mut events: Vec<MemoryEvent>,
         replication: Option<&crate::ReplicationConfig>,
+        preserve_metadata: bool,
     ) -> ThingdResult<crate::AtomicWriteResult> {
         if objects.is_empty() && deletions.is_empty() && events.is_empty() {
             return Ok(crate::AtomicWriteResult {
@@ -3824,6 +3995,11 @@ impl PersistentEngine {
                 self.validate_unique_indexes(&object)?;
             }
 
+            let source_metadata = (
+                object.version,
+                object.created_at.clone(),
+                object.updated_at.clone(),
+            );
             let now = now_iso_string();
             if object.created_at.is_empty() {
                 object.created_at.clone_from(&now);
@@ -3832,6 +4008,17 @@ impl PersistentEngine {
             object.version = previous.as_ref().map_or(1, |current| current.version + 1);
             if let Some(previous) = previous.as_ref() {
                 object.created_at.clone_from(&previous.created_at);
+            }
+            if preserve_metadata {
+                if source_metadata.0 > 0 {
+                    object.version = source_metadata.0;
+                }
+                if !source_metadata.1.is_empty() {
+                    object.created_at = source_metadata.1;
+                }
+                if !source_metadata.2.is_empty() {
+                    object.updated_at = source_metadata.2;
+                }
             }
 
             if has_unique_indexes && let Ok(body) = serde_json::from_str::<Value>(&object.body) {
@@ -3951,9 +4138,31 @@ impl PersistentEngine {
             }
         }
 
+        let change_state = if self.change_state.is_some() {
+            let mut changes: Vec<_> = deleted_objects
+                .iter()
+                .map(|object| StoreChange::ObjectDelete {
+                    key: object.key.clone(),
+                })
+                .collect();
+            changes.extend(
+                prepared
+                    .iter()
+                    .map(|(object, _)| StoreChange::ObjectUpsert {
+                        object: object.clone(),
+                    }),
+            );
+            changes.extend(stored_events.iter().map(|event| StoreChange::EventAppend {
+                event: event.clone(),
+            }));
+            self.stage_changes(&mut batch, changes)?
+        } else {
+            None
+        };
         batch
             .commit()
             .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        self.commit_change_state(change_state);
         if !stored_events.is_empty() {
             self.event_seq_counters = next_sequences;
             self.event_idempotency_keys = next_idempotency;
@@ -4068,9 +4277,20 @@ impl ObjectStore for PersistentEngine {
                 batch.remove_owned(&self.vectors, vkey);
             }
         }
+        let change_state = if self.change_state.is_some() {
+            self.stage_changes(
+                &mut batch,
+                vec![StoreChange::ObjectUpsert {
+                    object: object.clone(),
+                }],
+            )?
+        } else {
+            None
+        };
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        self.commit_change_state(change_state);
         self.invalidate_query_index_collections(std::iter::once(object.key.collection.as_str()))?;
 
         #[cfg(feature = "search")]
@@ -4088,7 +4308,7 @@ impl ObjectStore for PersistentEngine {
 
     fn put_objects_batch(&mut self, objects: Vec<MemoryObject>) -> ThingdResult<Vec<MemoryObject>> {
         Ok(self
-            .write_batch(objects, None, Vec::new(), Vec::new(), None)?
+            .write_batch(objects, None, Vec::new(), Vec::new(), None, false)?
             .objects)
     }
 
@@ -4160,29 +4380,11 @@ impl ObjectStore for PersistentEngine {
             }
         }
 
-        // Use the normal write path for validation, vectors, indexes, and
-        // derived search state, then restore the metadata supplied by the
-        // replication source without changing local write semantics.
-        let stored = self.put_object(object.clone())?;
-        let mut replicated = stored;
-        if object.version > 0 {
-            replicated.version = object.version;
-        }
-        if !object.created_at.is_empty() {
-            replicated.created_at = object.created_at;
-        }
-        if !object.updated_at.is_empty() {
-            replicated.updated_at = object.updated_at;
-        }
-
-        let data = self.serialize(&replicated)?;
-        let mut batch = self.db.batch();
-        batch.insert(&self.objects, &key, &data);
-        batch
-            .commit()
-            .map_err(|error| ThingdError::Storage(error.to_string()))?;
-
-        Ok(replicated)
+        self.write_batch(vec![object], None, Vec::new(), Vec::new(), None, true)?
+            .objects
+            .into_iter()
+            .next()
+            .ok_or_else(|| ThingdError::Storage("missing committed object".into()))
     }
 
     fn retain(&mut self, options: RetentionOptions) -> ThingdResult<RetentionReport> {
@@ -4500,9 +4702,21 @@ impl ObjectStore for PersistentEngine {
             let vkey = self.make_vector_key(collection, id);
             batch.remove(&self.vectors, vkey);
         }
+        let change_state = if self.change_state.is_some() {
+            let changes = existing
+                .iter()
+                .map(|object| StoreChange::ObjectDelete {
+                    key: object.key.clone(),
+                })
+                .collect();
+            self.stage_changes(&mut batch, changes)?
+        } else {
+            None
+        };
         batch
             .commit()
             .map_err(|e| ThingdError::Storage(e.to_string()))?;
+        self.commit_change_state(change_state);
         if existed {
             self.invalidate_query_index_collections(std::iter::once(collection))?;
         }
@@ -4546,9 +4760,21 @@ impl ObjectStore for PersistentEngine {
         }
 
         if count > 0 {
+            let change_state = if self.change_state.is_some() {
+                let changes = deleted
+                    .iter()
+                    .map(|object| StoreChange::ObjectDelete {
+                        key: object.key.clone(),
+                    })
+                    .collect();
+                self.stage_changes(&mut batch, changes)?
+            } else {
+                None
+            };
             batch
                 .commit()
                 .map_err(|e| ThingdError::Storage(e.to_string()))?;
+            self.commit_change_state(change_state);
             self.invalidate_query_index_collections(
                 deleted.iter().map(|object| object.key.collection.as_str()),
             )?;
@@ -4789,6 +5015,16 @@ impl EventLog for PersistentEngine {
             let (metadata_key, metadata_value) = self.encode_event_metadata(&event.stream)?;
             batch.insert_owned(&self.event_meta, metadata_key, metadata_value);
         }
+        let change_state = if self.change_state.is_some() {
+            self.stage_changes(
+                &mut batch,
+                vec![StoreChange::EventAppend {
+                    event: event.clone(),
+                }],
+            )?
+        } else {
+            None
+        };
         if let Err(error) = batch.commit() {
             if !event.idempotency_key.is_empty() {
                 self.event_idempotency_keys
@@ -4805,6 +5041,7 @@ impl EventLog for PersistentEngine {
             }
             return Err(ThingdError::Storage(error.to_string()));
         }
+        self.commit_change_state(change_state);
 
         #[cfg(feature = "search")]
         {
@@ -4887,9 +5124,21 @@ impl EventLog for PersistentEngine {
             }
         }
 
+        let change_state = if self.change_state.is_some() {
+            let changes = pending
+                .iter()
+                .map(|event| StoreChange::EventAppend {
+                    event: event.clone(),
+                })
+                .collect();
+            self.stage_changes(&mut batch, changes)?
+        } else {
+            None
+        };
         batch
             .commit()
             .map_err(|error| ThingdError::Storage(error.to_string()))?;
+        self.commit_change_state(change_state);
         self.event_seq_counters = next_sequences;
         self.event_idempotency_keys = next_idempotency;
 
@@ -7786,6 +8035,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = PersistentEngine::open(dir.path()).unwrap();
         (engine, dir)
+    }
+
+    #[cfg(feature = "rocksdb-backend")]
+    #[test]
+    fn change_journal_keeps_legacy_rocksdb_column_families_openable() {
+        use crate::ThingStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = PersistentEngine::open(dir.path()).unwrap();
+        engine.configure_changes(Some(10)).unwrap();
+        engine
+            .put_object(MemoryObject::new("orders", "one", "{}"))
+            .unwrap();
+        drop(engine);
+
+        // These are the column families opened by the previous release.
+        let legacy = [
+            "default",
+            "objects",
+            "events",
+            "event_meta",
+            "queue_jobs",
+            "ready_jobs",
+            "lease_jobs",
+            "links_by_id",
+            "links_from",
+            "links_to",
+            "schemas",
+            "migrations",
+            "indexes",
+            "vectors",
+        ];
+        let db = rocksdb::DB::open_cf(&rocksdb::Options::default(), dir.path(), legacy).unwrap();
+        drop(db);
+        let engine = PersistentEngine::open(dir.path()).unwrap();
+        assert_eq!(engine.read_changes(None, 10).unwrap().groups.len(), 1);
     }
 
     #[test]

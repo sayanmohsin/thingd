@@ -9,7 +9,7 @@ those specifications.
 | --- | --- | --- | --- | --- | --- |
 | `objects` | Store and retrieve versioned JSON objects | SDK, REST, MCP | [Data model](api-spec/data-model.md) | [Quick start](quickstart.md) | Backend-dependent persistence |
 | `queues` | Claim, acknowledge, and retry jobs | SDK, REST, MCP | [Data model](api-spec/data-model.md) | [Queues](guides/queues.md) | Durable with persistent storage |
-| `events` | Append and read event streams | SDK, REST, MCP | [Data model](api-spec/data-model.md) | [Atomic writes](guides/atomic-writes.md) | See backend support in the contract |
+| `events` | Append and read event streams | SDK, REST, MCP | [Data model](api-spec/data-model.md) | [Atomic writes](guides/atomic-writes.md) | See [change subscriptions](guides/change-subscriptions.md) for opt-in retention |
 | `links` | Create and traverse object relationships | SDK, REST, MCP | [Data model](api-spec/data-model.md) | — | See the data model |
 | `search` | Search indexed objects | SDK, REST, MCP | [Search](api-spec/search.md) | — | Index support depends on the runtime |
 | `vectors` | Store supplied vectors and search by similarity | SDK, REST, MCP | [Search](api-spec/search.md) | — | See search and backend limitations |

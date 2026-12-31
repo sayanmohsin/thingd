@@ -561,6 +561,23 @@ export interface LocalThingDConnection extends ThingDConnection {
 }
 
 export interface ThingStore {
+  changeWakeups?: import("./change-subscription.js").ChangeWakeups;
+  configureChanges?(retention: number | null): Promise<void>;
+  readChanges?(
+    cursor: import("./change-subscription.js").ChangeCursor | undefined,
+    limit: number
+  ): Promise<import("./change-subscription.js").ChangePage>;
+  changeSnapshot?(
+    collection: string
+  ): Promise<
+    [
+      import("./change-subscription.js").ChangeCursor,
+      import("./change-subscription.js").ChangeObject[],
+    ]
+  >;
+  subscribeChanges?(
+    options: import("./change-subscription.js").ChangeSubscriptionOptions
+  ): AsyncGenerator<import("./change-subscription.js").ChangeFrame>;
   /** Commit conditional object mutations and events together. Unsupported stores must reject. */
   atomicWrite?(request: AtomicWriteRequest): Promise<AtomicWriteResult>;
   shadowStatus?(): Promise<import("./thingd.js").ThingDShadowStatus | null>;

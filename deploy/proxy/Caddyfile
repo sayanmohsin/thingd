@@ -4,12 +4,12 @@
 
 thingd.example.com {
   @mcp {
-    path /mcp/*
+    path /mcp
   }
   reverse_proxy @mcp thingd-leader:8757
 
   @health {
-    path /health
+    path /healthz
   }
   reverse_proxy @health thingd-leader:8757
 }

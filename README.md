@@ -646,26 +646,8 @@ For local object memory, the first distributed design should be primary-writer p
 
 ## Architecture
 
-```txt
-Node.js / Browser / Edge app
-  |
-  | @thingd/sdk  |  @thingd/client  |  thingd mcp
-  | (Node SDK)   |  (HTTP REST)     |  (MCP tools)
-  v
-thingd-server (Rust sidecar) or thingd.cloud
-  |
-  | HTTP REST (/v1/*)  |  MCP (/mcp)
-  v
-Rust core (crates/thingd)
-  |-- object store
-  |-- event log
-  |-- queue engine
-  |-- search indexes (Tantivy FTS + vector index)
-  |-- storage adapters
-      |-- ThingDB RAM (default native/server memory mode)
-      |-- MemoryEngine (reference, cache, WASM)
-      |-- PersistentEngine (durable local storage)
-```
+See the [architecture guide](./docs/architecture.md) for runtime paths, storage
+boundaries, and the source map.
 
 Package layout:
 

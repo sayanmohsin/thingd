@@ -13,6 +13,11 @@ The hosted app-backend client is released as part of the public client package.
 Deploy its compatible Cloud API only after the public contract release and the
 Cloud compatibility matrix has been updated.
 
+Cloud may prepare integration code and tests against an unreleased public
+contract. A merged PR, local build or version tag alone does not establish
+publication. Verify the required package versions and runtime image before
+claiming Cloud adoption. Cloud validation and deployment are separate steps.
+
 For mobile apps, the release order is: merge the public CLI/client/docs change,
 publish the compatible `@thingd/client` and `@thingd/cli` versions, deploy the
 matching Cloud API, then run `thingd cloud app smoke`. Documentation changes

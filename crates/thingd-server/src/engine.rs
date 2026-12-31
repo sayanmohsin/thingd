@@ -118,6 +118,18 @@ pub(crate) fn create_engine(
     db_path: &str,
     options: &PersistentOpenOptions,
 ) -> Result<Box<dyn ThingStore + Send>, Box<dyn std::error::Error>> {
+    let mut engine = create_engine_without_change_configuration(db_path, options)?;
+    if let Ok(value) = std::env::var("THINGD_CHANGE_RETENTION_GROUPS") {
+        let retention: u64 = value.parse()?;
+        engine.configure_changes((retention != 0).then_some(retention))?;
+    }
+    Ok(engine)
+}
+
+fn create_engine_without_change_configuration(
+    db_path: &str,
+    options: &PersistentOpenOptions,
+) -> Result<Box<dyn ThingStore + Send>, Box<dyn std::error::Error>> {
     if db_path == ":memory:" || db_path.is_empty() {
         if options.shadow.is_some() {
             return Err(std::io::Error::other(
@@ -162,6 +174,8 @@ fn shadow_instance_for_path(base: &str, path: &str) -> String {
 
 pub(crate) struct EnginePool {
     writers: RwLock<HashMap<String, SharedEngine>>,
+    event_changes: tokio::sync::broadcast::Sender<(String, String)>,
+    changes: tokio::sync::broadcast::Sender<String>,
     default_path: String,
     open_options: PersistentOpenOptions,
 }
@@ -170,9 +184,33 @@ impl EnginePool {
     pub(crate) fn new(default_path: String) -> Self {
         Self {
             writers: RwLock::new(HashMap::new()),
+            event_changes: tokio::sync::broadcast::channel(1024).0,
+            changes: tokio::sync::broadcast::channel(1024).0,
             default_path,
             open_options: PersistentOpenOptions::default(),
         }
+    }
+
+    pub(crate) fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<(String, String)> {
+        self.event_changes.subscribe()
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.changes.subscribe()
+    }
+
+    pub(crate) fn notify_changes(&self, db_path: &str) {
+        let _ = self.changes.send(self.resolve_path(db_path));
+    }
+
+    pub(crate) fn matches_path(&self, db_path: &str, path: &str) -> bool {
+        self.resolve_path(db_path) == path
+    }
+
+    pub(crate) fn notify_events(&self, db_path: &str, stream: &str) {
+        let _ = self
+            .event_changes
+            .send((self.resolve_path(db_path), stream.to_string()));
     }
 
     /// Construct a pool with an optional encryption key and search mode.
