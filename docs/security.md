@@ -74,7 +74,8 @@ deployment environment or the Cloud dashboard.
 
 **Token requirements:**
 - Minimum 16 characters when `allow_unauthenticated` is `false`
-- Empty token = no auth (allowed when `allow_unauthenticated` is `true`)
+- Single-tenant startup requires a token of at least 16 characters unless
+  `allow_unauthenticated` is explicitly enabled.
 - Production mode rejects `allow_unauthenticated: true` and requires a bearer token for single-tenant deployments
 
 **Unauthenticated endpoints:**
@@ -125,14 +126,22 @@ listening port. Foreign websites and unsupported Host values are rejected for
 reads and writes, and wildcard CORS is disabled. Same-origin requests on custom
 local ports and non-browser requests without Origin remain supported.
 
-When the dashboard starts with an auth token, that fixed startup credential
-protects all dashboard API routes, including connection switching. Destination
-database credentials can change without changing the dashboard access token.
-An unsuccessful replacement open leaves the existing database usable. A local
-dashboard started without a token remains in local no-token mode, protected by
-its loopback binding and Host/Origin checks.
+Each dashboard launch generates a separate access credential for its API routes.
+The CLI opens the browser with the credential in the URL fragment, which the
+dashboard removes after storing it for the browser session. Destination database
+credentials can change without changing dashboard access. An unsuccessful
+replacement open leaves the existing database usable. Keep the launch URL private.
 
 ## TLS / HTTPS
+
+Clients require HTTPS when sending credentials to remote endpoints. HTTP is
+supported for loopback development. Authenticated requests reject redirects.
+Tenant JWKS and LLM credentials follow the same transport requirements.
+
+Clearing the default database requires the separate `auth.admin_token`
+credential, supplied through `THINGD_ADMIN_TOKEN` or configuration and sent in
+the `X-Thingd-Admin-Token` header alongside ordinary API authentication.
+The operation is unavailable when the admin token is unset.
 
 thingd-server does not serve HTTPS directly. The recommended deployment pattern uses a reverse proxy:
 
@@ -195,6 +204,11 @@ hardening:
 - The in-memory bucket table is capped at 10,000 entries and evicts stale/old buckets under address churn
 
 ## Connector restrictions
+
+File and Excel connectors are disabled in multi-tenant mode. On Unix, the
+sidecar opens files relative to the configured root and stages a bounded copy
+with private permissions. Secure file connectors are unavailable on other
+platforms.
 
 Connectors are deny-by-default for server-side access:
 

@@ -4,7 +4,14 @@ thingd exposes a REST API on port 8757 (default) under the `/v1` prefix. All req
 
 **Base URL:** `http://localhost:8757/v1`
 
-**Authentication:** `Authorization: Bearer <token>` header. Required when `THINGD_AUTH_TOKEN` or `auth.token` is configured on the server.
+**Authentication:** `Authorization: Bearer <token>` is required unless
+`auth.allow_unauthenticated` is explicitly enabled. Single-tenant servers
+require a valid configured token when authentication is enabled.
+
+Setting `rest.enabled` to false disables the `/v1` routes. MCP and
+`/healthz` remain available according to their own authentication policies.
+Clearing the default database requires the additional
+`X-Thingd-Admin-Token` credential described in [Security](../security.md).
 
 **CORS:** Configurable via `hardening.cors_allowed_origins`. Default: `http://localhost:8757`.
 

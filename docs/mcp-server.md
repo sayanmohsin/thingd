@@ -325,6 +325,10 @@ empty list when using the in-memory driver (no collections have been created yet
 ## Audit Events
 
 MCP write tools append audit events to `__thingd:mcp:audit` by default.
+Collection allowlists also restrict batch reads, object counts and index
+listings. Index mutations require write access and an allowed collection.
+Audit actor and source come from server configuration. Caller-provided labels
+are recorded separately as unverified `reportedActor` and `reportedSource`.
 
 Audited tools:
 

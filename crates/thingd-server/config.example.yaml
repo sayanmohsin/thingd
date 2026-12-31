@@ -44,6 +44,9 @@ auth:
   # Bearer token for API authentication (min 16 chars)
   # Override: THINGD_AUTH_TOKEN
   token: "change-me-with-a-random-token"
+  # Optional separate credential for clearing the default database.
+  # Override: THINGD_ADMIN_TOKEN
+  admin_token: ""
   # Allow unauthenticated requests (not recommended for production)
   allow_unauthenticated: false
   # Required per-tenant bearer tokens when tenant.mode is multi-tenant.

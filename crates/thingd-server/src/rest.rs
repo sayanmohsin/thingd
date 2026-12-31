@@ -338,6 +338,16 @@ pub(crate) async fn clear_default_db(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, AppError> {
+    let presented = headers
+        .get("x-thingd-admin-token")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if state.admin_token.is_empty() || !crate::auth::constant_time_eq(presented, &state.admin_token)
+    {
+        return Err(AppError::forbidden(
+            "An administrative credential is required",
+        ));
+    }
     if state.tenant_config.mode == crate::config::TenantMode::MultiTenant {
         return Err(AppError::forbidden(
             "Clearing the default database is not permitted in multi-tenant mode",
@@ -2410,7 +2420,38 @@ async fn prepare_remote_source(
     connector_type: &str,
     mut config: ConnectorConfig,
     hardening: &crate::config::HardeningConfig,
-) -> Result<(ConnectorConfig, Option<PathBuf>), AppError> {
+) -> Result<(ConnectorConfig, Option<tempfile::NamedTempFile>), AppError> {
+    if matches!(connector_type, "file" | "excel") {
+        let root = hardening
+            .connector_file_root
+            .as_deref()
+            .ok_or_else(|| AppError::forbidden("File connectors are disabled"))?;
+        let mut source = open_connector_file(root, &config.source)?;
+        let suffix = std::path::Path::new(&config.source)
+            .extension()
+            .and_then(|value| value.to_str())
+            .filter(|value| value.len() <= 10 && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+            .map_or_else(String::new, |value| format!(".{value}"));
+        let mut staged = tempfile::Builder::new()
+            .suffix(&suffix)
+            .tempfile()
+            .map_err(|_| AppError::internal("Failed to stage connector file"))?;
+        let copied = std::io::copy(
+            &mut std::io::Read::take(
+                &mut source,
+                hardening.max_connector_file_bytes.saturating_add(1),
+            ),
+            &mut staged,
+        )
+        .map_err(|_| AppError::bad_request("Failed to read connector file"))?;
+        if copied > hardening.max_connector_file_bytes {
+            return Err(AppError::bad_request(
+                "Connector file exceeds the configured size limit",
+            ));
+        }
+        config.source = staged.path().to_string_lossy().into_owned();
+        return Ok((config, Some(staged)));
+    }
     if connector_type != "google-sheets" {
         return Ok((config, None));
     }
@@ -2528,18 +2569,74 @@ async fn prepare_remote_source(
         }
         bytes.extend_from_slice(&chunk);
     }
-    let path =
-        std::env::temp_dir().join(format!("thingd-google-sheets-{}.csv", uuid::Uuid::new_v4()));
-    std::fs::write(&path, bytes)
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .suffix(".csv")
+        .tempfile()
         .map_err(|e| AppError::internal(format!("failed to stage connector source: {e}")))?;
-    config.source = path.to_string_lossy().into_owned();
-    Ok((config, Some(path)))
+    file.write_all(&bytes)
+        .map_err(|e| AppError::internal(format!("failed to stage connector source: {e}")))?;
+    config.source = file.path().to_string_lossy().into_owned();
+    Ok((config, Some(file)))
 }
 
-fn cleanup_remote_source(path: Option<PathBuf>) {
-    if let Some(path) = path {
-        let _ = std::fs::remove_file(path);
+#[cfg(unix)]
+fn open_connector_file(root: &str, source: &str) -> Result<std::fs::File, AppError> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+
+    let root = std::fs::canonicalize(root)
+        .map_err(|_| AppError::bad_request("Configured connector file root is invalid"))?;
+    let path = std::fs::canonicalize(source)
+        .map_err(|_| AppError::bad_request("Connector file does not exist"))?;
+    let relative = path
+        .strip_prefix(&root)
+        .map_err(|_| AppError::forbidden("Connector file is outside the allowed root"))?;
+    let mut directory = open(
+        &root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| AppError::bad_request("Unable to open connector root"))?;
+    let components: Vec<_> = relative.components().collect();
+    if components.is_empty() {
+        return Err(AppError::bad_request("Connector source must be a file"));
     }
+    for (index, component) in components.iter().enumerate() {
+        let flags = OFlags::RDONLY
+            | OFlags::NOFOLLOW
+            | OFlags::CLOEXEC
+            | OFlags::NONBLOCK
+            | if index + 1 < components.len() {
+                OFlags::DIRECTORY
+            } else {
+                OFlags::empty()
+            };
+        // Resolve each component relative to the previously opened directory.
+        directory = openat(&directory, component.as_os_str(), flags, Mode::empty())
+            .map_err(|_| AppError::forbidden("Unable to safely open connector file"))?;
+    }
+    let directory = std::fs::File::from(directory);
+    if !directory
+        .metadata()
+        .map_err(|_| AppError::bad_request("Unable to inspect connector file"))?
+        .is_file()
+    {
+        return Err(AppError::bad_request(
+            "Connector source must be a regular file",
+        ));
+    }
+    Ok(directory)
+}
+
+#[cfg(not(unix))]
+fn open_connector_file(_root: &str, _source: &str) -> Result<std::fs::File, AppError> {
+    Err(AppError::forbidden(
+        "Secure file connectors are unavailable on this platform",
+    ))
+}
+
+fn cleanup_remote_source(file: Option<tempfile::NamedTempFile>) {
+    drop(file);
 }
 
 fn connector_row_id(
@@ -2619,6 +2716,21 @@ fn validate_connector_access(
     Ok(())
 }
 
+fn validate_connector_access_for_state(
+    connector_type: &str,
+    config: &ConnectorConfig,
+    state: &AppState,
+) -> Result<(), AppError> {
+    if state.tenant_config.mode == crate::config::TenantMode::MultiTenant
+        && matches!(connector_type, "file" | "excel")
+    {
+        return Err(AppError::forbidden(
+            "File connectors are disabled in multi-tenant mode",
+        ));
+    }
+    validate_connector_access(connector_type, config, &state.hardening_config)
+}
+
 fn get_connector(connector_type: &str) -> Result<Box<dyn Connector>, AppError> {
     match connector_type {
         "postgres" => Ok(Box::new(PostgresConnector::new())),
@@ -2639,7 +2751,7 @@ pub(crate) async fn discover_schema(
 ) -> Result<Json<Value>, AppError> {
     let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
-    validate_connector_access(&connector_type, &config, &state.hardening_config)?;
+    validate_connector_access_for_state(&connector_type, &config, &state)?;
     let (config, cleanup) =
         prepare_remote_source(&connector_type, config, &state.hardening_config).await?;
     let schema_result = tokio::task::spawn_blocking(move || connector.discover_schema(&config))
@@ -2683,7 +2795,7 @@ pub(crate) async fn list_connector_tables(
 ) -> Result<Json<Value>, AppError> {
     let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
-    validate_connector_access(&connector_type, &config, &state.hardening_config)?;
+    validate_connector_access_for_state(&connector_type, &config, &state)?;
     let (config, cleanup) =
         prepare_remote_source(&connector_type, config, &state.hardening_config).await?;
     let tables_result = tokio::task::spawn_blocking(move || connector.list_tables(&config))
@@ -2702,7 +2814,7 @@ pub(crate) async fn ping_connector(
 ) -> Result<Json<Value>, AppError> {
     let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
-    validate_connector_access(&connector_type, &config, &state.hardening_config)?;
+    validate_connector_access_for_state(&connector_type, &config, &state)?;
     let (config, cleanup) =
         prepare_remote_source(&connector_type, config, &state.hardening_config).await?;
     let result = tokio::task::spawn_blocking(move || connector.list_tables(&config))
@@ -2723,7 +2835,7 @@ pub(crate) async fn preview_connector(
 ) -> Result<Json<Value>, AppError> {
     let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
-    validate_connector_access(&connector_type, &config, &state.hardening_config)?;
+    validate_connector_access_for_state(&connector_type, &config, &state)?;
     let limit = body
         .get("limit")
         .and_then(Value::as_u64)
@@ -2755,7 +2867,7 @@ pub(crate) async fn pull_data(
     ensure_source_writable(&state, &headers)?;
     let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
-    validate_connector_access(&connector_type, &config, &state.hardening_config)?;
+    validate_connector_access_for_state(&connector_type, &config, &state)?;
     let source_identity = config.source.clone();
     let query_identity = config.query.clone();
     let (config, cleanup) =
@@ -3252,10 +3364,13 @@ mod tests {
             mcp_config: config.mcp.clone(),
             auth_token: config.auth.token.clone(),
             backup_token: config.auth.backup_token.clone(),
+            admin_token: config.auth.admin_token.clone(),
             backup_root: config.server.backup_root.clone(),
             tenant_tokens: config.auth.tenant_tokens.clone(),
             auth_verifier: None,
-            allow_unauthenticated: config.auth.allow_unauthenticated,
+            allow_unauthenticated: config.auth.allow_unauthenticated
+                || (config.auth.token.is_empty()
+                    && config.tenant.mode == crate::config::TenantMode::Single),
             cluster_config: config.cluster.clone(),
             nlq_config: config.nlq.clone(),
             sync_config: config.sync.clone(),
@@ -3266,6 +3381,78 @@ mod tests {
     fn test_state_and_config() -> (Arc<AppState>, Config) {
         let config = Config::default();
         (state_for_config(&config), config)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connector_open_rejects_links_outside_root() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let inside = root.join("inside.csv");
+        let outside = directory.path().join("outside.csv");
+        std::fs::write(&inside, "public").unwrap();
+        std::fs::write(&outside, "private").unwrap();
+        let link = root.join("link.csv");
+        symlink(&outside, &link).unwrap();
+        assert!(open_connector_file(root.to_str().unwrap(), inside.to_str().unwrap()).is_ok());
+        assert!(open_connector_file(root.to_str().unwrap(), link.to_str().unwrap()).is_err());
+        assert!(open_connector_file(root.to_str().unwrap(), outside.to_str().unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_credentials_fail_closed_and_rest_can_be_disabled() {
+        let mut config = Config::default();
+        let mut state = state_for_config(&config);
+        Arc::get_mut(&mut state).unwrap().allow_unauthenticated = false;
+        let app = crate::server::build_router(state, &config);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clear-default-db")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        config.rest.enabled = false;
+        config.auth.allow_unauthenticated = true;
+        let app = crate::server::build_router(state_for_config(&config), &config);
+        for (path, expected) in [
+            ("/v1/collections", StatusCode::NOT_FOUND),
+            ("/healthz", StatusCode::OK),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn clearing_default_database_requires_an_admin_credential() {
+        let mut config = Config::default();
+        config.auth.token = "ordinary-token-long-enough".to_string();
+        config.auth.admin_token = "admin-token-long-enough".to_string();
+        let app = crate::server::build_router(state_for_config(&config), &config);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/clear-default-db")
+                    .header("authorization", "Bearer ordinary-token-long-enough")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
@@ -3584,6 +3771,7 @@ mod tests {
             mcp_config: config.mcp.clone(),
             auth_token: config.auth.token.clone(),
             backup_token: config.auth.backup_token.clone(),
+            admin_token: config.auth.admin_token.clone(),
             backup_root,
             tenant_tokens: config.auth.tenant_tokens.clone(),
             auth_verifier: None,

@@ -23,9 +23,15 @@ export async function* subscribeHttpEvents(
   }
   options.signal?.addEventListener("abort", abort, { once: true });
   const url = `${base.replace(/\/$/, "")}/events/subscribe?${new URLSearchParams({ stream, fromSequence: String(sequence) })}`;
+  const hasCredentials = new Headers(headers).has("authorization");
+  validateCredentialUrl(url, hasCredentials);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    const response = await fetch(url, { headers, signal: controller.signal });
+    const response = await fetch(url, {
+      headers,
+      signal: controller.signal,
+      redirect: hasCredentials ? "error" : "follow",
+    });
     if (!response.ok || !response.body) {
       throw new Error(`Event subscription failed (HTTP ${response.status})`);
     }
@@ -77,3 +83,5 @@ export async function* subscribeHttpEvents(
     }
   }
 }
+
+import { validateCredentialUrl } from "./credential-url.js";

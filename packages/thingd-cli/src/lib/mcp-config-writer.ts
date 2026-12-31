@@ -1,6 +1,7 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { dirname, join } from "node:path";
+import { replacePrivateFileSync } from "./private-files.js";
 
 export type McpServerConfig =
   { command: string; args: string[] } | { url: string; headers?: Record<string, string> };
@@ -48,7 +49,7 @@ export function updateClaudeDesktopConfig(config: McpServerConfig): ClaudeUpdate
     mcpServers.thingd = config;
     existing.mcpServers = mcpServers;
 
-    writeFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`, "utf-8");
+    replacePrivateFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`);
 
     return { updated: true, path: configPath };
   } catch (error) {
@@ -85,7 +86,7 @@ export function updateAntigravityConfig(config: McpServerConfig): ClaudeUpdateRe
         mcpServers.thingd = config;
         existing.mcpServers = mcpServers;
 
-        writeFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`, "utf-8");
+        replacePrivateFileSync(configPath, `${JSON.stringify(existing, null, 2)}\n`);
         updatedAny = true;
         pathsUpdated.push(configPath);
       } catch (error) {

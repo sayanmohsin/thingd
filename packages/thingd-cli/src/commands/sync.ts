@@ -1,3 +1,4 @@
+import { validateCredentialUrl } from "@thingd/sdk";
 import pc from "picocolors";
 import type { CliContext } from "../index.js";
 import { hasFlag, requiredFlag, stringFlag, writeJson } from "../index.js";
@@ -32,9 +33,10 @@ async function request<T>(url: string, token: string | undefined, init?: Request
     headers.set("Content-Type", "application/json");
   }
   if (token) {
+    validateCredentialUrl(url, true);
     headers.set("Authorization", `Bearer ${token}`);
   }
-  const response = await fetch(url, { ...init, headers });
+  const response = await fetch(url, { ...init, headers, redirect: token ? "error" : "follow" });
   const body = (await response.json()) as T & { data?: T; error?: unknown };
   if (!response.ok) {
     throw new Error(`${response.status}: ${JSON.stringify(body)}`);
@@ -166,6 +168,8 @@ export async function runSyncCommand(context: CliContext): Promise<void> {
       allowCloudTarget,
       targetConfirmed,
     };
+    validateCredentialUrl(config.localUrl, Boolean(config.localToken));
+    validateCredentialUrl(config.remoteUrl, Boolean(config.remoteToken));
     writeSyncConfig(config);
     writeJson(context.stdout, { configured: true, role: config.role, provider }, context.pretty);
     return;
@@ -201,7 +205,20 @@ export async function runSyncCommand(context: CliContext): Promise<void> {
     ]);
     writeJson(
       context.stdout,
-      { configured: true, config: normalized, source, target },
+      {
+        configured: true,
+        config: {
+          ...Object.fromEntries(
+            Object.entries(normalized).filter(
+              ([key]) => key !== "localToken" && key !== "remoteToken"
+            )
+          ),
+          hasLocalToken: Boolean(normalized.localToken),
+          hasRemoteToken: Boolean(normalized.remoteToken),
+        },
+        source,
+        target,
+      },
       context.pretty
     );
     return;

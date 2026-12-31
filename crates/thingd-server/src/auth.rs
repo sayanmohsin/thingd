@@ -15,6 +15,23 @@ use std::time::{Duration, Instant};
 
 use crate::server::AppState;
 
+pub(crate) fn credential_url_allowed(value: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    });
+    url.username().is_empty()
+        && url.password().is_none()
+        && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+}
+
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {
         return false;
@@ -73,8 +90,14 @@ impl AuthVerifier {
         if config.jwks_url.is_empty() || config.issuer.is_empty() || config.audience.is_empty() {
             return Err("tenant-jwt auth requires JWKS URL, issuer, and audience".into());
         }
+        if !credential_url_allowed(&config.jwks_url) {
+            return Err("JWKS URL requires HTTPS or HTTP loopback".into());
+        }
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|_| "Failed to initialize JWKS client")?,
             jwks_url: config.jwks_url.clone(),
             issuer: config.issuer.clone(),
             audience: config.audience.clone(),
@@ -195,9 +218,7 @@ pub(crate) async fn auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Result<Response, AppError> {
-    if (state.auth_token.is_empty()
-        && state.tenant_config.mode != crate::config::TenantMode::MultiTenant)
-        || req.method() == Method::OPTIONS
+    if req.method() == Method::OPTIONS
         || skip_auth_for_path(req.uri().path(), &state.tenant_config.mode)
     {
         return Ok(next.run(req).await);
@@ -249,7 +270,7 @@ pub(crate) async fn auth_middleware(
         };
 
         match provided {
-            Some(p) if constant_time_eq(&p, expected_token) => {},
+            Some(p) if !expected_token.is_empty() && constant_time_eq(&p, expected_token) => {},
             _ if state.allow_unauthenticated => {
                 tracing::warn!("No valid auth token, but allow_unauthenticated is set");
             },
@@ -399,6 +420,7 @@ mod tests {
             mcp_config: config.mcp,
             auth_token: config.auth.token.clone(),
             backup_token: config.auth.backup_token.clone(),
+            admin_token: config.auth.admin_token.clone(),
             backup_root: config.server.backup_root.clone(),
             tenant_tokens: config.auth.tenant_tokens.clone(),
             auth_verifier: Some(Arc::new(

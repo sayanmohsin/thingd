@@ -19,6 +19,7 @@ import {
   resolveCloudUrl,
   writeCloudConfig,
 } from "./lib/cloud-config.js";
+import { writePrivateFileSync } from "./lib/private-files.js";
 import { logoText } from "./logo.js";
 import { defaultThingdDbPath } from "./paths.js";
 
@@ -1617,7 +1618,7 @@ async function launchEditor(f: FormField) {
   }
   console.clear();
 
-  const tmpFile = path.join(os.tmpdir(), `thingd-edit-${Date.now()}.json`);
+  let tmpDirectory: string | undefined;
   let initialContent = "";
   if (f.value && f.value !== "") {
     try {
@@ -1628,31 +1629,41 @@ async function launchEditor(f: FormField) {
   } else {
     initialContent = "{\n  \n}\n";
   }
-  fs.writeFileSync(tmpFile, initialContent);
-
-  const editor = process.env.EDITOR || "vim";
-
-  await new Promise<void>((resolve) => {
-    const child = spawn(editor, [tmpFile], { stdio: "inherit" });
-    child.on("exit", () => resolve());
-    child.on("error", (err) => {
-      console.error("Failed to start editor:", err);
-      setTimeout(() => resolve(), 2000);
-    });
-  });
-
   try {
-    const newContent = fs.readFileSync(tmpFile, "utf-8");
-    f.value = newContent.trim();
-  } catch (_e) {}
-
-  if (process.stdin.isTTY) {
-    process.stdin.setRawMode(true);
+    tmpDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "thingd-edit-"));
+    const tmpFile = path.join(tmpDirectory, "object.json");
+    fs.writeFileSync(tmpFile, initialContent, { flag: "wx", mode: 0o600 });
+    const editor = process.env.EDITOR || "vim";
+    const edited = await new Promise<boolean>((resolve) => {
+      const child = spawn(editor, [tmpFile], { stdio: "inherit" });
+      child.on("exit", (code) => resolve(code === 0));
+      child.on("error", (err) => {
+        console.error("Failed to start editor:", err);
+        resolve(false);
+      });
+    });
+    if (edited) {
+      const fd = fs.openSync(tmpFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        if (fs.fstatSync(fd).isFile()) {
+          f.value = fs.readFileSync(fd, "utf-8").trim();
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } finally {
+    if (tmpDirectory) {
+      fs.rmSync(tmpDirectory, { recursive: true, force: true });
+    }
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+    }
+    if (keypressHandler) {
+      process.stdin.on("keypress", keypressHandler);
+    }
+    draw();
   }
-  if (keypressHandler) {
-    process.stdin.on("keypress", keypressHandler);
-  }
-  draw();
 }
 
 function parsePayload(str: string): Record<string, unknown> {
@@ -2613,7 +2624,7 @@ async function handleExport(selected: TreeNode | undefined) {
       }
       const objs = await db.listObjects(colName);
       const lines = objs.map((o) => JSON.stringify(o)).join("\n");
-      await fs.promises.writeFile(filePath, lines, "utf-8");
+      writePrivateFileSync(filePath, lines);
       addToast(`Exported ${objs.length} objects to ${filePath}`);
     }
   );

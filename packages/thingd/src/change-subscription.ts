@@ -184,11 +184,14 @@ export async function* subscribeHttpChanges(
     params.set("stream", options.stream);
   }
   const url = `${base.replace(/\/$/, "")}/changes/subscribe?${params}`;
+  const hasCredentials = new Headers(headers).has("authorization");
+  validateCredentialUrl(url, hasCredentials);
   let cursor = options.cursor;
   while (!options.signal?.aborted) {
     let response: Response;
     try {
       response = await fetch(url, {
+        redirect: hasCredentials ? "error" : "follow",
         headers: {
           ...headers,
           ...(cursor ? { "last-event-id": `${cursor.generation}:${cursor.position}` } : {}),
@@ -271,3 +274,5 @@ export async function* subscribeHttpChanges(
     await pause(options.signal);
   }
 }
+
+import { validateCredentialUrl } from "./credential-url.js";

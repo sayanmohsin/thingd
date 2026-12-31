@@ -21,7 +21,13 @@
   ];
 
   // Auth Key Gate
-  let authToken = localStorage.getItem('thingd_auth_token') || '';
+  const launchToken = new URLSearchParams(window.location.hash.slice(1)).get('access_token');
+  if (launchToken) {
+    sessionStorage.setItem('thingd_dashboard_token', launchToken);
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  }
+  let authToken = sessionStorage.getItem('thingd_dashboard_token') || '';
+  localStorage.removeItem('thingd_auth_token');
   let authGateActive = false;
   let inputAuthToken = '';
 
@@ -228,7 +234,7 @@
       return;
     }
     authToken = inputAuthToken.trim();
-    localStorage.setItem('thingd_auth_token', authToken);
+    sessionStorage.setItem('thingd_dashboard_token', authToken);
     authGateActive = false;
     showToast('Token registered successfully.', 'success');
     logDiagnostic('Custom security authorization key set.');
@@ -238,7 +244,7 @@
   // Log out handler
   function handleLogout() {
     authToken = '';
-    localStorage.removeItem('thingd_auth_token');
+    sessionStorage.removeItem('thingd_dashboard_token');
     authGateActive = true;
     showToast('Secure session logged out.', 'info');
   }
@@ -676,7 +682,7 @@
     try {
       const response = await fetch('/api/nlq', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
         body: JSON.stringify({
           question,
           collection: nlqCollection || undefined,

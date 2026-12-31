@@ -132,14 +132,8 @@ fn emit_audit_event(
     if !state.mcp_config.audit {
         return;
     }
-    let actor = args
-        .get("actor")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.mcp_config.audit_actor);
-    let source = args
-        .get("source")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&state.mcp_config.audit_source);
+    let actor = &state.mcp_config.audit_actor;
+    let source = &state.mcp_config.audit_source;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -147,6 +141,8 @@ fn emit_audit_event(
         "tool": tool_name,
         "actor": actor,
         "source": source,
+        "reportedActor": args.get("actor").and_then(|v| v.as_str()),
+        "reportedSource": args.get("source").and_then(|v| v.as_str()),
         "timestamp": now,
         "result": result,
     });
@@ -1839,7 +1835,15 @@ fn handle_thing_count_objects(
 ) -> Result<Value, AppError> {
     let e = state.pool.get_reader(db_path);
     let g = e.lock();
-    let count = g.count_objects()?;
+    let count = if state.mcp_config.collection_allowlist.is_empty() {
+        g.count_objects()?
+    } else {
+        let mut count = 0u64;
+        for collection in &state.mcp_config.collection_allowlist {
+            count = count.saturating_add(g.count_objects_in_collection(collection)?);
+        }
+        count
+    };
     Ok(json!({ "content": [{ "type": "text", "text": count.to_string() }] }))
 }
 
@@ -2002,7 +2006,11 @@ fn handle_thing_list_indexes(
 ) -> Result<Value, AppError> {
     let e = state.pool.get_writer(db_path);
     let g = e.lock();
-    let indexes = g.list_indexes()?;
+    let mut indexes = g.list_indexes()?;
+    if !state.mcp_config.collection_allowlist.is_empty() {
+        indexes
+            .retain(|(collection, _)| state.mcp_config.collection_allowlist.contains(collection));
+    }
     Ok(
         json!({ "content": [{ "type": "text", "text": serde_json::to_string(&indexes).unwrap_or_default() }] }),
     )
@@ -3074,10 +3082,11 @@ mod tests {
             mcp_config: config.mcp,
             auth_token: config.auth.token,
             backup_token: config.auth.backup_token,
+            admin_token: config.auth.admin_token,
             backup_root: config.server.backup_root,
             tenant_tokens: config.auth.tenant_tokens,
             auth_verifier: None,
-            allow_unauthenticated: config.auth.allow_unauthenticated,
+            allow_unauthenticated: true,
             cluster_config: config.cluster,
             nlq_config: config.nlq,
             sync_config: config.sync,
@@ -4111,10 +4120,11 @@ mod tests {
             mcp_config: config.mcp,
             auth_token: config.auth.token,
             backup_token: config.auth.backup_token,
+            admin_token: config.auth.admin_token,
             backup_root: config.server.backup_root,
             tenant_tokens: config.auth.tenant_tokens,
             auth_verifier: None,
-            allow_unauthenticated: config.auth.allow_unauthenticated,
+            allow_unauthenticated: true,
             cluster_config: config.cluster,
             nlq_config: config.nlq,
             sync_config: config.sync,
@@ -4138,6 +4148,23 @@ mod tests {
                     r#"{"text":"shared-secret-token private"}"#,
                 ))
                 .unwrap();
+            guard.create_index("public_notes", "text").unwrap();
+            guard.create_index("private_secrets", "text").unwrap();
+        }
+
+        for (tool, expected) in [
+            ("thing_count_objects", "1"),
+            ("thing_list_indexes", r#"[["public_notes","text"]]"#),
+        ] {
+            let (_, response) = call_mcp_with(
+                &state,
+                json!({
+                    "jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                    "params": { "name": tool, "arguments": {} }
+                }),
+            )
+            .await;
+            assert_eq!(response["result"]["content"][0]["text"], expected);
         }
 
         let (_status, search_res) = call_mcp_with(

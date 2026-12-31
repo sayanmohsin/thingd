@@ -60,13 +60,15 @@ export async function appendMcpAuditEvent(
     return;
   }
 
-  const actor = event.metadata?.actor ?? options.actor;
-  const source = event.metadata?.source ?? options.source;
+  const actor = options.actor;
+  const source = options.source;
   const auditEvent: MemoryEvent = {
     type: `mcp.${event.action}`,
     text: `MCP ${event.action} by ${actor}`,
     actor,
     source,
+    reportedActor: event.metadata?.actor,
+    reportedSource: event.metadata?.source,
     target: event.target,
     result: event.result,
     at: new Date().toISOString(),

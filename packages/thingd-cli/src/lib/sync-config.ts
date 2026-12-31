@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { replacePrivateFileSync } from "./private-files.js";
 
 export type SyncRole = "source" | "replica";
 
@@ -36,7 +37,7 @@ export function readSyncConfig(): SyncConfig | null {
 export function writeSyncConfig(config: SyncConfig): void {
   const path = syncConfigPath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+  replacePrivateFileSync(path, `${JSON.stringify(config, null, 2)}\n`);
 }
 
 export function removeSyncConfig(): void {

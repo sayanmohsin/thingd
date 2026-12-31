@@ -76,7 +76,13 @@ fn create_shadow_restore_staging_path(destination: &Path) -> ThingdResult<PathBu
             ".{name}.thingd-restore-{}-{sequence}",
             std::process::id()
         ));
-        match std::fs::create_dir(&staging) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&staging) {
             Ok(()) => return Ok(staging),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
             Err(_) => {

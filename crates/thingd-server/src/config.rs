@@ -276,6 +276,9 @@ pub(crate) struct AuthConfig {
     /// Separate internal credential required by physical checkpoint endpoints.
     #[serde(default)]
     pub backup_token: String,
+    /// Separate credential for clearing the default database.
+    #[serde(default)]
+    pub admin_token: String,
     #[serde(default)]
     pub allow_unauthenticated: bool,
     #[serde(default)]
@@ -736,6 +739,9 @@ impl Config {
         if let Ok(v) = std::env::var("THINGD_BACKUP_TOKEN") {
             self.auth.backup_token = v;
         }
+        if let Ok(v) = std::env::var("THINGD_ADMIN_TOKEN") {
+            self.auth.admin_token = v;
+        }
         if let Ok(v) = std::env::var("THINGD_AUTH_MODE") {
             self.auth.mode = match v.as_str() {
                 "tenant-jwt" => AuthMode::TenantJwt,
@@ -872,6 +878,9 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if !self.auth.admin_token.is_empty() && self.auth.admin_token.len() < 16 {
+            return Err("auth.admin_token must be at least 16 characters when configured".into());
+        }
         if let Ok(value) = std::env::var("THINGD_CHANGE_RETENTION_GROUPS")
             && !value.parse::<u64>().is_ok_and(|groups| groups <= 100_000)
         {
@@ -881,7 +890,7 @@ impl Config {
             return Err("server.port must be between 1 and 65535".into());
         }
         if !self.auth.allow_unauthenticated
-            && !self.auth.token.is_empty()
+            && self.tenant.mode == TenantMode::Single
             && self.auth.token.len() < 16
         {
             return Err(
@@ -1044,15 +1053,11 @@ mod tests {
     }
 
     #[test]
-    fn allows_empty_token() {
+    fn rejects_empty_token_when_authentication_is_required() {
         let mut config = Config::default();
         config.auth.allow_unauthenticated = false;
         config.auth.token = String::new();
-        assert!(
-            config.validate().is_ok(),
-            "expected ok for empty token, got: {:?}",
-            config.validate().err()
-        );
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -1133,6 +1138,7 @@ mod tests {
     #[test]
     fn requires_follower_leader_url() {
         let mut config = Config::default();
+        config.auth.token = "test-token-long-enough".to_string();
         config.cluster.mode = ClusterMode::Follower;
         config.cluster.leader_url = String::new();
         assert!(config.validate().is_err());
@@ -1148,6 +1154,7 @@ mod tests {
     #[test]
     fn requires_leader_advertise_url() {
         let mut config = Config::default();
+        config.auth.token = "test-token-long-enough".to_string();
         config.cluster.mode = ClusterMode::Leader;
         config.cluster.advertise_url = String::new();
         assert!(config.validate().is_err());
@@ -1175,8 +1182,10 @@ mod tests {
     }
 
     #[test]
-    fn valid_default_config_passes() {
-        let config = Config::default();
+    fn default_config_requires_credentials() {
+        let mut config = Config::default();
+        assert!(config.validate().is_err());
+        config.auth.token = "test-token-long-enough".to_string();
         assert!(config.validate().is_ok());
     }
 

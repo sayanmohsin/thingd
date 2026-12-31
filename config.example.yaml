@@ -18,7 +18,7 @@ server:
 
 auth:
   # Bearer token for API authentication. Minimum 16 characters when
-  # allow_unauthenticated is false. Empty string = no auth.
+  # allow_unauthenticated is false. Empty tokens require explicit unauthenticated mode.
   token: ""
   # When true, requests without a valid token are still allowed
   allow_unauthenticated: true

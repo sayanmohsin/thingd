@@ -5380,8 +5380,10 @@ fn replay_wal(
             return Err(Error::message("invalid ThingDB WAL magic"));
         }
         cursor += WAL_MAGIC.len();
-        let frame_len = read_u64(&bytes, &mut cursor)? as usize;
-        if frame_len < 12 {
+        let frame_len: usize = read_u64(&bytes, &mut cursor)?
+            .try_into()
+            .map_err(|_| Error::message("ThingDB WAL frame is too large"))?;
+        if frame_len < 16 {
             return Err(Error::message("invalid ThingDB WAL frame length"));
         }
         if frame_len > bytes.len().saturating_sub(cursor) {
@@ -5390,20 +5392,24 @@ fn replay_wal(
         let frame_end = cursor + frame_len;
         let sequence = read_u64(&bytes, &mut cursor)?;
         let count = read_u32(&bytes, &mut cursor)? as usize;
-        let mut operations = Vec::with_capacity(count);
+        let checksum_offset = frame_end - 4;
+        if count > checksum_offset.saturating_sub(cursor) / 17 {
+            return Err(Error::message("invalid ThingDB WAL operation count"));
+        }
+        let mut operations = Vec::new();
+        operations
+            .try_reserve(count)
+            .map_err(|_| Error::message("ThingDB WAL allocation failed"))?;
         for _ in 0..count {
-            let kind = read_byte(&bytes, &mut cursor)?;
-            let key = read_bytes(&bytes, &mut cursor)?;
-            let value = read_bytes(&bytes, &mut cursor)?;
+            let kind = read_byte(&bytes[..checksum_offset], &mut cursor)?;
+            let key = read_bytes(&bytes[..checksum_offset], &mut cursor)?;
+            let value = read_bytes(&bytes[..checksum_offset], &mut cursor)?;
             operations.push(match kind {
                 1 => Operation::Put { key, value },
                 2 => Operation::Delete { key },
                 _ => return Err(Error::message("invalid ThingDB WAL operation")),
             });
         }
-        let checksum_offset = frame_end
-            .checked_sub(4)
-            .ok_or_else(|| Error::message("invalid ThingDB WAL frame"))?;
         if cursor != checksum_offset {
             return Err(Error::message("invalid ThingDB WAL payload length"));
         }
@@ -5646,8 +5652,16 @@ fn read_table_index(path: &Path) -> Result<(u64, Vec<TableIndexEntry>, bool, Vec
     let is_v3 = version == TABLE_MAGIC_V3;
     let mut cursor = TABLE_MAGIC.len();
     let sequence = read_u64(&bytes, &mut cursor)?;
-    let count = read_u64(&bytes, &mut cursor)? as usize;
-    let mut entries = Vec::with_capacity(count);
+    let count: usize = read_u64(&bytes, &mut cursor)?
+        .try_into()
+        .map_err(|_| Error::message("ThingDB table record count is too large"))?;
+    if count > bytes.len().saturating_sub(cursor) / 13 {
+        return Err(Error::message("invalid ThingDB table record count"));
+    }
+    let mut entries = Vec::new();
+    entries
+        .try_reserve(count)
+        .map_err(|_| Error::message("ThingDB table allocation failed"))?;
     for _ in 0..count {
         if is_v3
             && bytes.get(cursor..cursor + TABLE_FOOTER_MAGIC.len())
@@ -5733,11 +5747,19 @@ fn validate_table_footer(bytes: &[u8], footer_start: usize) -> Result<Vec<TableB
         return Err(Error::message("invalid ThingDB table footer"));
     }
     cursor += TABLE_FOOTER_MAGIC.len();
-    let block_count = read_u64(bytes, &mut cursor)? as usize;
+    let block_count: usize = read_u64(bytes, &mut cursor)?
+        .try_into()
+        .map_err(|_| Error::message("ThingDB table block count is too large"))?;
+    if block_count > bytes.len().saturating_sub(cursor) / 36 {
+        return Err(Error::message("invalid ThingDB table block count"));
+    }
     let mut previous_offset = None;
     let mut previous_end = None;
     let data_start = (TABLE_MAGIC_V3.len() + 16) as u64;
-    let mut blocks = Vec::with_capacity(block_count);
+    let mut blocks = Vec::new();
+    blocks
+        .try_reserve(block_count)
+        .map_err(|_| Error::message("ThingDB block allocation failed"))?;
     for _ in 0..block_count {
         let offset = read_u64(bytes, &mut cursor)?;
         let length = read_u64(bytes, &mut cursor)?;
@@ -6155,6 +6177,35 @@ fn skip_bytes(bytes: &[u8], cursor: &mut usize) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs::OpenOptions;
+
+    #[test]
+    fn rejects_impossible_table_and_footer_counts_before_allocating() {
+        let directory = tempfile::tempdir().unwrap();
+        let table = directory.path().join("invalid-table");
+        let mut bytes = TABLE_MAGIC_V3.to_vec();
+        bytes.extend_from_slice(&0u64.to_be_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_be_bytes());
+        std::fs::write(&table, &bytes).unwrap();
+        assert!(read_table_index(&table).is_err());
+
+        let mut footer = TABLE_FOOTER_MAGIC.to_vec();
+        footer.extend_from_slice(&u64::MAX.to_be_bytes());
+        assert!(validate_table_footer(&footer, 0).is_err());
+    }
+
+    #[test]
+    fn rejects_impossible_wal_operation_count_before_allocating() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("invalid-wal");
+        let mut bytes = WAL_MAGIC.to_vec();
+        bytes.extend_from_slice(&16u64.to_be_bytes());
+        bytes.extend_from_slice(&1u64.to_be_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut wal = OpenOptions::new().read(true).open(path).unwrap();
+        assert!(replay_wal(&mut wal, 0, &mut BTreeMap::new()).is_err());
+    }
 
     #[test]
     fn in_memory_database_is_ordered_atomic_and_non_durable() {

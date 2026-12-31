@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { type CliContext, requiredFlag, requiredToken, writeJson } from "../index.js";
 import {
@@ -64,23 +64,33 @@ export async function runCloudAssets(context: CliContext): Promise<void> {
   }
 
   const filePath = resolve(requiredFlag(context.parsed, "file"));
-  if (!existsSync(filePath)) {
-    throw new Error(`Asset file not found: ${filePath}`);
-  }
-  if (!lstatSync(filePath).isFile()) {
-    throw new Error("Asset path must refer to a regular file, not a symlink or directory");
-  }
   const extension = filePath.slice(filePath.lastIndexOf(".")).toLowerCase();
   const contentType = MIME_BY_EXTENSION[extension];
   if (!contentType) {
     throw new Error("Supported asset files: .webp, .png, .jpg, .jpeg");
   }
-  if (lstatSync(filePath).size > 2 * 1024 * 1024) {
-    throw new Error("Asset exceeds the current 2 MiB Cloud upload limit");
-  }
-  const bytes = readFileSync(filePath);
-  if (bytes.byteLength > 2 * 1024 * 1024) {
-    throw new Error("Asset exceeds the current 2 MiB Cloud upload limit");
+  const fd = openSync(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let bytes: Buffer;
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+      throw new Error("Asset must be a regular file within the 2 MiB Cloud upload limit");
+    }
+    const buffer = Buffer.alloc(2 * 1024 * 1024 + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const read = readSync(fd, buffer, size, buffer.length - size, null);
+      if (read === 0) {
+        break;
+      }
+      size += read;
+    }
+    if (size > 2 * 1024 * 1024) {
+      throw new Error("Asset exceeds the current 2 MiB Cloud upload limit");
+    }
+    bytes = buffer.subarray(0, size);
+  } finally {
+    closeSync(fd);
   }
   const sha256 = createHash("sha256").update(bytes).digest("hex");
   const signatureValid =

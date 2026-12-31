@@ -2,6 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { decodeAtomicWriteResult } from "../atomic-write.js";
+import { validateCredentialUrl } from "../credential-url.js";
 import { normalizeQueueJob } from "../queue-record.js";
 import type {
   AtomicWriteRequest,
@@ -53,15 +54,19 @@ export class CloudThingStore implements ThingStore {
       name: options.clientName ?? "thingd-node-sdk",
       version: options.clientVersion ?? SDK_VERSION,
     });
-    const transport = new StreamableHTTPClientTransport(new URL(resolveMcpUrl(options.url)), {
-      requestInit: options.authToken
-        ? {
-            headers: {
-              Authorization: `Bearer ${options.authToken}`,
-            },
-          }
-        : undefined,
-    });
+    const transport = new StreamableHTTPClientTransport(
+      validateCredentialUrl(resolveMcpUrl(options.url), Boolean(options.authToken)),
+      {
+        requestInit: options.authToken
+          ? {
+              redirect: "error",
+              headers: {
+                Authorization: `Bearer ${options.authToken}`,
+              },
+            }
+          : undefined,
+      }
+    );
 
     await client.connect(transport);
 
@@ -88,10 +93,16 @@ export class CloudThingStore implements ThingStore {
       version: this.connectOptions.clientVersion ?? SDK_VERSION,
     });
     const transport = new StreamableHTTPClientTransport(
-      new URL(resolveMcpUrl(this.connectOptions.url)),
+      validateCredentialUrl(
+        resolveMcpUrl(this.connectOptions.url),
+        Boolean(this.connectOptions.authToken)
+      ),
       {
         requestInit: this.connectOptions.authToken
-          ? { headers: { Authorization: `Bearer ${this.connectOptions.authToken}` } }
+          ? {
+              redirect: "error",
+              headers: { Authorization: `Bearer ${this.connectOptions.authToken}` },
+            }
           : undefined,
       }
     );
@@ -432,6 +443,7 @@ export class CloudThingStore implements ThingStore {
 
   private restBaseUrl(): string {
     const url = resolveMcpUrl(this.connectOptions.url);
+    validateCredentialUrl(url, Boolean(this.connectOptions.authToken));
     return url.replace(/\/mcp$/, "");
   }
 
@@ -448,6 +460,7 @@ export class CloudThingStore implements ThingStore {
     const timeout = setTimeout(() => controller.abort(), 30_000);
     try {
       const res = await fetch(`${base}${path}`, {
+        redirect: this.connectOptions.authToken ? "error" : "follow",
         headers: this.authHeaders(),
         signal: controller.signal,
       });
@@ -466,6 +479,7 @@ export class CloudThingStore implements ThingStore {
     const timeout = setTimeout(() => controller.abort(), 30_000);
     try {
       const res = await fetch(`${base}${path}`, {
+        redirect: this.connectOptions.authToken ? "error" : "follow",
         method: "POST",
         headers: { ...this.authHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify(body),
@@ -486,6 +500,7 @@ export class CloudThingStore implements ThingStore {
     const timeout = setTimeout(() => controller.abort(), 30_000);
     try {
       const res = await fetch(`${base}${path}`, {
+        redirect: this.connectOptions.authToken ? "error" : "follow",
         method: "DELETE",
         headers: this.authHeaders(),
         signal: controller.signal,

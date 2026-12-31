@@ -1,5 +1,6 @@
 import { decodeAtomicWriteResult } from "../atomic-write.js";
 import { type ChangeSubscriptionOptions, subscribeHttpChanges } from "../change-subscription.js";
+import { validateCredentialUrl } from "../credential-url.js";
 import { normalizeQueueJob } from "../queue-record.js";
 import type {
   MigrationRecord,
@@ -88,7 +89,9 @@ export class HttpThingStore implements ThingStore {
     return new HttpThingStore(options);
   }
 
-  constructor(private readonly options: HttpThingStoreOptions) {}
+  constructor(private readonly options: HttpThingStoreOptions) {
+    validateCredentialUrl(options.url, Boolean(options.authToken));
+  }
 
   async shadowStatus(): Promise<ThingDShadowStatus | null> {
     const diagnostics = await this.request<{ shadow?: ThingDShadowStatus | null }>(
@@ -104,6 +107,7 @@ export class HttpThingStore implements ThingStore {
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    validateCredentialUrl(this.base, Boolean(this.options.authToken));
     const headers: Record<string, string> = {};
     if (body) {
       headers["content-type"] = "application/json";
@@ -117,6 +121,7 @@ export class HttpThingStore implements ThingStore {
     const res = await fetch(`${this.base}${path}`, {
       method,
       headers,
+      redirect: this.options.authToken ? "error" : "follow",
       body: body ? JSON.stringify(body) : undefined,
     });
     if (!res.ok) {

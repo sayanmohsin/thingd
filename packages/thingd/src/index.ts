@@ -2,6 +2,7 @@
 
 export * from "./change-subscription.js";
 export { MCP_TOOL_COUNT } from "./constants.js";
+export { validateCredentialUrl } from "./credential-url.js";
 export {
   type EventListenerOptions,
   type EventListenerSource,

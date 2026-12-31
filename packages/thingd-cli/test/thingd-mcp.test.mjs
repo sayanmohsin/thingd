@@ -173,8 +173,10 @@ test("writes audit events for MCP mutations", async () => {
 
   assert.equal(events.length, 1);
   assert.equal(events[0].type, "mcp.objects.put");
-  assert.equal(events[0].actor, "test-agent");
-  assert.equal(events[0].source, "unit-test");
+  assert.equal(events[0].actor, "mcp-client");
+  assert.equal(events[0].source, "thingd-mcp");
+  assert.equal(events[0].reportedActor, "test-agent");
+  assert.equal(events[0].reportedSource, "unit-test");
   assert.deepEqual(events[0].target, {
     collection: "decisions",
     id: "audit-events",

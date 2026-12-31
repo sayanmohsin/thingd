@@ -24,6 +24,7 @@ pub(crate) struct AppState {
     pub mcp_config: McpConfig,
     pub auth_token: String,
     pub backup_token: String,
+    pub admin_token: String,
     pub backup_root: String,
     pub tenant_tokens: std::collections::HashMap<String, String>,
     pub auth_verifier: Option<Arc<AuthVerifier>>,
@@ -40,7 +41,9 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(rest::health))
         .route("/ready", get(rest::ready))
-        .route("/metrics", get(rest::metrics))
+        .route("/metrics", get(rest::metrics));
+    if config.rest.enabled {
+        router = router
         .route("/v1/diagnostics", get(rest::diagnostics))
         .route("/v1/health", get(rest::health))
         .route("/v1/counts/objects", get(rest::count_objects))
@@ -154,10 +157,12 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
             post(rest::preview_connector),
         )
         .route("/v1/connectors/{type}/pull", post(rest::pull_data))
-        // MCP
-        .route("/mcp", post(crate::mcp::handle_mcp_request))
         // NLQ
-        .route("/v1/nlq", post(rest::nlq_query))
+        .route("/v1/nlq", post(rest::nlq_query));
+    }
+    let mut router = router
+        // MCP remains available independently of REST.
+        .route("/mcp", post(crate::mcp::handle_mcp_request))
         // Admin
         .route("/admin/clear-default-db", post(rest::clear_default_db))
         .route("/admin/retention", post(rest::retention))
@@ -187,11 +192,8 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
             .into_inner(),
     );
 
-    // Wire auth middleware when a token is configured and unauthenticated access is not allowed
-    if !config.auth.allow_unauthenticated
-        && (!config.auth.token.is_empty()
-            || config.tenant.mode == crate::config::TenantMode::MultiTenant)
-    {
+    // Authentication policy applies even when credentials are missing.
+    if !config.auth.allow_unauthenticated {
         router = router.layer(middleware::from_fn_with_state(
             state_for_auth,
             auth_middleware,
@@ -243,6 +245,8 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
                 header::HeaderName::from_static("last-event-id"),
                 header::HeaderName::from_static("mcp-protocol-version"),
                 header::HeaderName::from_static("x-tenant-id"),
+                header::HeaderName::from_static("x-thingd-admin-token"),
+                header::HeaderName::from_static("x-thingd-backup-token"),
             ])
             .max_age(Duration::from_secs(config.hardening.cors_max_age_secs));
         router = router.layer(cors);
