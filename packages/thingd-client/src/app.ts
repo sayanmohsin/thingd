@@ -205,6 +205,7 @@ export class ThingdAppClient {
     let response: Response;
     try {
       response = await this.fetcher(`${this.base}${path}`, {
+        redirect: "error",
         method,
         headers,
         body: body === undefined ? undefined : JSON.stringify(body),

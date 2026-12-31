@@ -746,7 +746,13 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async () => jsonResult(await db.countObjects())
+    async () => {
+      if (allowlist) {
+        const counts = await Promise.all([...allowlist].map((c) => db.countObjectsInCollection(c)));
+        return jsonResult(counts.reduce((sum, count) => sum + count, 0));
+      }
+      return jsonResult(await db.countObjects());
+    }
   );
 
   server.registerTool(
@@ -765,7 +771,10 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async ({ collection }) => jsonResult(await db.countObjectsInCollection(collection))
+    async ({ collection }) => {
+      assertCollectionAllowed(collection);
+      return jsonResult(await db.countObjectsInCollection(collection));
+    }
   );
 
   server.registerTool(
@@ -894,6 +903,8 @@ export function registerThingdTools(
       },
     },
     async ({ collection, field, unique }) => {
+      assertWriteAllowed();
+      assertCollectionAllowed(collection);
       if (unique) {
         await db.createUniqueIndex(collection, field);
       } else {
@@ -919,8 +930,11 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async ({ collection, field }) =>
-      jsonResult({ deleted: await db.deleteIndex(collection, field) })
+    async ({ collection, field }) => {
+      assertWriteAllowed();
+      assertCollectionAllowed(collection);
+      return jsonResult({ deleted: await db.deleteIndex(collection, field) });
+    }
   );
 
   server.registerTool(
@@ -937,7 +951,12 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async () => jsonResult(await db.listIndexes())
+    async () => {
+      const indexes = await db.listIndexes();
+      return jsonResult(
+        allowlist ? indexes.filter(([collection]) => allowlist.has(collection)) : indexes
+      );
+    }
   );
 
   server.registerTool(
@@ -1089,7 +1108,10 @@ export function registerThingdTools(
         openWorldHint: false,
       },
     },
-    async ({ collection, ids }) => jsonResult(await db.getBatch(collection, ids))
+    async ({ collection, ids }) => {
+      assertCollectionAllowed(collection);
+      return jsonResult(await db.getBatch(collection, ids));
+    }
   );
 
   server.registerTool(

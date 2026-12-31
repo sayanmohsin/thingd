@@ -1,11 +1,5 @@
 import { once } from "node:events";
-import {
-  createReadStream,
-  createWriteStream,
-  existsSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
@@ -20,6 +14,7 @@ import type {
   StoredMemoryEvent,
   StoredMemoryObject,
 } from "@thingd/sdk";
+import { validateCredentialUrl } from "@thingd/sdk";
 import {
   type CliContext,
   hasFlag,
@@ -29,6 +24,7 @@ import {
   withDb,
   writeJson,
 } from "./index.js";
+import { createPrivateWriteStream, writePrivateFileSync } from "./lib/private-files.js";
 
 const SIDECAR_DEFAULT_URL = "http://localhost:8757";
 
@@ -138,7 +134,7 @@ export async function runExport(context: CliContext): Promise<void> {
       });
     }
 
-    writeFileSync(resolve(outPath), `${lines.join("\n")}\n`, "utf8");
+    writePrivateFileSync(resolve(outPath), `${lines.join("\n")}\n`);
     writeJson(context.stdout, { success: true, count: lines.length, out: outPath }, context.pretty);
   });
 }
@@ -234,15 +230,18 @@ export async function runImport(context: CliContext): Promise<void> {
 // ── DB import helpers ──────────────────────────────────────────────────
 
 function resolveSidecarUrl(context: CliContext): string {
+  const token = stringFlag(context.parsed, "auth-token") ?? context.env.THINGD_AUTH_TOKEN;
   const flag = stringFlag(context.parsed, "sidecar");
   if (flag) {
-    return flag.replace(/\/$/, "");
+    return validateCredentialUrl(flag.replace(/\/$/, ""), Boolean(token))
+      .toString()
+      .replace(/\/$/, "");
   }
   const envUrl = context.env.THINGD_URL;
   if (envUrl) {
     const normalized = envUrl.replace(/\/$/, "");
     if (normalized.startsWith("http://") || normalized.startsWith("https://")) {
-      return normalized;
+      return validateCredentialUrl(normalized, Boolean(token)).toString().replace(/\/$/, "");
     }
   }
   return SIDECAR_DEFAULT_URL;
@@ -325,6 +324,7 @@ async function callConnectorSchema(
   headers: Record<string, string>
 ): Promise<ConnectorSchema> {
   const res = await fetch(`${url}/v1/connectors/${type}/schema`, {
+    redirect: "error",
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({ auth, query }),
@@ -350,6 +350,7 @@ async function callConnectorPull(
   headers: Record<string, string>
 ): Promise<ConnectorPullResult> {
   const res = await fetch(`${url}/v1/connectors/${type}/pull`, {
+    redirect: "error",
     method: "POST",
     headers: { "Content-Type": "application/json", ...headers },
     body: JSON.stringify({
@@ -383,7 +384,7 @@ async function runImportDb(
 
   // Verify sidecar is reachable
   try {
-    const healthRes = await fetch(`${sidecarUrl}/v1/health`, { headers });
+    const healthRes = await fetch(`${sidecarUrl}/v1/health`, { headers, redirect: "error" });
     if (!healthRes.ok) {
       throw new Error(`Sidecar returned HTTP ${healthRes.status}`);
     }
@@ -451,7 +452,7 @@ export async function runSnapshot(context: CliContext): Promise<void> {
   if (subCommand === "create") {
     const outPath = requiredFlag(context.parsed, "out");
     await withDb(context, async (db) => {
-      const output = createWriteStream(resolve(outPath), "utf8");
+      const output = createPrivateWriteStream(resolve(outPath));
       const writeRecord = async (record: unknown): Promise<void> => {
         if (!output.write(`${JSON.stringify(record)}\n`)) {
           await once(output, "drain");
@@ -740,11 +741,14 @@ async function runRemoteSnapshot(
     if (!outPath) {
       throw new Error("Expected --out <path> for remote snapshot export.");
     }
-    const response = await fetch(`${base}/v1/snapshot`, { headers });
+    const response = await fetch(`${base}/v1/snapshot`, { headers, redirect: "error" });
     if (!response.ok || !response.body) {
       throw new Error(`Remote snapshot export failed: HTTP ${response.status}`);
     }
-    await pipeline(Readable.fromWeb(response.body as never), createWriteStream(resolve(outPath)));
+    await pipeline(
+      Readable.fromWeb(response.body as never),
+      createPrivateWriteStream(resolve(outPath))
+    );
     writeJson(
       context.stdout,
       { success: true, out: outPath, format: "thingd-snapshot-jsonl", remote: true },
@@ -758,6 +762,7 @@ async function runRemoteSnapshot(
       throw new Error("Expected --in <path> for remote snapshot import.");
     }
     const response = await fetch(`${base}/v1/snapshot`, {
+      redirect: "error",
       method: "POST",
       headers: { ...headers, "content-type": "application/x-ndjson" },
       body: createReadStream(resolve(inPath)) as never,

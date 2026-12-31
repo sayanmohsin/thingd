@@ -65,6 +65,12 @@ The release workflow runs on pushes to `main`. Release Please creates or updates
 the release PR; native artifacts and publishing run only after a release is
 created or a manual retry is requested with `publish_version`.
 
+Manual retries must run from `main`. The workflow verifies that the release tag
+is reachable from `main` and its version matches the release manifest, then
+builds from the verified commit. Retries leave the Docker `latest` tag unchanged.
+Configure the GitHub `release` environment with protected main deployment rules
+and required reviewers, and store publishing credentials in that environment.
+
 It validates the release artifacts, then publishes to npm through trusted publishing or the configured `NPM_TOKEN` repository secret.
 
 ## Branch and pull request workflow
@@ -177,7 +183,7 @@ After the first publish, configure npm Trusted Publishing for tokenless releases
 Organization or user: sayanmohsin
 Repository: thingd
 Workflow filename: release.yml
-Environment name: leave blank unless GitHub environments are enabled
+Environment name: release
 ```
 
 Once Trusted Publishing is verified, remove the `NPM_TOKEN` secret.

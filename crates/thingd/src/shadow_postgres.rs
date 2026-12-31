@@ -618,7 +618,14 @@ impl PgShadowStore {
                     ThingdError::Storage("invalid path in shadow manifest".to_string())
                 })?;
                 std::fs::create_dir_all(parent).map_err(storage_error)?;
-                File::create(&path).map_err(storage_error)
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                options.open(&path).map_err(storage_error)
             })
             .await
             .map_err(storage_error)??;

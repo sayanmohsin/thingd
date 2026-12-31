@@ -28,6 +28,7 @@ import {
   type SortBy,
   ThingD,
   type ThingDDriver,
+  validateCredentialUrl,
 } from "@thingd/sdk";
 import pc from "picocolors";
 import { runInteractiveCli } from "./interactive.js";
@@ -922,10 +923,11 @@ async function runTools(context: CliContext): Promise<void> {
     version: SDK_VERSION,
   });
   const transport = new StreamableHTTPClientTransport(
-    new URL(resolveCloudMcpUrl(connection.path)),
+    validateCredentialUrl(resolveCloudMcpUrl(connection.path), Boolean(connection.authToken)),
     {
       requestInit: connection.authToken
         ? {
+            redirect: "error",
             headers: {
               Authorization: `Bearer ${connection.authToken}`,
             },
@@ -2021,7 +2023,9 @@ function normalizeCloudUrl(value: string): string {
 }
 
 async function fetchJson(url: URL, authToken: string | undefined): Promise<unknown> {
+  validateCredentialUrl(url.toString(), Boolean(authToken));
   const response = await fetch(url, {
+    redirect: authToken ? "error" : "follow",
     headers: authToken
       ? {
           Authorization: `Bearer ${authToken}`,
@@ -2073,14 +2077,14 @@ async function runDashboard(context: CliContext): Promise<void> {
   );
 
   const { startDashboardServer } = await import("./dashboard/server.js");
-  const { server: _server, close } = await startDashboardServer(connection, port);
+  const { server: _server, accessToken, close } = await startDashboardServer(connection, port);
 
   context.stderr.write(
     `${pc.green("✔ Dashboard successfully loaded.")}\n` +
       `Opening browser... (Press ${pc.yellow("Ctrl+C")} to stop the server)\n\n`
   );
 
-  await openBrowser(`http://localhost:${port}`);
+  await openBrowser(`http://localhost:${port}/#access_token=${accessToken}`);
 
   return new Promise<void>((_resolve) => {
     process.on("SIGINT", async () => {

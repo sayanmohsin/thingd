@@ -192,15 +192,17 @@ else
 fi
 
 echo ""
-echo "==> Test 6: Default TenantMode::Single works (no header required)"
+echo "==> Test 6: Single-tenant mode requires authentication without a tenant header"
 # Start a second engine without multi-tenant mode
 TMPDIR2=$(mktemp -d /tmp/thingd-tenant-single-XXXXXX)
 SINGLE_PORT=18758
+SINGLE_TOKEN="single-tenant-smoke-token"
 
 THINGD_HOST=127.0.0.1 \
 THINGD_PORT="$SINGLE_PORT" \
 THINGD_PATH="$TMPDIR2/thingd.db" \
 THINGD_TENANT_MODE=single \
+THINGD_AUTH_TOKEN="$SINGLE_TOKEN" \
 "$ENGINE_BIN" &
 SINGLE_PID=$!
 
@@ -211,18 +213,22 @@ for i in $(seq 1 20); do
   sleep 0.5
 done
 
-# Should work without tenant header
+# Authentication is required, while a tenant header is optional.
+single_unauthorized=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$SINGLE_PORT/mcp" \
+  -H "$CT" \
+  -d '{"method":"tools/call","params":{"name":"ping"}}')
 single_ok=$(curl -s -o /dev/null -w "%{http_code}" -X POST "http://127.0.0.1:$SINGLE_PORT/mcp" \
   -H "$CT" \
+  -H "Authorization: Bearer $SINGLE_TOKEN" \
   -d '{"method":"tools/call","params":{"name":"ping"}}')
 kill "$SINGLE_PID" 2>/dev/null || true
 wait "$SINGLE_PID" 2>/dev/null || true
 rm -rf "$TMPDIR2"
 
-if [ "$single_ok" = "200" ]; then
-  echo "  ✅ Single mode works without tenant header"
+if [ "$single_ok" = "200" ] && [ "$single_unauthorized" = "401" ]; then
+  echo "  ✅ Single mode requires authentication without a tenant header"
   ((PASS++))
 else
-  echo "  ❌ Single mode failed ($single_ok)"
+  echo "  ❌ Single mode failed (authenticated=$single_ok, unauthenticated=$single_unauthorized)"
   ((FAIL++))
 fi

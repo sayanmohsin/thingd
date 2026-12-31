@@ -1,4 +1,5 @@
 import { type ChangeSubscriptionOptions, subscribeHttpChanges } from "./change-subscription.js";
+import { validateCredentialUrl } from "./credential-url.js";
 import { type EventSubscriptionOptions, subscribeHttpEvents } from "./event-subscription.js";
 import type {
   AggregateOptions,
@@ -146,6 +147,7 @@ export class ThingdClient {
   }
 
   constructor(private readonly options: ThingdClientOptions) {
+    validateCredentialUrl(options.url, Boolean(options.authToken));
     const base = trimTrailingSlashes(options.url);
     this.base = base.endsWith("/v1") ? base : `${base}/v1`;
   }
@@ -155,6 +157,7 @@ export class ThingdClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
+    validateCredentialUrl(this.base, Boolean(this.token));
     const headers: Record<string, string> = {};
     if (body) {
       headers["content-type"] = "application/json";
@@ -166,6 +169,7 @@ export class ThingdClient {
     const res = await fetch(`${this.base}${path}`, {
       method,
       headers,
+      redirect: this.token ? "error" : "follow",
       body: body ? JSON.stringify(body) : undefined,
     });
 

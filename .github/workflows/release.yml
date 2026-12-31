@@ -39,8 +39,14 @@ jobs:
       retry: ${{ steps.manual.outputs.retry }}
       version: ${{ steps.release.outputs.version || steps.manual.outputs.version }}
       tag_name: ${{ steps.release.outputs.tag_name || steps.manual.outputs.tag_name }}
+      commit_sha: ${{ steps.verify-tag.outputs.commit_sha }}
       started_at: ${{ steps.release-start.outputs.epoch }}
     steps:
+      - name: Require main for manual releases
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main' }}
+        run: |
+          echo "Manual releases must run from main" >&2
+          exit 1
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
@@ -75,6 +81,7 @@ jobs:
             echo "- Decision elapsed: ${elapsed}s"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Synchronize local Cargo dependency versions on release PR
+        if: ${{ inputs.publish_version == '' }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
@@ -118,6 +125,25 @@ jobs:
             echo "version=$VERSION"
             echo "tag_name=thingd-v$VERSION"
           } >> "$GITHUB_OUTPUT"
+      - name: Verify release tag provenance
+        id: verify-tag
+        if: ${{ steps.release.outputs.release_created == 'true' || steps.manual.outputs.retry == 'true' }}
+        env:
+          TAG: ${{ steps.release.outputs.tag_name || steps.manual.outputs.tag_name }}
+          VERSION: ${{ steps.release.outputs.version || steps.manual.outputs.version }}
+        run: |
+          git fetch origin refs/heads/main:refs/remotes/origin/main
+          git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$sha" origin/main
+          git show "$sha:.release-please-manifest.json" | node -e '
+            let input = "";
+            process.stdin.on("data", chunk => input += chunk);
+            process.stdin.on("end", () => {
+              if (JSON.parse(input)["."] !== process.env.VERSION) process.exit(1);
+            });
+          '
+          echo "commit_sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Explain release decision
         if: ${{ always() }}
         env:
@@ -174,7 +200,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install RocksDB bindgen dependencies (Linux)
         if: runner.os == 'Linux'
@@ -301,7 +327,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -343,7 +369,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: ./.github/actions/setup-pnpm
         with:
           lockfile: pnpm-lock.yaml
@@ -376,7 +402,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: ./.github/actions/setup-pnpm
         with:
           lockfile: pnpm-lock.yaml
@@ -430,7 +456,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install RocksDB bindgen dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm-dev
@@ -498,6 +524,7 @@ jobs:
 
   publish-npm:
     name: Publish npm packages
+    environment: release
     needs: [release-please, release-preflight]
     if: ${{ needs.release-please.outputs.release_created == 'true' || needs.release-please.outputs.retry == 'true' }}
     runs-on: ubuntu-latest
@@ -507,7 +534,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: ./.github/actions/setup-pnpm
         with:
           lockfile: pnpm-lock.yaml
@@ -669,7 +696,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -808,7 +835,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: actions/download-artifact@v8
         with:
           name: thingd-server-${{ matrix.arch }}
@@ -844,6 +871,7 @@ jobs:
 
   docker:
     name: Publish Docker image
+    environment: release
     needs: [release-please, release-preflight]
     if: ${{ needs.release-please.outputs.release_created == 'true' || needs.release-please.outputs.retry == 'true' }}
     runs-on: ubuntu-latest
@@ -852,7 +880,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 1
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - name: Download Docker binaries
         uses: actions/download-artifact@v8
         with:
@@ -879,7 +907,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: |
             sayanmohsin/thingd:v${{ needs.release-please.outputs.version }}
-            sayanmohsin/thingd:latest
+            ${{ needs.release-please.outputs.retry != 'true' && 'sayanmohsin/thingd:latest' || '' }}
           cache-from: type=gha,scope=thingd-release-image
           cache-to: type=gha,mode=max,scope=thingd-release-image
           provenance: false
@@ -887,6 +915,7 @@ jobs:
 
   crates-publish:
     name: Publish crates.io packages
+    environment: release
     needs: [release-please, release-preflight]
     if: ${{ needs.release-please.outputs.release_created == 'true' || needs.release-please.outputs.retry == 'true' }}
     runs-on: ubuntu-latest
@@ -896,7 +925,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - uses: dtolnay/rust-toolchain@stable
       - name: Install RocksDB bindgen dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libclang-dev llvm-dev
@@ -969,6 +998,7 @@ jobs:
 
   go-module-tag:
     name: Publish Go module version tag
+    environment: release
     needs: [release-please, release-preflight]
     if: ${{ needs.release-please.outputs.release_created == 'true' || needs.release-please.outputs.retry == 'true' }}
     runs-on: ubuntu-latest
@@ -978,7 +1008,7 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ needs.release-please.outputs.tag_name }}
+          ref: ${{ needs.release-please.outputs.commit_sha }}
       - name: Create nested Go module tag if missing
         env:
           GH_TOKEN: ${{ github.token }}

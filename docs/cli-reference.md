@@ -149,6 +149,8 @@ provider preset, not an engine dependency. A sync role is mandatory: Thingd neve
 guesses whether the local or remote endpoint is authoritative. Cloud targets also
 require an explicit allow flag and confirmation, plus an instance slug so the
 control plane cannot fall back to another accessible instance.
+Status output omits stored tokens. Remote endpoints carrying credentials require
+HTTPS, with HTTP allowed for loopback development.
 
 Natural-language queries are exposed as `thingd nlq`. There is no separate TLQ
 implementation in the current release.
@@ -218,6 +220,9 @@ thingd mcp-http [--path <path>] [--driver <driver>] [--host <host>] [--port <por
 ```
 
 See [MCP Server](./mcp-server.md) for details.
+The interactive connect command requires an explicitly supplied runtime token
+for the selected MCP endpoint. Configuration previews redact the token.
+Explicit raw JSON output contains the credential and should be kept private.
 
 ### Benchmark
 
@@ -243,10 +248,9 @@ export THINGD_AUTH_TOKEN="<database-token>"
 thingd dashboard --url https://db.example.com
 ```
 
-When started with a token, enter that startup token at the dashboard login.
-It continues to protect the dashboard when you switch databases. The
-connection dialog's remote database token is used only for the destination
-database and does not replace your dashboard login. See
+Each launch opens the browser with a separate dashboard access credential.
+Keep the launch URL private. The connection dialog's database token applies
+only to the destination database. See
 [Dashboard access](./security.md#dashboard-access) for the access boundary.
 
 ### Metrics

@@ -76,7 +76,13 @@ async fn call_llm(
     user_message: &str,
 ) -> Result<String, String> {
     let url = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
-    let client = reqwest::Client::new();
+    if !config.api_key.is_empty() && !crate::auth::credential_url_allowed(&url) {
+        return Err("LLM credentials require HTTPS or HTTP loopback".into());
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Failed to initialize LLM client")?;
 
     let body = json!({
         "model": config.model,

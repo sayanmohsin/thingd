@@ -68,8 +68,12 @@ test("deployment examples use published images and sidecar proxy routes", () => 
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const read = (file) => readFileSync(path.join(root, file), "utf8");
   const release = read(".github/workflows/release.yml");
-  const image = release.match(/^\s+(\S+):latest\s*$/m)?.[1];
+  const image = release.match(/&& '(\S+):latest' \|\| ''/)?.[1];
   assert.ok(image, "release workflow must declare a latest image tag");
+  assert.ok(
+    release.includes(`retry != 'true' && '${image}:latest'`),
+    "manual retries must leave the latest image tag unchanged"
+  );
   for (const file of ["deploy/kubernetes/sidecar.yaml", "deploy/kubernetes/leader-follower.yaml"]) {
     const thingdImages = [...read(file).matchAll(/^\s*- name: thingd\s*\n\s*image:\s*(\S+)/gm)]
       .map((match) => match[1]);

@@ -1,10 +1,10 @@
-import { timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, promises as fs, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createRequire } from "node:module";
 import { dirname, extname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { handleRestRequest, ThingD } from "@thingd/sdk";
+import { handleRestRequest, ThingD, validateCredentialUrl } from "@thingd/sdk";
 import type { ConnectionOptions } from "../index.js";
 import { readCloudConfig } from "../lib/cloud-config.js";
 import { readSyncConfig } from "../lib/sync-config.js";
@@ -116,9 +116,13 @@ function isCloudPath(path: string): boolean {
 export async function startDashboardServer(
   connectionOptions: ConnectionOptions,
   port: number
-): Promise<{ server: import("node:http").Server; close: () => Promise<void> }> {
-  // Dashboard access stays fixed while destination database credentials can change.
-  const dashboardAuthToken = connectionOptions.authToken;
+): Promise<{
+  server: import("node:http").Server;
+  accessToken: string;
+  close: () => Promise<void>;
+}> {
+  // Each dashboard session has a credential independent of database credentials.
+  const dashboardAuthToken = randomBytes(32).toString("hex");
   let connectionChange: Promise<void> = Promise.resolve();
   let activeOptions = { ...connectionOptions };
   let db = await ThingD.open({
@@ -181,7 +185,7 @@ export async function startDashboardServer(
       const isApiRoute = pathname.startsWith("/api/");
       const isRestRoute = pathname.startsWith("/v1/");
 
-      if ((isApiRoute || isRestRoute) && dashboardAuthToken) {
+      if (isApiRoute || isRestRoute) {
         if (!bearerTokenMatches(req.headers.authorization, dashboardAuthToken)) {
           res.writeHead(401, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ error: "Unauthorized. Valid auth token is required." }));
@@ -280,7 +284,13 @@ export async function startDashboardServer(
           res.end(
             JSON.stringify({
               configured: Boolean(config),
-              config,
+              config: config
+                ? Object.fromEntries(
+                    Object.entries(config).filter(
+                      ([key]) => key !== "localToken" && key !== "remoteToken"
+                    )
+                  )
+                : null,
               sourceId: config?.sourceId,
               latestCursor: last?.sequence ?? 0,
               protectedCloudTarget: config?.provider === "thingd.cloud" && !config.allowCloudTarget,
@@ -562,7 +572,10 @@ Respond with ONLY a JSON object (no markdown, no explanation) matching this type
 
 Example: { "action": "aggregate", "collection": "orders", "function": "sum", "field": "revenue", "groupBy": "region" }`;
 
-          const llmResponse = await fetch(`${llmEndpoint}/chat/completions`, {
+          const llmUrl = `${llmEndpoint}/chat/completions`;
+          validateCredentialUrl(llmUrl, Boolean(llmApiKey));
+          const llmResponse = await fetch(llmUrl, {
+            redirect: llmApiKey ? "error" : "follow",
             method: "POST",
             headers: {
               "Content-Type": "application/json",
@@ -779,6 +792,7 @@ Example: { "action": "aggregate", "collection": "orders", "function": "sum", "fi
     server.listen(port, "127.0.0.1", () => {
       resolvePromise({
         server,
+        accessToken: dashboardAuthToken,
         close: async () => {
           await new Promise<void>((closeRes) => server.close(() => closeRes()));
           await connectionChange;

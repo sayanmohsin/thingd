@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import { validateCredentialUrl } from "@thingd/sdk";
 import pc from "picocolors";
 import type { CliContext } from "../index.js";
 import { listInstances, listProjects } from "../lib/cloud-api.js";
@@ -24,7 +25,7 @@ async function askQuestion(query: string): Promise<string> {
 
 export async function runMcpConnect(context: CliContext): Promise<void> {
   const config = readCloudConfig();
-  if (!config?.token || !config.url) {
+  if (!(config?.userToken || config?.token || config?.apiKey) || !config?.url) {
     context.stderr.write(
       `${pc.red("Not logged in.")} Run ${pc.cyan("thingd cloud login")} first.\n`
     );
@@ -106,7 +107,6 @@ export async function runMcpConnect(context: CliContext): Promise<void> {
   // ── Pre-fill URL and token ────────────────────────────────────────
   let mcpUrl =
     selectedInstance.mcpUrl || `${config.url}/mcp/${selectedProject.slug}/${selectedInstance.slug}`;
-  let authToken = config.token;
 
   context.stderr.write(`${pc.bold("MCP Connection Details")}\n`);
   const urlAnswer = await askQuestion(`MCP URL (default ${pc.cyan(mcpUrl)}): `);
@@ -114,12 +114,11 @@ export async function runMcpConnect(context: CliContext): Promise<void> {
     mcpUrl = urlAnswer.trim();
   }
 
-  const tokenAnswer = await askQuestion(
-    `Auth Token (default ${pc.cyan(`${authToken.slice(0, 8)}...`)}): `
-  );
-  if (tokenAnswer.trim()) {
-    authToken = tokenAnswer.trim();
+  const authToken = (await askQuestion("Runtime access token: ")).trim();
+  if (!authToken) {
+    throw new Error("A runtime access token is required for MCP configuration.");
   }
+  validateCredentialUrl(mcpUrl, true);
   context.stderr.write("\n");
 
   // ── Build config ──────────────────────────────────────────────────
@@ -132,7 +131,8 @@ export async function runMcpConnect(context: CliContext): Promise<void> {
 
   // ── Preview ───────────────────────────────────────────────────────
   context.stderr.write(`${pc.bold("Generated Config:")}\n`);
-  context.stderr.write(`  ${pc.dim(printMcpConfigJson(mcpConfig).replace(/\n/g, "\n  "))}\n\n`);
+  const preview = { ...mcpConfig, headers: { Authorization: "Bearer [REDACTED]" } };
+  context.stderr.write(`  ${pc.dim(printMcpConfigJson(preview).replace(/\n/g, "\n  "))}\n\n`);
 
   // ── Where to install ──────────────────────────────────────────────
   context.stderr.write(`${pc.bold("Where would you like to write the MCP configuration?")}\n`);

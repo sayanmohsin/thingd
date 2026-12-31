@@ -131,6 +131,12 @@ different protection from encrypted physical backups. See the
 [data model](./api-spec/data-model.md#persistence-and-encryption) and
 [MCP security guidance](./mcp-server.md) for the relevant boundaries.
 
+The sidecar enforces its configured authentication policy on protected routes.
+REST can be disabled independently of MCP. Dashboard sessions use a separate
+launch credential. File connectors are disabled in multi-tenant mode and use
+bounded, private staging on supported Unix hosts. See [Security](./security.md)
+for configuration and platform limits.
+
 ## Deployment and replication boundaries
 
 A local application can embed the engine or run a sidecar; a container runs the
