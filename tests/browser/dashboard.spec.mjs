@@ -37,7 +37,11 @@ test("dashboard login survives remote database switching and reloads", async ({ 
 
     await page.goto(dashboardUrl);
     await expect(login).toBeVisible();
-    await page.getByLabel("Dashboard Access Token *").fill(dashboardToken);
+    const databaseTokenResponse = await page.request.get(`${dashboardUrl}/api/status`, {
+      headers: { Authorization: `Bearer ${dashboardToken}` },
+    });
+    expect(databaseTokenResponse.status()).toBe(401);
+    await page.getByLabel("Dashboard Access Token *").fill(dashboard.accessToken);
     await page.getByRole("button", { name: "Unlock Dashboard", exact: true }).click();
     await expect(login).toBeHidden();
     await expect(active).toBeVisible();
