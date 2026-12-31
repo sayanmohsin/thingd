@@ -1216,6 +1216,51 @@ pub trait ThingStore:
     + VectorStore
     + SchemaStore
 {
+    /// Return an in-process wakeup handle when supported. The journal remains
+    /// the source of truth, and wakeups may be coalesced.
+    fn change_notifier(&self) -> Option<crate::ChangeNotifier> {
+        None
+    }
+
+    /// Enable retained change capture with a bounded number of transaction groups,
+    /// or disable it with `None`. Disabling invalidates existing cursors.
+    ///
+    /// # Errors
+    /// Returns an error if the backend does not support capture or cannot persist it.
+    fn configure_changes(&mut self, _retention: Option<u64>) -> ThingdResult<()> {
+        Err(ThingdError::Storage(
+            "change capture is unsupported by this backend".into(),
+        ))
+    }
+
+    /// Read complete committed groups after an exclusive cursor. Without a cursor,
+    /// reading starts at the retained floor. Expired cursors return a conflict.
+    ///
+    /// # Errors
+    /// Returns an error when capture is disabled, the cursor is invalid, or storage fails.
+    fn read_changes(
+        &self,
+        _cursor: Option<&crate::ChangeCursor>,
+        _limit: usize,
+    ) -> ThingdResult<crate::ChangePage> {
+        Err(ThingdError::Storage(
+            "change capture is unsupported by this backend".into(),
+        ))
+    }
+
+    /// Capture a consistent object snapshot and its subsequent change cursor.
+    /// The returned objects are owned and may be paged by the caller.
+    ///
+    /// # Errors
+    /// Returns an error when capture is disabled or storage cannot read the snapshot.
+    fn change_snapshot(
+        &self,
+        collections: Option<&[String]>,
+    ) -> ThingdResult<(crate::ChangeCursor, Vec<MemoryObject>)> {
+        let head = self.read_changes(None, 0)?.head;
+        let objects = self.list_objects(collections, &ListObjectsOptions::default())?;
+        Ok((head, objects))
+    }
     /// Commit conditional object writes and events together, or commit nothing.
     /// A zero expected version means the object must not exist. Duplicate object
     /// keys, protected streams and reused event idempotency keys are rejected.
@@ -1387,6 +1432,22 @@ pub trait ThingStore:
 
 #[cfg(feature = "persistent-engine")]
 impl ThingStore for crate::PersistentEngine {
+    fn change_notifier(&self) -> Option<crate::ChangeNotifier> {
+        Some(self.change_notifier_handle())
+    }
+
+    fn configure_changes(&mut self, retention: Option<u64>) -> ThingdResult<()> {
+        self.configure_change_feed(retention)
+    }
+
+    fn read_changes(
+        &self,
+        cursor: Option<&crate::ChangeCursor>,
+        limit: usize,
+    ) -> ThingdResult<crate::ChangePage> {
+        self.read_change_feed(cursor, limit)
+    }
+
     fn atomic_write(
         &mut self,
         writes: Vec<crate::ConditionalObjectWrite>,

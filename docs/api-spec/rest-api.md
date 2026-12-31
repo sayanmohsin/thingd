@@ -708,6 +708,40 @@ Results are sorted by cosine similarity (descending). Collections without vector
 
 ## Events
 
+### `GET /v1/changes/subscribe` — Follow retained changes
+
+Supply `collection`, `stream`, or both as query parameters. Capture must
+be enabled on the database. The SSE response contains `snapshotStart`,
+`snapshot`, `checkpoint`, `changes`, and `reset` frames. A new collection
+subscription starts with a consistent snapshot. A stream-only subscription
+starts at the current head. To resume, send the last processed cursor as
+`Last-Event-ID: <generation>:<position>`. Expired cursors return HTTP 409
+before streaming, or a `reset` frame if they expire during streaming.
+See the [subscription guide](../guides/change-subscriptions.md) for payloads,
+configuration and recovery.
+
+### `GET /v1/events/subscribe` — Follow a stream
+
+The `stream` query parameter identifies the event stream. The response uses
+server-sent events with event type `event` and a sequence-number event ID.
+Events are read from the stored stream in sequence order. `fromSequence` is
+an exclusive starting sequence and defaults to zero. On reconnect, a valid
+`Last-Event-ID` header takes precedence. An invalid cursor is rejected.
+
+Notifications wake readers after REST and MCP event appends and atomic writes.
+The stream also checks storage on its heartbeat, so changes made through other
+paths may be delayed. The server sends heartbeat comments every 15 seconds.
+The stream does not report gaps caused by retention. Clients must reconcile
+their state separately when old events may have been removed.
+
+The browser client exposes `client.events.subscribe(stream, options)` as an
+async iterable. The SDK exports `subscribeHttpEvents(base, stream, options,
+headers)` for the HTTP sidecar. Supply a base URL ending in `/v1`. Both accept
+an abort signal and an exclusive `fromSequence`. These iterators do not
+automatically reconnect or checkpoint events. Save the last successfully
+processed sequence and use it to reconnect. Authentication belongs in request
+headers, never in the URL.
+
 ### `POST /v1/events/:stream` — Append event
 
 **Body:**

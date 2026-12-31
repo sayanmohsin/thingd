@@ -4,7 +4,9 @@ export {
   type ThingdAppClientOptions,
   ThingdAppError,
 } from "./app.js";
+export * from "./change-subscription.js";
 export { ThingdClient, type ThingdClientOptions } from "./client.js";
+export type { EventSubscriptionOptions } from "./event-subscription.js";
 export type {
   AggregateOptions,
   AggregateResult,

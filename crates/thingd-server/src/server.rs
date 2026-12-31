@@ -36,6 +36,7 @@ pub(crate) struct AppState {
 
 pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
     let state_for_auth = Arc::clone(&state);
+    let state_for_changes = Arc::clone(&state);
     let mut router = Router::new()
         .route("/healthz", get(rest::health))
         .route("/ready", get(rest::ready))
@@ -89,6 +90,8 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         // Events
         .route("/v1/events/{stream}", post(rest::append_event))
         .route("/v1/events", get(rest::list_events))
+        .route("/v1/events/subscribe", get(rest::subscribe_events))
+        .route("/v1/changes/subscribe", get(rest::subscribe_changes))
         .route("/v1/events/page", get(rest::list_events_page))
         // Provider-neutral Thingd-to-Thingd synchronization
         .route("/v1/replication/events", get(rest::replication_events))
@@ -163,6 +166,11 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
         .route("/cluster/peers", get(crate::cluster::cluster_peers))
         .with_state(state);
 
+    router = router.layer(middleware::from_fn_with_state(
+        state_for_changes,
+        change_wakeup,
+    ));
+
     // Apply request timeout
     // Apply request timeout (ServiceBuilder composes HandleErrorLayer + TimeoutLayer
     // into a single layer so the error type is Infallible)
@@ -232,6 +240,7 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
             .allow_headers([
                 header::AUTHORIZATION,
                 header::CONTENT_TYPE,
+                header::HeaderName::from_static("last-event-id"),
                 header::HeaderName::from_static("mcp-protocol-version"),
                 header::HeaderName::from_static("x-tenant-id"),
             ])
@@ -240,4 +249,28 @@ pub(crate) fn build_router(state: Arc<AppState>, config: &Config) -> Router {
     }
 
     router
+}
+
+async fn change_wakeup(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let write = matches!(
+        *request.method(),
+        Method::POST | Method::PUT | Method::DELETE
+    );
+    let tenant = if write {
+        crate::auth::extract_tenant_id(request.headers(), &state.tenant_config).ok()
+    } else {
+        None
+    };
+    let response = next.run(request).await;
+    if response.status().is_success()
+        && let Some(tenant) = tenant
+    {
+        let path = state.tenant_config.resolve_db_path(tenant.as_deref());
+        state.pool.notify_changes(&path);
+    }
+    response
 }

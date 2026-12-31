@@ -8,6 +8,11 @@ Capabilities vary by runtime, driver, backend, and enabled features. The
 [capability catalog](./capabilities.md) and [API specifications](./api-spec/index.md)
 define the public contract.
 
+The opt-in change journal records object changes and event appends with the
+underlying commit. Subscribers use scoped cursors and bounded replay through
+the sidecar or embedded SDK. See the [subscription guide](./guides/change-subscriptions.md)
+for snapshot, retention, and runtime boundaries.
+
 ## Project ownership and scope
 
 Thingd is an Apache-2.0 open-source project built by

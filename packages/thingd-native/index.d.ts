@@ -1,4 +1,7 @@
 export class NativeThingStore {
+  configureChanges(retention?: number): void;
+  readChangesJson(cursor: string | undefined, limit: number): string;
+  changeSnapshotJson(collections: string): string;
   static open(
     path: string,
     encryptionKey?: string,

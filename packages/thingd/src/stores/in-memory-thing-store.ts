@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { prepareAtomicWrite } from "../atomic-write.js";
+import { encodeAtomicWriteResult, prepareAtomicWrite } from "../atomic-write.js";
+import type {
+  ChangeCursor,
+  ChangeGroup,
+  ChangeObject,
+  ChangePage,
+  StoreChange,
+} from "../change-subscription.js";
+import { ChangeWakeups } from "../change-subscription.js";
 import type {
   AggregateOptions,
   AggregateResult,
@@ -63,6 +71,89 @@ class Mutex {
 }
 
 export class InMemoryThingStore implements ThingStore {
+  readonly changeWakeups = new ChangeWakeups();
+  private changeState?: { cursor: ChangeCursor; retention: number; floor: number };
+  private changeGroups: ChangeGroup[] = [];
+
+  async configureChanges(retention: number | null): Promise<void> {
+    return this.withLock(() => {
+      if (retention === null) {
+        this.changeState = undefined;
+        this.changeGroups = [];
+        return;
+      }
+      if (!Number.isSafeInteger(retention) || retention < 1 || retention > 100_000) {
+        throw new RangeError("Change retention must be between 1 and 100000 groups");
+      }
+      this.changeState ??= {
+        cursor: { generation: randomUUID(), position: 0 },
+        retention,
+        floor: 0,
+      };
+      this.changeState.retention = retention;
+      this.changeState.floor = Math.max(
+        this.changeState.floor,
+        this.changeState.cursor.position - retention
+      );
+      const floor = this.changeState.floor;
+      this.changeGroups = this.changeGroups.filter((group) => group.cursor.position > floor);
+    });
+  }
+
+  async readChanges(cursor: ChangeCursor | undefined, limit: number): Promise<ChangePage> {
+    return this.withLock(() => {
+      const state = this.changeState;
+      if (!state) {
+        throw new Error("Change capture is disabled");
+      }
+      if (
+        cursor &&
+        (cursor.generation !== state.cursor.generation || cursor.position < state.floor)
+      ) {
+        throw new Error("Change-feed cursor expired; reload required");
+      }
+      if (
+        cursor &&
+        (!Number.isSafeInteger(cursor.position) || cursor.position > state.cursor.position)
+      ) {
+        throw new Error("Invalid change cursor");
+      }
+      return structuredClone({
+        head: state.cursor,
+        groups: this.changeGroups
+          .filter((group) => group.cursor.position > (cursor?.position ?? state.floor))
+          .slice(0, limit),
+      });
+    });
+  }
+
+  async changeSnapshot(collection: string): Promise<[ChangeCursor, ChangeObject[]]> {
+    return this.withLock(() => {
+      if (!this.changeState) {
+        throw new Error("Change capture is disabled");
+      }
+      const objects = Array.from(this.collections.get(collection)?.values() ?? []);
+      return structuredClone([
+        this.changeState.cursor,
+        encodeAtomicWriteResult({ objects, deleted: [], events: [] }).objects,
+      ]);
+    });
+  }
+
+  private recordChanges(changes: StoreChange[]): void {
+    const state = this.changeState;
+    if (!state || !changes.length) {
+      return;
+    }
+    state.cursor = { ...state.cursor, position: state.cursor.position + 1 };
+    state.floor = Math.max(state.floor, state.cursor.position - state.retention);
+    this.changeGroups.push(structuredClone({ cursor: state.cursor, changes }));
+    this.changeWakeups.notify();
+    while (this.changeGroups[0] && this.changeGroups[0].cursor.position <= state.floor) {
+      this.changeGroups.shift();
+    }
+  }
+
   private readonly collections = new Map<string, Map<string, StoredMemoryObject>>();
   private readonly events: StoredMemoryEvent[] = [];
   private nextEventSequence = 0;
@@ -91,6 +182,14 @@ export class InMemoryThingStore implements ThingStore {
         if (event.idempotencyKey) {
           this.eventIdempotencyKeys.set(`${event.stream}:${event.idempotencyKey}`, event.sequence);
         }
+      }
+      if (this.changeState) {
+        const wire = encodeAtomicWriteResult(result);
+        this.recordChanges([
+          ...wire.deleted.map((key): StoreChange => ({ type: "objectDelete", key })),
+          ...wire.objects.map((object): StoreChange => ({ type: "objectUpsert", object })),
+          ...wire.events.map((event): StoreChange => ({ type: "eventAppend", event })),
+        ]);
       }
       return result;
     });
@@ -134,6 +233,10 @@ export class InMemoryThingStore implements ThingStore {
         version: (existing?.version ?? 0) + 1,
       };
       records.set(object.id, record);
+      if (this.changeState) {
+        const wire = encodeAtomicWriteResult({ objects: [record], deleted: [], events: [] });
+        this.recordChanges(wire.objects.map((object) => ({ type: "objectUpsert", object })));
+      }
       return record;
     });
   }
@@ -148,9 +251,13 @@ export class InMemoryThingStore implements ThingStore {
   }
 
   async delete(collection: string, id: string): Promise<ThingDeleteResult> {
-    return this.withLock(() => ({
-      deleted: this.collections.get(collection)?.delete(id) ?? false,
-    }));
+    return this.withLock(() => {
+      const deleted = this.collections.get(collection)?.delete(id) ?? false;
+      if (deleted) {
+        this.recordChanges([{ type: "objectDelete", key: { collection, id } }]);
+      }
+      return { deleted };
+    });
   }
 
   async listObjects<T = StoredMemoryObject>(
@@ -227,6 +334,10 @@ export class InMemoryThingStore implements ThingStore {
       }
 
       this.events.push(record);
+      if (this.changeState) {
+        const wire = encodeAtomicWriteResult({ objects: [], deleted: [], events: [record] });
+        this.recordChanges(wire.events.map((event) => ({ type: "eventAppend", event })));
+      }
       return record;
     });
   }

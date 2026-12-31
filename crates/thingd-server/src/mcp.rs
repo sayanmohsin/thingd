@@ -1382,6 +1382,9 @@ fn handle_thing_atomic_write(
     let engine = state.pool.get_reader(db_path);
     let mut guard = engine.lock();
     let result = guard.execute_atomic_write_with_replication(request, Some(&config))?;
+    for event in &result.events {
+        state.pool.notify_events(db_path, &event.stream);
+    }
     emit_audit_event(state, &mut guard, tool_name, args, "success");
     Ok(
         json!({"content": [{"type": "text", "text": serde_json::to_string(&result).unwrap_or_default()}]}),
@@ -1513,6 +1516,7 @@ fn handle_thing_events_append(
         memory_event.idempotency_key = idempotency_key.to_string();
     }
     let r = g.append_event(memory_event)?;
+    state.pool.notify_events(db_path, &r.stream);
     emit_audit_event(state, &mut g, tool_name, args, "success");
     Ok(json!({ "content": [{ "type": "text", "text": stored_event_json(&r).to_string() }] }))
 }

@@ -1,4 +1,5 @@
 import { decodeAtomicWriteResult } from "../atomic-write.js";
+import { type ChangeSubscriptionOptions, subscribeHttpChanges } from "../change-subscription.js";
 import { normalizeQueueJob } from "../queue-record.js";
 import type {
   MigrationRecord,
@@ -69,6 +70,16 @@ function trimTrailingSlashes(s: string): string {
 }
 
 export class HttpThingStore implements ThingStore {
+  subscribeChanges(options: ChangeSubscriptionOptions) {
+    const headers: Record<string, string> = {};
+    if (this.options.authToken) {
+      headers.authorization = `Bearer ${this.options.authToken}`;
+    }
+    if (this.options.instanceSlug) {
+      headers["x-instance-slug"] = this.options.instanceSlug;
+    }
+    return subscribeHttpChanges(this.base, options, headers);
+  }
   async atomicWrite(request: AtomicWriteRequest): Promise<AtomicWriteResult> {
     return decodeAtomicWriteResult(await this.request("POST", "/transactions/atomic", request));
   }

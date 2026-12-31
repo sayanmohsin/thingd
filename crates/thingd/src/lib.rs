@@ -58,6 +58,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod change_cursor;
 #[cfg(feature = "connectors")]
 pub mod connector;
 #[cfg(feature = "connectors")]
@@ -76,6 +77,7 @@ pub(crate) mod shadow_postgres;
 mod storage_backend;
 mod store;
 
+pub use change_cursor::{ChangeCursor, ChangeGroup, ChangeNotifier, ChangePage, StoreChange};
 #[cfg(feature = "connectors")]
 pub use connector::{
     Column, ColumnType, Connector, ConnectorAuth, ConnectorConfig, ConnectorDescriptor,
