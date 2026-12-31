@@ -9,6 +9,20 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.98.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.97.2...thingd-v0.98.0) (2026-12-31)
+
+
+### Features
+
+* add retained change subscriptions ([16d09e5](https://github.com/sayanmohsin/thingd/commit/16d09e58551589dca400bdabe1aa5d0fb5d56072))
+* add retained change subscriptions ([fb307f7](https://github.com/sayanmohsin/thingd/commit/fb307f72ff035307d6128ae95ad5fe0c99a1b15b))
+* expand agent handoff context ([32df6e0](https://github.com/sayanmohsin/thingd/commit/32df6e0e80eaa7e7c7f3c044bb229aa7c3959a14))
+
+
+### Bug Fixes
+
+* align deployment examples with public runtime ([967cf9d](https://github.com/sayanmohsin/thingd/commit/967cf9dbdb4b9aa9d9c3e0759259c668806770d5))
+
 ## [0.97.2](https://github.com/sayanmohsin/thingd/compare/thingd-v0.97.1...thingd-v0.97.2) (2026-12-28)
 
 
