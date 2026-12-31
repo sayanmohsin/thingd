@@ -237,13 +237,19 @@ async fn main() {
         return;
     }
 
-    let config = config::Config::load(std::env::var("THINGD_CONFIG").ok().as_deref())
-        .unwrap_or_else(|e| {
-            eprintln!("Config error: {e}");
-            std::process::exit(1);
-        });
+    let maintenance = maintenance_command();
+    let config_path = std::env::var("THINGD_CONFIG").ok();
+    let config = if maintenance.is_some() {
+        config::Config::load_for_maintenance(config_path.as_deref())
+    } else {
+        config::Config::load(config_path.as_deref())
+    }
+    .unwrap_or_else(|e| {
+        eprintln!("Config error: {e}");
+        std::process::exit(1);
+    });
 
-    if let Some(command) = maintenance_command() {
+    if let Some(command) = maintenance {
         let key =
             parse_encryption_key(config.server.encryption_key.as_deref()).unwrap_or_else(|e| {
                 eprintln!("Encryption configuration error: {e}");

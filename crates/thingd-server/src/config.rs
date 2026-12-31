@@ -642,6 +642,19 @@ const fn default_connector_require_tls() -> bool {
 
 impl Config {
     pub(crate) fn load(path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+        let config = Self::load_settings(path)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    // Offline maintenance uses storage settings without starting an HTTP server.
+    pub(crate) fn load_for_maintenance(
+        path: Option<&str>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_settings(path)
+    }
+
+    fn load_settings(path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
         let mut config = if let Some(p) = path {
             let content = std::fs::read_to_string(p)
                 .map_err(|e| format!("Failed to read config file {p}: {e}"))?;
@@ -651,7 +664,6 @@ impl Config {
         };
 
         config.apply_env_overrides();
-        config.validate()?;
         Ok(config)
     }
 
