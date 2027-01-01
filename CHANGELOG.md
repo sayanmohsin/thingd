@@ -9,6 +9,15 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.98.1](https://github.com/sayanmohsin/thingd/compare/thingd-v0.98.0...thingd-v0.98.1) (2026-12-31)
+
+
+### Bug Fixes
+
+* align rust formatting and dashboard smoke test ([944662d](https://github.com/sayanmohsin/thingd/commit/944662d3c02974793ac40ae6a54e2db605539a49))
+* allow offline maintenance without server credentials ([1cb784f](https://github.com/sayanmohsin/thingd/commit/1cb784f3912e04e695542e448ba02db57326d47b))
+* harden security boundaries across engine and clients ([33f2a64](https://github.com/sayanmohsin/thingd/commit/33f2a64546a6b137719f51961b96dade79402b26))
+
 ## [0.98.0](https://github.com/sayanmohsin/thingd/compare/thingd-v0.97.2...thingd-v0.98.0) (2026-12-31)
 
 
