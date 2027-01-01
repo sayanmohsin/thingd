@@ -9,6 +9,15 @@
 - Return null only for actual object/link HTTP 404s in both clients, preserving other HTTP failures and network errors.
 - Give dashboard diagnostic entries unique keys so entries created in the same second do not prevent the UI from loading.
 
+## [0.98.2](https://github.com/sayanmohsin/thingd/compare/thingd-v0.98.1...thingd-v0.98.2) (2027-01-01)
+
+
+### Bug Fixes
+
+* satisfy SQL hardening Clippy checks ([43da2d6](https://github.com/sayanmohsin/thingd/commit/43da2d60a42d8ed57e2d175030e2106aebd4f536))
+* secure cloud CLI authentication and token management ([dd3d5fe](https://github.com/sayanmohsin/thingd/commit/dd3d5fe9f5de9017f5531e4525624e8bedf7cb7f))
+* verify SQL connector TLS and pin authorized destinations ([26f7841](https://github.com/sayanmohsin/thingd/commit/26f7841f8af4ebc4d94fe7056ba7eab95a685813))
+
 ## [0.98.1](https://github.com/sayanmohsin/thingd/compare/thingd-v0.98.0...thingd-v0.98.1) (2026-12-31)
 
 
