@@ -10,7 +10,7 @@ fn normalize(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn is_private(ip: IpAddr) -> bool {
+const fn is_private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_private() || v4.is_loopback(),
         IpAddr::V6(v6) => v6.is_unique_local() || v6.is_loopback(),

@@ -31,7 +31,7 @@ impl SqlConnectionSecurity {
 
     /// Connect to this address while verifying the original hostname.
     #[must_use]
-    pub fn with_pinned_address(mut self, address: IpAddr) -> Self {
+    pub const fn with_pinned_address(mut self, address: IpAddr) -> Self {
         self.pinned_address = Some(address);
         self
     }
