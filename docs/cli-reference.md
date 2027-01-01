@@ -289,41 +289,55 @@ no URL and no native driver:
 ```
 ## Cloud
 
-`thingd cloud login [--code <code> --token <token>]`
-  Authenticate with thingd Cloud (opens browser for device-code flow).
-  Automatically creates a persistent CLI token (md_user_*) on success.
+`thingd cloud login [--project <id-or-slug>] [--no-browser]`
+  Open the browser for device authorization, enter the displayed user code,
+  and select an authorized project. The CLI creates a project-scoped token.
+  If the project has no running instance, login still succeeds.
 
-`thingd cloud logout`
-  Revokes the current CLI token and clears saved credentials.
+`thingd cloud login --project <id> [--instance <id-or-slug>]`
+  For noninteractive setup, set `THINGD_CLOUD_TOKEN` to an existing
+  project-scoped user token. The CLI validates project access before saving
+  it. The `--token` flag is also accepted, but command-line arguments may be
+  visible to other processes. If several instances exist and none is
+  specified, no instance is selected.
+
+`thingd cloud logout [--revoke | --local]`
+  Interactive logout offers a fresh device sign-in to revoke the saved token.
+  `--revoke` requests revocation and `--local` clears local credentials only.
+  If revocation is skipped or fails, the CLI warns that the remote token may
+  remain active. Tokens without a saved record ID must be revoked in the
+  dashboard, or matched by prefix and project with interactive confirmation.
 
 `thingd cloud status`
-  Show logged-in user, active CLI token info, and current instance.
+  Show the active project and instance.
 
 `thingd cloud token list`
-  List all CLI tokens with their prefix, last used time, and project access.
+  Sign in again to list active CLI tokens.
 
-`thingd cloud token create <name>`
-  Create a new CLI token (md_user_*) for use with the CLI or TUI.
-  Shows the full token once — copy it immediately.
+`thingd cloud token create <name> [--project <id-or-slug>]`
+  Sign in again and create a project-scoped token. The full token is shown once.
 
 `thingd cloud token revoke <id>`
-  Revoke a CLI token — it will no longer authenticate.
+  Sign in again to revoke a token by its record ID.
 
-`thingd cloud token restrict <id> <project-slug>`
-  Limit a CLI token to a specific project.
-
-`thingd cloud token unrestricted <id>`
-  Allow a CLI token to access all projects.
+`thingd cloud token restrict <id> <project>`
+  Sign in again to select an authorized project for the token.
 
 `thingd cloud token cleanup`
-  Remove expired login sessions from your account.
+  Sign in again to remove expired login sessions.
+
+Unrestricted tokens and the previous code-based manual login are unsupported.
+Project listing with a saved token is limited to its active project. To
+select a different project, run login again.
+Organization commands, project creation, and API key creation request a
+fresh sign-in for account-level access.
 
 `thingd cloud api-key create <project> <name>`
   [DEPRECATED] Use `thingd cloud token create` for CLI tokens.
   Project API keys are managed in the web dashboard.
 
 `thingd cloud project list`
-  List projects in your thingd Cloud account.
+  List the active project available to the saved scoped token.
 
 `thingd cloud instance list <project>`
   List instances and their MCP URLs for a project.

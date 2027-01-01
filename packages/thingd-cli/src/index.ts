@@ -189,8 +189,9 @@ Usage:
   thingd sync configure --local-url <url> --remote-url <url> --role <source|replica> [--provider <self-hosted|thingd.cloud>] [--project-id <id>] [--instance-slug <slug>] [--allow-cloud-target --confirm-target]
   thingd sync status
   thingd sync push|pull|bootstrap|pause|resume|reset [--replace]
-  thingd cloud login [--code <code> --token <token>]
-  thingd cloud logout
+  thingd cloud login [--project <id-or-slug>] [--no-browser]
+  thingd cloud login --project <id> [--token <scoped-token>]
+  thingd cloud logout [--revoke | --local]
   thingd cloud status
   thingd cloud project list
   thingd cloud instance list <project>
@@ -231,6 +232,8 @@ const BOOLEAN_FLAGS = new Set([
   "markdown",
   "full",
   "local",
+  "revoke",
+  "no-browser",
   "bearer",
   "allow-unauthenticated",
   "raw",
