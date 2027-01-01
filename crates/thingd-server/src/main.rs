@@ -23,6 +23,7 @@ mod nlq;
 mod rate_limit;
 mod rest;
 mod server;
+mod sql_policy;
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;

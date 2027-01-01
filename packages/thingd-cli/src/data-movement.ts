@@ -277,12 +277,12 @@ function parseConnectionString(source: string): ConnectorAuth {
     const url = new URL(source);
     const defaultPort = source.startsWith("mysql://") ? 3306 : 5432;
     return {
-      host: url.hostname,
+      host: url.hostname.replace(/^\[(.*)\]$/, "$1"),
       port: url.port ? Number(url.port) : defaultPort,
       database: decodeURIComponent(url.pathname.replace(/^\//, "")),
       username: decodeURIComponent(url.username),
       password: decodeURIComponent(url.password),
-      sslMode: (url.searchParams.get("sslmode") as ConnectorAuth["sslMode"]) ?? "prefer",
+      sslMode: (url.searchParams.get("sslmode") as ConnectorAuth["sslMode"]) ?? "require",
     };
   }
 
@@ -294,7 +294,7 @@ function parseConnectionString(source: string): ConnectorAuth {
     database: parts[2] ?? "",
     username: parts[3] ?? "",
     password: parts.slice(4).join(":"),
-    sslMode: "prefer",
+    sslMode: "require",
   };
 }
 

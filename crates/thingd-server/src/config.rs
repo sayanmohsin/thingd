@@ -442,6 +442,12 @@ pub(crate) struct HardeningConfig {
     pub connector_file_root: Option<String>,
     #[serde(default)]
     pub connector_allowed_hosts: Vec<String>,
+    /// Private address ranges permitted for SQL connectors. Empty by default.
+    #[serde(default)]
+    pub connector_private_cidrs: Vec<String>,
+    /// Optional PEM CA bundle for SQL server certificate verification.
+    #[serde(default)]
+    pub connector_ca_file: Option<String>,
     #[serde(default = "default_connector_require_tls")]
     pub connector_require_tls: bool,
 }
@@ -550,6 +556,8 @@ impl Default for HardeningConfig {
             max_connector_file_bytes: default_connector_file_bytes(),
             connector_file_root: None,
             connector_allowed_hosts: Vec::new(),
+            connector_private_cidrs: Vec::new(),
+            connector_ca_file: None,
             connector_require_tls: default_connector_require_tls(),
         }
     }
@@ -858,6 +866,16 @@ impl Config {
         if let Ok(v) = std::env::var("THINGD_CONNECTOR_REQUIRE_TLS") {
             self.hardening.connector_require_tls = v == "true";
         }
+        if let Ok(v) = std::env::var("THINGD_CONNECTOR_PRIVATE_CIDRS") {
+            self.hardening.connector_private_cidrs = v
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Ok(v) = std::env::var("THINGD_CONNECTOR_CA_FILE") {
+            self.hardening.connector_ca_file = (!v.is_empty()).then_some(v);
+        }
         if let Ok(v) = std::env::var("THINGD_NLQ_ENABLED") {
             self.nlq.enabled = v == "true";
         }
@@ -890,6 +908,14 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), Box<dyn std::error::Error>> {
+        for cidr in &self.hardening.connector_private_cidrs {
+            if crate::sql_policy::private_network(cidr).is_none() {
+                return Err("hardening.connector_private_cidrs must contain private or loopback IP networks".into());
+            }
+        }
+        if !self.hardening.connector_require_tls {
+            return Err("hardening.connector_require_tls cannot be disabled; SQL connectors require verified TLS".into());
+        }
         if !self.auth.admin_token.is_empty() && self.auth.admin_token.len() < 16 {
             return Err("auth.admin_token must be at least 16 characters when configured".into());
         }

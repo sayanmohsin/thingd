@@ -251,7 +251,7 @@ Authentication credentials for external database connectors.
 | `database` | string | yes | Database name |
 | `username` | string | yes | Database user |
 | `password` | string | yes | Database password |
-| `sslMode` | string | no | `"disable"` \| `"prefer"` (default) \| `"require"`; the server rejects every mode except `"require"` when `connector_require_tls` is enabled |
+| `sslMode` | string | SQL sidecar requests | `"require"` is mandatory for SQL sidecar requests. The driver verifies the server certificate and hostname. Embedded connectors upgrade `prefer` to verified TLS and reject `disable`. |
 
 ### ConnectorType
 

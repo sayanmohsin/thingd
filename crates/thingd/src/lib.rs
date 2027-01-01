@@ -85,7 +85,7 @@ pub use connector::{
     SslMode, SyncStrategy,
 };
 #[cfg(feature = "connectors")]
-pub use connectors::{MysqlConnector, PostgresConnector};
+pub use connectors::{MysqlConnector, PostgresConnector, SqlConnectionSecurity};
 #[cfg(feature = "persistent-engine")]
 pub use encryption::{EncryptionConfig, KeyProvider, StaticKeyProvider};
 pub use error::{ThingdError, ThingdResult};

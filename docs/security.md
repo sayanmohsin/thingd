@@ -217,14 +217,28 @@ hardening:
   connector_file_root: "/srv/thingd/imports"
   max_connector_file_bytes: 67108864
   connector_allowed_hosts: ["db.internal.example"]
+  connector_private_cidrs: ["10.20.30.40/32"]
+  connector_ca_file: "/etc/thingd/database-ca.pem"
   connector_require_tls: true
 ```
 
 File imports must resolve inside the configured root. Remote CSV response bytes
 are capped while streaming. Postgres and MySQL imports must target an exact
-allowlisted host. With `connector_require_tls: true`, `sslMode: "require"` is
-mandatory; `prefer` is rejected because it can downgrade to cleartext. This
-requires encryption but does not configure certificate/hostname verification.
+allowlisted host. The host must resolve only to public addresses or to
+explicitly permitted private or loopback ranges in `connector_private_cidrs`.
+The list is empty by default. A host wildcard does not authorize private
+addresses. Link-local, reserved and transition addresses cannot be permitted.
+The sidecar pins the validated address for the connection and verifies the
+certificate against the original hostname.
+
+SQL connectors require `sslMode: "require"` on sidecar requests and verify
+both the certificate and hostname. Set `connector_ca_file` to a PEM bundle
+for a private certificate authority. The setting is optional when the server
+certificate chains to a trusted root. The old `connector_require_tls: false`
+setting is unsupported and must be removed. Embedded SQL connectors also
+verify certificates and hostnames. Embedded callers can supply a private CA
+through `SqlConnectionSecurity` and the connector's `with_security` constructor.
+Embedded callers retain control of their destination addresses.
 Google Sheets URLs and redirects must resolve only to public IP addresses;
 the connector pins the resolved addresses for the request and bypasses proxies.
 
@@ -269,7 +283,7 @@ scans also run weekly:
 - [ ] Enable production mode: `server.production_mode: true`
 - [ ] Set `hardening.max_payload_bytes` to an appropriate limit for your use case
 - [ ] Configure connector roots and host allowlists before enabling imports
-- [ ] Require TLS with `sslMode: "require"`; configure certificate/hostname verification at the database driver or network layer where required
+- [ ] Require verified TLS with `sslMode: "require"` and configure trusted CA bundles and private destination ranges where needed
 - [ ] Configure native storage encryption when filesystem-level protection is insufficient
 - [ ] Store `THINGD_ENCRYPTION_KEY` in a deployment secret manager
 - [ ] Test encrypted backup restore with the correct key

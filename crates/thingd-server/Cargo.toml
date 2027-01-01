@@ -33,6 +33,7 @@ parking_lot = "0.13.0"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 tempfile = "3.27.0"
+ipnet = "2"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
