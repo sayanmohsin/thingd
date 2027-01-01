@@ -3,6 +3,7 @@
 //! Uses an internal `tokio::runtime::Runtime` to run async `sqlx` queries
 //! synchronously, matching the `Connector` trait's sync `PullStream` interface.
 
+use super::SqlConnectionSecurity;
 use crate::connector::{
     Column as ConnColumn, ColumnType, Connector, ConnectorConfig, PullStream, Schema,
 };
@@ -14,11 +15,13 @@ use tokio::sync::mpsc;
 /// Connector that pulls data from a MySQL/MariaDB database.
 pub struct MysqlConnector {
     runtime: Option<tokio::runtime::Runtime>,
+    security: SqlConnectionSecurity,
 }
 
 impl Default for MysqlConnector {
     fn default() -> Self {
         Self {
+            security: SqlConnectionSecurity::default(),
             runtime: Some(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -45,17 +48,24 @@ impl MysqlConnector {
         Self::default()
     }
 
+    /// Create a connector with trusted TLS and optional address settings.
+    pub fn with_security(security: SqlConnectionSecurity) -> Self {
+        let mut connector = Self::default();
+        connector.security = security;
+        connector
+    }
+
     fn pool(&self, config: &ConnectorConfig) -> ThingdResult<sqlx::MySqlPool> {
         let auth = config
             .auth
             .as_ref()
             .ok_or_else(|| ThingdError::Storage("MySQL connector requires auth config".into()))?;
 
-        let uri = auth.mysql_uri();
+        let options = self.security.mysql(auth)?;
         self.runtime
             .as_ref()
             .expect("MysqlConnector runtime already shut down")
-            .block_on(sqlx::MySqlPool::connect(&uri))
+            .block_on(sqlx::MySqlPool::connect_with(options))
             .map_err(|e| ThingdError::Storage(format!("failed to connect to MySQL: {e}")))
     }
 }
@@ -132,7 +142,7 @@ impl Connector for MysqlConnector {
             .auth
             .as_ref()
             .ok_or_else(|| ThingdError::Storage("MySQL connector requires auth config".into()))?;
-        let uri = auth.mysql_uri();
+        let options = self.security.mysql(auth)?;
         let query = config
             .query
             .as_deref()
@@ -157,9 +167,11 @@ impl Connector for MysqlConnector {
                     },
                 };
                 let result = runtime.block_on(async move {
-                    let pool = sqlx::MySqlPool::connect(&uri).await.map_err(|error| {
-                        ThingdError::Storage(format!("MySQL query failed: {error}"))
-                    })?;
+                    let pool = sqlx::MySqlPool::connect_with(options)
+                        .await
+                        .map_err(|error| {
+                            ThingdError::Storage(format!("MySQL query failed: {error}"))
+                        })?;
                     let mut rows = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&pool);
                     while let Some(row) = rows.next().await {
                         let row = row.map_err(|error| {

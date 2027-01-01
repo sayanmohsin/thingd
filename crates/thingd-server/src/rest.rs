@@ -3,6 +3,7 @@
 // Handler matches make success/error response shapes and audit effects explicit.
 #![allow(clippy::option_if_let_else, clippy::items_after_statements)]
 
+use crate::sql_policy::connector_public_ip;
 use axum::{
     Json,
     body::Body,
@@ -25,9 +26,9 @@ use thingd::{
     ListEventsOptions, ListEventsPageOptions, ListObjectsOptions, MemoryEvent, MemoryObject,
     MigrationRecord, MysqlConnector, PostgresConnector, QueueClaimOptions, QueueJob,
     QueueNackOptions, ReplicationChange, ReplicationConfig, ReplicationRole, ReplicationService,
-    ReplicationSnapshot, RetentionOptions, SearchOptions, SortBy, SortDirection, SslMode,
-    StoredSchema, SyncStrategy, ThingStore, ThingdError, TimeBucket, TimeSeriesOptions,
-    VectorSearchOptions,
+    ReplicationSnapshot, RetentionOptions, SearchOptions, SortBy, SortDirection,
+    SqlConnectionSecurity, SslMode, StoredSchema, SyncStrategy, ThingStore, ThingdError,
+    TimeBucket, TimeSeriesOptions, VectorSearchOptions,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
@@ -2386,36 +2387,6 @@ fn url_host_allowed(url: &str, hardening: &crate::config::HardeningConfig) -> Re
     Ok(())
 }
 
-fn connector_public_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ip) => {
-            let [a, b, c, _] = ip.octets();
-            !(a == 0
-                || a == 10
-                || a == 127
-                || a >= 224
-                || (a == 100 && (64..=127).contains(&b))
-                || (a == 169 && b == 254)
-                || (a == 172 && (16..=31).contains(&b))
-                || (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2))))
-                || (a == 192 && b == 88 && c == 99)
-                || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
-                || (a == 203 && b == 0 && c == 113))
-        },
-        std::net::IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return connector_public_ip(v4.into());
-            }
-            // Restrict remote connector destinations to global unicast addresses.
-            let segments = ip.segments();
-            (segments[0] & 0xe000) == 0x2000
-                && segments[0] != 0x2002
-                && !(segments[0] == 0x2001 && (segments[1] < 0x0200 || segments[1] == 0x0db8))
-                && !(segments[0] == 0x3fff && segments[1] < 0x1000)
-        },
-    }
-}
-
 async fn prepare_remote_source(
     connector_type: &str,
     mut config: ConnectorConfig,
@@ -2705,9 +2676,9 @@ fn validate_connector_access(
             {
                 return Err(AppError::forbidden("Connector host is not allowlisted"));
             }
-            if hardening.connector_require_tls && auth.ssl_mode != SslMode::Require {
+            if auth.ssl_mode != SslMode::Require {
                 return Err(AppError::bad_request(
-                    "Connector sslMode must be 'require' when encrypted transport is required",
+                    "SQL connector sslMode must be 'require'; certificates and hostnames are verified",
                 ));
             }
         },
@@ -2733,8 +2704,9 @@ fn validate_connector_access_for_state(
 
 fn get_connector(connector_type: &str) -> Result<Box<dyn Connector>, AppError> {
     match connector_type {
-        "postgres" => Ok(Box::new(PostgresConnector::new())),
-        "mysql" => Ok(Box::new(MysqlConnector::new())),
+        "postgres" | "mysql" => Err(AppError::internal(
+            "SQL connector must be prepared with a validated address",
+        )),
         "file" => Ok(Box::new(FileConnector)),
         "excel" => Ok(Box::new(ExcelConnector)),
         "google-sheets" => Ok(Box::new(GoogleSheetsConnector)),
@@ -2744,14 +2716,63 @@ fn get_connector(connector_type: &str) -> Result<Box<dyn Connector>, AppError> {
     }
 }
 
+async fn prepare_connector(
+    connector_type: &str,
+    config: &ConnectorConfig,
+    hardening: &crate::config::HardeningConfig,
+) -> Result<Box<dyn Connector>, AppError> {
+    if !matches!(connector_type, "postgres" | "mysql") {
+        return get_connector(connector_type);
+    }
+    let auth = config
+        .auth
+        .as_ref()
+        .ok_or_else(|| AppError::bad_request("Connector auth is required"))?;
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::lookup_host((auth.host.as_str(), auth.port)),
+    )
+    .await
+    .map_err(|_| AppError::bad_request("SQL connector DNS lookup timed out"))?
+    .map_err(|_| AppError::bad_request("SQL connector DNS lookup failed"))?;
+    let addresses: Vec<_> = resolved.map(|address| address.ip()).collect();
+    let address = crate::sql_policy::select_address(&addresses, &hardening.connector_private_cidrs)
+        .ok_or_else(|| {
+            AppError::forbidden(
+                "SQL connector destination is outside the configured address policy",
+            )
+        })?;
+    let mut security = SqlConnectionSecurity::default().with_pinned_address(address);
+    if let Some(path) = &hardening.connector_ca_file {
+        let metadata = tokio::fs::metadata(path)
+            .await
+            .map_err(|_| AppError::internal("SQL connector CA file is unavailable"))?;
+        if !metadata.is_file() || metadata.len() > 1_048_576 {
+            return Err(AppError::internal("SQL connector CA file is invalid"));
+        }
+        let pem = tokio::fs::read(path)
+            .await
+            .map_err(|_| AppError::internal("SQL connector CA file is unavailable"))?;
+        if pem.is_empty() || pem.len() > 1_048_576 {
+            return Err(AppError::internal("SQL connector CA file is invalid"));
+        }
+        security = security.with_ca_pem(pem);
+    }
+    match connector_type {
+        "postgres" => Ok(Box::new(PostgresConnector::with_security(security))),
+        "mysql" => Ok(Box::new(MysqlConnector::with_security(security))),
+        _ => unreachable!(),
+    }
+}
+
 pub(crate) async fn discover_schema(
     State(state): State<Arc<AppState>>,
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
     validate_connector_access_for_state(&connector_type, &config, &state)?;
+    let connector = prepare_connector(&connector_type, &config, &state.hardening_config).await?;
     let (config, cleanup) =
         prepare_remote_source(&connector_type, config, &state.hardening_config).await?;
     let schema_result = tokio::task::spawn_blocking(move || connector.discover_schema(&config))
@@ -2793,9 +2814,9 @@ pub(crate) async fn list_connector_tables(
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
     validate_connector_access_for_state(&connector_type, &config, &state)?;
+    let connector = prepare_connector(&connector_type, &config, &state.hardening_config).await?;
     let (config, cleanup) =
         prepare_remote_source(&connector_type, config, &state.hardening_config).await?;
     let tables_result = tokio::task::spawn_blocking(move || connector.list_tables(&config))
@@ -2812,9 +2833,9 @@ pub(crate) async fn ping_connector(
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
     validate_connector_access_for_state(&connector_type, &config, &state)?;
+    let connector = prepare_connector(&connector_type, &config, &state.hardening_config).await?;
     let (config, cleanup) =
         prepare_remote_source(&connector_type, config, &state.hardening_config).await?;
     let result = tokio::task::spawn_blocking(move || connector.list_tables(&config))
@@ -2833,9 +2854,9 @@ pub(crate) async fn preview_connector(
     Path(connector_type): Path<String>,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
-    let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
     validate_connector_access_for_state(&connector_type, &config, &state)?;
+    let connector = prepare_connector(&connector_type, &config, &state.hardening_config).await?;
     let limit = body
         .get("limit")
         .and_then(Value::as_u64)
@@ -2865,9 +2886,9 @@ pub(crate) async fn pull_data(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, AppError> {
     ensure_source_writable(&state, &headers)?;
-    let connector = get_connector(&connector_type)?;
     let config = build_connector_config(&connector_type, &body);
     validate_connector_access_for_state(&connector_type, &config, &state)?;
+    let connector = prepare_connector(&connector_type, &config, &state.hardening_config).await?;
     let source_identity = config.source.clone();
     let query_identity = config.query.clone();
     let (config, cleanup) =
@@ -6002,6 +6023,42 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_connector_access("mysql", &config, &hardening).is_ok());
+    }
+
+    #[tokio::test]
+    async fn sql_connector_requires_both_host_and_address_authorization() {
+        let config = ConnectorConfig {
+            connector_type: "postgres".into(),
+            auth: Some(ConnectorAuth {
+                username: "u".into(),
+                password: "p".into(),
+                host: "127.0.0.1".into(),
+                port: 5432,
+                database: "db".into(),
+                ssl_mode: SslMode::Require,
+            }),
+            ..Default::default()
+        };
+        let mut hardening = HardeningConfig {
+            connector_allowed_hosts: vec!["*".into()],
+            ..Default::default()
+        };
+        assert!(validate_connector_access("postgres", &config, &hardening).is_ok());
+        assert!(
+            prepare_connector("postgres", &config, &hardening)
+                .await
+                .is_err()
+        );
+        hardening
+            .connector_private_cidrs
+            .push("127.0.0.1/32".into());
+        assert!(
+            prepare_connector("postgres", &config, &hardening)
+                .await
+                .is_ok()
+        );
+        hardening.connector_allowed_hosts.clear();
+        assert!(validate_connector_access("postgres", &config, &hardening).is_err());
     }
 
     #[tokio::test]

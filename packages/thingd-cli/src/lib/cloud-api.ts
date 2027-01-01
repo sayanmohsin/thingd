@@ -202,6 +202,9 @@ async function request<T>(config: CloudConfig, path: string, opts: ApiOptions = 
     throw new CloudApiError(res.status, errorMessage(body, res.statusText));
   }
 
+  if (res.status === 204) {
+    return undefined as T;
+  }
   return res.json() as Promise<T>;
 }
 
@@ -212,7 +215,18 @@ export async function getMe(
 }
 
 export async function listProjects(config: CloudConfig): Promise<{ projects: CloudProject[] }> {
+  if (config.userToken && config.projectId) {
+    const { project } = await getProject(config, config.projectId);
+    return { projects: [project] };
+  }
   return request(config, "/projects");
+}
+
+export async function getProject(
+  config: CloudConfig,
+  projectId: string
+): Promise<{ project: CloudProject }> {
+  return request(config, `/projects/${encodeURIComponent(projectId)}`);
 }
 
 export async function createProject(
@@ -460,7 +474,7 @@ export async function removeOrganizationMember(
 
 async function requestUnauthenticated<T>(apiUrl: string, path: string, body: unknown): Promise<T> {
   const url = `${secureApiBase(apiUrl)}${path}`;
-  const res = await fetch(url, {
+  const res = await cloudFetch(url, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -473,8 +487,27 @@ async function requestUnauthenticated<T>(apiUrl: string, path: string, body: unk
   return res.json() as Promise<T>;
 }
 
-export async function startCliAuth(config: CloudConfig): Promise<{ code: string }> {
-  return requestUnauthenticated(config.url ?? DEFAULT_API_URL, "/auth/cli/start", {});
+export type CliAuthorization = {
+  code: string;
+  userCode: string;
+  verificationUri: string;
+};
+
+export async function startCliAuth(config: CloudConfig): Promise<CliAuthorization> {
+  const result = await requestUnauthenticated<CliAuthorization>(
+    config.url ?? DEFAULT_API_URL,
+    "/auth/cli/start",
+    {}
+  );
+  if (
+    !result ||
+    !/^[a-f0-9]{64}$/.test(result.code) ||
+    !/^[A-F0-9]{8}$/.test(result.userCode) ||
+    typeof result.verificationUri !== "string"
+  ) {
+    throw new Error("Unsupported CLI authorization response. Update the Cloud server or CLI.");
+  }
+  return result;
 }
 
 export async function pollCliAuth(
@@ -551,7 +584,7 @@ export async function listUserTokens(config: CloudConfig): Promise<{ userTokens:
 }
 
 export async function revokeUserToken(config: CloudConfig, tokenId: string): Promise<void> {
-  await request(config, `/auth/user-tokens/${tokenId}`, { method: "DELETE" });
+  await request(config, `/auth/user-tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" });
 }
 
 export async function updateUserToken(
@@ -559,25 +592,19 @@ export async function updateUserToken(
   tokenId: string,
   updates: { name?: string; projectAccess?: string }
 ): Promise<{ userToken: UserTokenDto }> {
-  return request(config, `/auth/user-tokens/${tokenId}`, {
+  return request(config, `/auth/user-tokens/${encodeURIComponent(tokenId)}`, {
     method: "PATCH",
     body: updates,
   });
 }
 
-/**
- * Extract the token ID from a full user token string (md_user_<hexId>_<secret> → utk_<hexId>).
- */
 export async function cleanupSessions(config: CloudConfig): Promise<{ removed: number }> {
   return request(config, "/auth/sessions/cleanup", { method: "DELETE" });
 }
 
-export function parseUserTokenId(userToken: string): string | null {
-  const match = /^md_user_([a-f0-9]{20})_/.exec(userToken);
-  if (!match?.[1]) {
-    return null;
-  }
-  return `utk_${match[1]}`;
+/** Check the credential format without deriving a token record ID from its secret. */
+export function isScopedUserToken(value: string): boolean {
+  return /^md_user_[a-f0-9]{20}_[A-Za-z0-9_-]{32}$/.test(value);
 }
 
 /**

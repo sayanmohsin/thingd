@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as os from "node:os";
-import { createInterface, type Interface } from "node:readline/promises";
+import { createInterface } from "node:readline/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import pc from "picocolors";
 import { type CliContext, requiredToken, stringFlag } from "../index.js";
@@ -15,16 +15,15 @@ import {
   createUserToken,
   getMe,
   getOrganization,
+  getProject,
+  isScopedUserToken,
   listInstances,
   listOrganizationMembers,
   listOrganizations,
   listProjects,
   listUserTokens,
-  parseUserTokenId,
   pollCliAuth,
-  type ResolvedInstance,
   removeOrganizationMember,
-  resolveAllInstances,
   revokeUserToken,
   startCliAuth,
   updateUserToken,
@@ -41,16 +40,6 @@ const POLL_TIMEOUT_MS = 5 * 60 * 1_000;
 
 function cliApiUrl(context: CliContext): string {
   return stringFlag(context.parsed, "url") ?? process.env.THINGD_URL ?? "https://api.thingd.cloud";
-}
-
-function buildWebUrl(apiUrl: string): string {
-  if (apiUrl.includes("//api.") || apiUrl.startsWith("api.")) {
-    return apiUrl.replace("api.", "");
-  }
-  if (apiUrl.includes("localhost:8787") || apiUrl.includes("127.0.0.1:8787")) {
-    return "http://localhost:5173";
-  }
-  return apiUrl;
 }
 
 function sanitizeBrowserUrl(url: string): string | null {
@@ -95,52 +84,6 @@ function openBrowser(url: string): void {
 
 function makeBaseConfig(context: CliContext): CloudConfig {
   return { url: cliApiUrl(context) };
-}
-
-async function askQuestion(rl: Interface, query: string): Promise<string> {
-  return rl.question(query);
-}
-
-async function pickAndSaveInstance(context: CliContext, cloudConfig: CloudConfig): Promise<void> {
-  const instances = await resolveAllInstances(cloudConfig);
-  if (instances.length === 0) {
-    return;
-  }
-
-  const rl = createInterface({
-    input: context.stdin as NodeJS.ReadableStream,
-    output: context.stderr as NodeJS.WritableStream,
-  });
-
-  try {
-    let selected: ResolvedInstance;
-    if (instances.length === 1) {
-      selected = instances[0] as ResolvedInstance;
-    } else {
-      context.stderr.write(`${pc.bold("Select an instance")}\n`);
-      for (let i = 0; i < instances.length; i++) {
-        const inst = instances[i] as ResolvedInstance;
-        context.stderr.write(
-          `  [${i + 1}] ${pc.cyan(inst.projectSlug)}/${pc.cyan(inst.instanceSlug)}\n`
-        );
-      }
-      const choice = await askQuestion(rl, `Select instance [1-${instances.length}] (default 1): `);
-      const index = Math.max(0, Math.min(instances.length - 1, (Number(choice.trim()) || 1) - 1));
-      selected = instances[index] as ResolvedInstance;
-    }
-
-    cloudConfig.instanceUrl = selected.mcpUrl;
-    cloudConfig.projectId = selected.projectId;
-    cloudConfig.projectSlug = selected.projectSlug;
-    cloudConfig.instanceSlug = selected.instanceSlug;
-    cloudConfig.instanceId = selected.instanceId;
-    writeCloudConfig(cloudConfig);
-    context.stdout.write(
-      `  Instance: ${pc.cyan(selected.projectSlug)}/${pc.cyan(selected.instanceSlug)}\n`
-    );
-  } finally {
-    rl.close();
-  }
 }
 
 export async function runCloud(context: CliContext): Promise<void> {
@@ -194,187 +137,318 @@ export async function runCloud(context: CliContext): Promise<void> {
   }
 }
 
-async function runLogin(context: CliContext): Promise<void> {
-  const code = context.parsed.tokens[2] ?? stringFlag(context.parsed, "code");
-  const token = context.parsed.tokens[3] ?? stringFlag(context.parsed, "token");
-
-  // ── Manual --code --token flow (fallback) ─────────────────────────
-  if (code && token) {
-    const config: CloudConfig = { url: cliApiUrl(context) };
-    try {
-      // Verify JWT and get user info
-      const { user } = await getMe({ ...config, token });
-      // Create a permanent user token
-      const hostname = os.hostname();
-      const { token: userToken } = await createUserToken({ ...config, token }, `cli-${hostname}`);
-      // Save config with user token (not JWT)
-      const cloudConfig: CloudConfig = { userToken, email: user.email, ...config };
-      writeCloudConfig(cloudConfig);
-      context.stdout.write(pc.green(`✓ Logged in as ${user.email}\n`));
-      // Discover and select an instance (interactive if multiple)
-      await pickAndSaveInstance(context, cloudConfig);
-    } catch (err) {
-      if (err instanceof CloudApiError && err.status === 401) {
-        context.stderr.write(pc.red("Invalid token. Please try again.\n"));
-      } else {
-        context.stderr.write(pc.red(`Failed to verify token: ${err}\n`));
-      }
-    }
-    return;
+function trustedVerificationUri(apiUrl: string, value: string): string {
+  const api = new URL(apiUrl);
+  const uri = new URL(value);
+  const loopback = ["localhost", "127.0.0.1"].includes(api.hostname);
+  const expected = loopback
+    ? "http://localhost:5173"
+    : api.hostname.startsWith("api.")
+      ? `${api.protocol}//console.${api.hostname.slice(4)}${api.port ? `:${api.port}` : ""}`
+      : api.origin;
+  if (
+    uri.origin !== expected ||
+    uri.pathname !== "/cli/auth" ||
+    uri.username ||
+    uri.password ||
+    uri.search ||
+    uri.hash ||
+    (uri.protocol !== "https:" && !(loopback && uri.protocol === "http:"))
+  ) {
+    throw new Error("Untrusted CLI verification URL.");
   }
+  return uri.toString();
+}
 
-  // ── Auto device-code flow ─────────────────────────────────────────
-  const baseConfig = makeBaseConfig(context);
-  let deviceCode: string;
-
-  try {
-    const result = await startCliAuth(baseConfig);
-    deviceCode = result.code;
-  } catch (err) {
-    context.stderr.write(pc.red(`Failed to start CLI auth: ${err}\n`));
-    return;
-  }
-
-  const webUrl = buildWebUrl(cliApiUrl(context));
-  const authUrl = `${webUrl}/cli/auth?code=${deviceCode}`;
-
-  context.stdout.write(
-    `\n  ${pc.cyan("Opening browser...")}\n` +
-      `  ${pc.dim("If the browser doesn't open, visit:")}\n` +
-      `  ${pc.dim(authUrl)}\n\n`
+async function deviceSession(context: CliContext, config: CloudConfig): Promise<string> {
+  const device = await startCliAuth(config);
+  const uri = trustedVerificationUri(
+    config.url ?? "https://api.thingd.cloud",
+    device.verificationUri
   );
-
-  openBrowser(authUrl);
-
-  // Poll for token
+  if (uri.includes(device.code)) {
+    throw new Error("Invalid CLI verification URL.");
+  }
+  context.stdout.write(`\n  Open ${uri} and enter code ${pc.bold(device.userCode)}\n\n`);
+  if (!context.parsed.booleans.has("no-browser")) {
+    openBrowser(uri);
+  }
   const deadline = Date.now() + POLL_TIMEOUT_MS;
-  let dots = 0;
-
+  let interval = POLL_INTERVAL_MS;
   while (Date.now() < deadline) {
-    await sleep(POLL_INTERVAL_MS);
-
+    await sleep(interval);
     try {
-      const result = await pollCliAuth(baseConfig, deviceCode);
-
-      if ("token" in result) {
-        const jwt = result.token;
-        const tokenConfig: CloudConfig = { url: cliApiUrl(context) };
-        try {
-          // Verify temporary JWT
-          const { user } = await getMe({ ...tokenConfig, token: jwt });
-          // Create permanent user token
-          const hostname = os.hostname();
-          const { token: userToken } = await createUserToken(
-            { ...tokenConfig, token: jwt },
-            `cli-${hostname}`
-          );
-          // Save config with user token (not JWT)
-          const cloudConfig: CloudConfig = { userToken, email: user.email, ...tokenConfig };
-          writeCloudConfig(cloudConfig);
-          context.stdout.write(pc.green(`\r✓ Logged in as ${user.email}\n`));
-          // Discover and select an instance (interactive if multiple)
-          await pickAndSaveInstance(context, cloudConfig);
-          return;
-        } catch {
-          context.stderr.write(pc.red("\rToken received but verification failed. Try again.\n"));
-          return;
-        }
+      const result = await pollCliAuth(config, device.code);
+      if ("token" in result && typeof result.token === "string" && result.token.length > 0) {
+        return result.token;
       }
-
-      // Show spinner
-      dots = (dots + 1) % 4;
-      context.stdout.write(
-        `\r  ${pc.dim(`Waiting for browser login${".".repeat(dots)}${" ".repeat(3 - dots)}`)}`
-      );
+      if (!("status" in result) || result.status !== "pending") {
+        throw new Error("Invalid CLI authorization response.");
+      }
     } catch (err) {
-      if (err instanceof CloudApiError && err.status === 410) {
-        context.stderr.write(pc.red("\nCode expired. Run `thingd cloud login` again.\n"));
-        return;
+      if (err instanceof CloudApiError && err.status === 429) {
+        interval = Math.min(interval + 2_000, 15_000);
+        continue;
       }
+      if (err instanceof CloudApiError && err.status === 403) {
+        throw new Error("CLI authorization denied.");
+      }
+      if (err instanceof CloudApiError && err.status === 410) {
+        throw new Error("CLI authorization expired. Run thingd cloud login again.");
+      }
+      throw err;
     }
   }
+  throw new Error("CLI authorization timed out.");
+}
 
-  context.stderr.write(pc.red("\nTimed out. Run `thingd cloud login` again.\n"));
+async function selectProject(
+  context: CliContext,
+  projects: Awaited<ReturnType<typeof listProjects>>["projects"]
+) {
+  const requested = stringFlag(context.parsed, "project");
+  if (requested) {
+    const project = projects.find((p) => p.id === requested || p.slug === requested);
+    if (!project) {
+      throw new Error("Project not found in your authorized projects.");
+    }
+    return project;
+  }
+  if (projects.length === 0) {
+    throw new Error("No authorized projects found.");
+  }
+  const only = projects[0];
+  if (projects.length === 1 && only) {
+    return only;
+  }
+  const rl = createInterface({
+    input: context.stdin as NodeJS.ReadableStream,
+    output: context.stderr as NodeJS.WritableStream,
+  });
+  try {
+    context.stderr.write("Select a project\n");
+    projects.forEach((p, i) => {
+      context.stderr.write(`  [${i + 1}] ${p.slug}\n`);
+    });
+    const choice = (await rl.question("Project number: ")).trim();
+    const index = /^[0-9]+$/.test(choice) ? Number(choice) - 1 : -1;
+    const project = projects[index];
+    if (!project) {
+      throw new Error("Invalid project selection.");
+    }
+    return project;
+  } finally {
+    rl.close();
+  }
+}
+
+async function finishLogin(
+  context: CliContext,
+  config: CloudConfig,
+  interactive = true
+): Promise<void> {
+  if (!config.projectId) {
+    throw new Error("Project ID is required.");
+  }
+  const { project } = await getProject(config, config.projectId);
+  if (!project?.id || !project.slug) {
+    throw new Error("Invalid project response.");
+  }
+  config.projectId = project.id;
+  config.projectSlug = project.slug;
+  const { instances } = await listInstances(config, project.id);
+  const available = instances.filter((instance) => instance.mcpUrl);
+  const requested = stringFlag(context.parsed, "instance");
+  if (requested && !available.some((i) => i.id === requested || i.slug === requested)) {
+    throw new Error("Requested instance is unavailable.");
+  }
+  const first = available[0];
+  if (first && (interactive || available.length === 1 || requested)) {
+    let selected = first;
+    if (requested) {
+      const match = available.find((i) => i.id === requested || i.slug === requested);
+      if (!match) {
+        throw new Error("Requested instance is unavailable.");
+      }
+      selected = match;
+    } else if (available.length > 1) {
+      const rl = createInterface({
+        input: context.stdin as NodeJS.ReadableStream,
+        output: context.stderr as NodeJS.WritableStream,
+      });
+      try {
+        context.stderr.write("Select an instance\n");
+        available.forEach((inst, i) => {
+          context.stderr.write(`  [${i + 1}] ${project.slug}/${inst.slug}\n`);
+        });
+        const choice = (await rl.question("Instance number: ")).trim();
+        const index = /^[0-9]+$/.test(choice) ? Number(choice) - 1 : -1;
+        const match = available[index];
+        if (!match) {
+          throw new Error("Invalid instance selection.");
+        }
+        selected = match;
+      } finally {
+        rl.close();
+      }
+    }
+    config.instanceUrl = selected.mcpUrl;
+    config.instanceId = selected.id;
+    config.instanceSlug = selected.slug;
+  }
+  writeCloudConfig(config);
+  context.stdout.write(pc.green(`✓ Logged in to ${project.slug}\n`));
+  if (config.instanceSlug) {
+    context.stdout.write(`  Instance: ${project.slug}/${config.instanceSlug}\n`);
+  }
+}
+
+async function runLogin(context: CliContext): Promise<void> {
+  const base = makeBaseConfig(context);
+  const token = stringFlag(context.parsed, "token") ?? context.env.THINGD_CLOUD_TOKEN;
+  const projectId = stringFlag(context.parsed, "project");
+  if (stringFlag(context.parsed, "code") || context.parsed.tokens[2]) {
+    throw new Error(
+      "The old code login is unsupported. Use device login or a scoped token and --project."
+    );
+  }
+  if (token) {
+    if (!projectId || !isScopedUserToken(token)) {
+      throw new Error(
+        "Provide a project-scoped user token and --project for noninteractive login."
+      );
+    }
+    await finishLogin(context, { ...base, userToken: token, projectId }, false);
+    return;
+  }
+  const jwt = await deviceSession(context, base);
+  const session = { ...base, token: jwt };
+  const { projects } = await listProjects(session);
+  const project = await selectProject(context, projects);
+  const { user } = await getMe(session);
+  const { token: userToken, userToken: metadata } = await createUserToken(
+    session,
+    `cli-${os.hostname()}`,
+    project.id
+  );
+  try {
+    if (!isScopedUserToken(userToken) || !metadata?.id) {
+      throw new Error("Invalid scoped token response.");
+    }
+    await finishLogin(context, {
+      ...base,
+      userToken,
+      tokenId: metadata.id,
+      projectId: project.id,
+      email: user.email,
+    });
+  } catch (err) {
+    const id = metadata?.id;
+    if (id) {
+      try {
+        await revokeUserToken(session, id);
+      } catch {
+        context.stderr.write(
+          "The newly created token may still be active. Revoke it in the dashboard.\n"
+        );
+      }
+    }
+    throw err;
+  }
 }
 
 async function runLogout(context: CliContext): Promise<void> {
+  if (context.parsed.booleans.has("revoke") && context.parsed.booleans.has("local")) {
+    throw new Error("Choose either --revoke or --local.");
+  }
   const config = readCloudConfig();
   if (config?.userToken) {
-    try {
-      const tokenId = parseUserTokenId(config.userToken);
-      if (tokenId) {
-        await revokeUserToken(config, tokenId);
+    let id = config.tokenId;
+    let revoke = context.parsed.booleans.has("revoke");
+    if (
+      !revoke &&
+      !context.parsed.booleans.has("local") &&
+      (context.stdin as NodeJS.ReadStream).isTTY
+    ) {
+      const rl = createInterface({
+        input: context.stdin as NodeJS.ReadableStream,
+        output: context.stderr as NodeJS.WritableStream,
+      });
+      try {
+        revoke = /^(y|yes)$/i.test(
+          (await rl.question("Sign in again to revoke this token? [y/N] ")).trim()
+        );
+      } finally {
+        rl.close();
       }
-    } catch {
-      // Best-effort — token may already be revoked or API unreachable
+    }
+    let revoked = false;
+    if (revoke) {
+      try {
+        const token = await deviceSession(context, { url: config.url });
+        if (!id && isScopedUserToken(config.userToken)) {
+          const { userTokens } = await listUserTokens({ url: config.url, token });
+          const prefix = config.userToken.slice(0, 16);
+          const matches = userTokens.filter(
+            (t) => !t.revokedAt && t.prefix === prefix && t.projectAccess === config.projectId
+          );
+          const match = matches[0];
+          if (matches.length === 1 && match && (context.stdin as NodeJS.ReadStream).isTTY) {
+            const rl = createInterface({
+              input: context.stdin as NodeJS.ReadableStream,
+              output: context.stderr as NodeJS.WritableStream,
+            });
+            try {
+              if (
+                /^(y|yes)$/i.test(
+                  (
+                    await rl.question(`Revoke matching token ${match.name} (${match.id})? [y/N] `)
+                  ).trim()
+                )
+              ) {
+                id = match.id;
+              }
+            } finally {
+              rl.close();
+            }
+          }
+        }
+        if (!id) {
+          throw new Error("No confirmed token ID.");
+        }
+        await revokeUserToken({ url: config.url, token }, id);
+        revoked = true;
+      } catch {
+        context.stderr.write("Could not revoke the remote token.\n");
+      }
+    }
+    if (!revoked) {
+      context.stderr.write("The remote token may remain active. Revoke it in the dashboard.\n");
     }
   }
   removeCloudConfig();
-  context.stdout.write(pc.green("✓ Logged out\n"));
+  context.stdout.write(pc.green("✓ Logged out locally\n"));
 }
 
 async function runCloudStatus(context: CliContext): Promise<void> {
   const config = readCloudConfig();
   if (!config) {
-    context.stdout.write(`Not logged in. Run ${pc.cyan("thingd cloud login")}\n`);
+    context.stdout.write("Not logged in. Run thingd cloud login\n");
     return;
   }
-
-  // Warn about old config format
-  if (config.token && !config.userToken) {
-    context.stdout.write(
-      `${pc.yellow("Your credentials use an older format.")} Run ${pc.cyan("thingd cloud login")} to upgrade to a persistent CLI token.\n\n`
-    );
+  if (!config.projectId) {
+    context.stderr.write("Saved credentials lack a project. Run thingd cloud login again.\n");
+    return;
   }
-
-  try {
-    const { user } = await getMe(config);
-    context.stdout.write(`Logged in as ${pc.green(user.email)} (${user.role})\n`);
-
-    // Show token info
-    if (config.userToken) {
-      try {
-        const { userTokens } = await listUserTokens(config);
-        const active = userTokens.find((t) => !t.revokedAt);
-        if (active) {
-          context.stdout.write(
-            `CLI Token: ${pc.cyan(active.name)}\n` +
-              `  Prefix:   ${pc.dim(active.prefix)}\n` +
-              `  Created:  ${pc.dim(formatTimeAgo(active.createdAt))}\n` +
-              `  Last used:${pc.dim(active.lastUsedAt ? formatTimeAgo(active.lastUsedAt) : "never")}\n` +
-              `  Access:   ${pc.dim(active.projectAccess === "all" ? "All projects" : active.projectAccess)}\n`
-          );
-        }
-      } catch {
-        context.stdout.write(`  ${pc.dim("(token info unavailable)")}\n`);
-      }
-    }
-
-    context.stdout.write(`API: ${config.url ?? "https://api.thingd.cloud"}\n`);
-    if (config.projectSlug && config.instanceSlug && config.instanceUrl) {
-      context.stdout.write(
-        `Instance: ${pc.cyan(config.projectSlug)}/${pc.cyan(config.instanceSlug)}\n` +
-          `  ${pc.dim(config.instanceUrl)}\n`
-      );
-    } else {
-      context.stdout.write(
-        `Instance: ${pc.dim("none — set with thingd cloud instance use <project> <instance>")}\n`
-      );
-    }
-    if (config.organizationId) {
-      try {
-        const { organization, role } = await getOrganization(config, config.organizationId);
-        context.stdout.write(
-          `Org: ${pc.cyan(organization.name)} (${pc.dim(organization.slug)}) — ${role}\n`
-        );
-      } catch {
-        context.stdout.write(`Org: ${pc.dim("unreachable")}\n`);
-      }
-    } else {
-      context.stdout.write(`Org: ${pc.dim("none — set with thingd cloud org use <slug>")}\n`);
-    }
-  } catch {
-    context.stdout.write(`Token expired. Run ${pc.cyan("thingd cloud login")}\n`);
+  const { project } = await getProject(config, config.projectId);
+  context.stdout.write(`Project: ${project.slug}\n`);
+  context.stdout.write(`API: ${config.url ?? "https://api.thingd.cloud"}\n`);
+  if (config.instanceSlug && config.instanceUrl) {
+    context.stdout.write(
+      `Instance: ${project.slug}/${config.instanceSlug}\n  ${config.instanceUrl}\n`
+    );
+  } else {
+    context.stdout.write("Instance: none\n");
   }
 }
 
@@ -401,158 +475,73 @@ function formatTimeAgo(iso: string): string {
 
 // ── Token subcommands ────────────────────────────────────────────────
 
-function requireLoggedInConfig(context: CliContext): CloudConfig {
-  const config = readCloudConfig();
-  if (!config?.userToken && !config?.token) {
-    context.stderr.write(pc.yellow("Not logged in. Run thingd cloud login first.\n"));
-    throw new Error("not_logged_in");
-  }
-  return config;
+async function managementSession(context: CliContext): Promise<CloudConfig> {
+  const saved = readCloudConfig();
+  const base = { url: stringFlag(context.parsed, "url") ?? saved?.url ?? cliApiUrl(context) };
+  const token = await deviceSession(context, base);
+  return { ...base, token };
 }
 
 async function runToken(context: CliContext): Promise<void> {
   const sub = context.parsed.tokens[2];
-  if (!sub) {
-    context.stderr.write("Usage: thingd cloud token <list|create|revoke|restrict|unrestricted>\n");
+  if (!sub || !["list", "create", "revoke", "restrict", "cleanup"].includes(sub)) {
+    throw new Error(
+      "Usage: thingd cloud token <list|create|revoke|restrict|cleanup>. Unrestricted tokens are unsupported."
+    );
+  }
+  const id =
+    sub === "revoke" || sub === "restrict" ? requiredToken(context.parsed, 3, "token-id") : "";
+  const projectArg = sub === "restrict" ? requiredToken(context.parsed, 4, "project") : undefined;
+  const session = await managementSession(context);
+  if (sub === "list") {
+    const { userTokens } = await listUserTokens(session);
+    for (const t of userTokens.filter((t) => !t.revokedAt)) {
+      context.stdout.write(
+        t.id +
+          "  " +
+          t.name +
+          "  " +
+          t.prefix +
+          "  " +
+          t.projectAccess +
+          "  " +
+          formatTimeAgo(t.createdAt) +
+          "\n"
+      );
+    }
+    if (!userTokens.some((t) => !t.revokedAt)) {
+      context.stdout.write("No active CLI tokens found.\n");
+    }
     return;
   }
-
-  switch (sub) {
-    case "list":
-      await runTokenList(context);
-      return;
-    case "create":
-      await runTokenCreate(context);
-      return;
-    case "revoke":
-      await runTokenRevoke(context);
-      return;
-    case "restrict":
-      await runTokenRestrict(context);
-      return;
-    case "unrestricted":
-      await runTokenUnrestricted(context);
-      return;
-    case "cleanup":
-      await runTokenCleanup(context);
-      return;
-    default:
-      context.stderr.write(
-        `Unknown token action: ${sub}. Available: list, create, revoke, restrict, unrestricted, cleanup\n`
-      );
-  }
-}
-
-async function runTokenCleanup(context: CliContext): Promise<void> {
-  const config = requireLoggedInConfig(context);
-  try {
-    // Clean up expired sessions on the user's account
-    const { removed } = await cleanupSessions(config);
-    context.stdout.write(pc.green(`✓ Cleaned up ${removed} expired sessions\n`));
-  } catch (err) {
-    context.stderr.write(pc.red(`Failed to clean up sessions: ${err}\n`));
-  }
-}
-
-async function runTokenList(context: CliContext): Promise<void> {
-  const config = requireLoggedInConfig(context);
-  try {
-    const { userTokens } = await listUserTokens(config);
-    if (userTokens.length === 0) {
-      context.stdout.write(
-        "No CLI tokens found. Create one with `thingd cloud token create <name>`\n"
-      );
-      return;
+  if (sub === "create") {
+    const { projects } = await listProjects(session);
+    const project = await selectProject(context, projects);
+    const name = context.parsed.tokens[3] ?? "cli-token";
+    const { token } = await createUserToken(session, name, project.id);
+    if (!isScopedUserToken(token)) {
+      throw new Error("Invalid scoped token response.");
     }
-    // Header
-    const header = `${pc.bold("Name".padEnd(18))} ${pc.bold("Prefix".padEnd(22))} ${pc.bold("Created".padEnd(14))} ${pc.bold("Last Used".padEnd(14))} ${pc.bold("Access")}`;
-    context.stdout.write(`${header}\n`);
-    context.stdout.write(`${pc.dim("─".repeat(header.length))}\n`);
-    for (const t of userTokens) {
-      if (t.revokedAt) {
-        continue; // Skip revoked tokens
-      }
-      const access = t.projectAccess === "all" ? "All" : t.projectAccess;
-      context.stdout.write(
-        `${t.name.padEnd(18)} ${pc.dim(t.prefix.padEnd(22))} ${formatTimeAgo(t.createdAt).padEnd(14)} ${(t.lastUsedAt ? formatTimeAgo(t.lastUsedAt) : "never").padEnd(14)} ${pc.cyan(access)}\n`
-      );
+    context.stdout.write(`Token created for ${project.slug}. Save it now.\n${token}\n`);
+    return;
+  }
+  if (sub === "revoke") {
+    await revokeUserToken(session, id);
+    context.stdout.write(`Token revoked: ${id}\n`);
+    return;
+  }
+  if (sub === "restrict") {
+    const { projects } = await listProjects(session);
+    const project = projects.find((p) => p.id === projectArg || p.slug === projectArg);
+    if (!project) {
+      throw new Error("Project not found in your authorized projects.");
     }
-  } catch (err) {
-    context.stderr.write(pc.red(`Failed to list tokens: ${err}\n`));
+    await updateUserToken(session, id, { projectAccess: project.id });
+    context.stdout.write(`Token restricted to ${project.slug}\n`);
+    return;
   }
-}
-
-async function runTokenCreate(context: CliContext): Promise<void> {
-  const config = requireLoggedInConfig(context);
-  const name = context.parsed.tokens[3] ?? "cli-token";
-  try {
-    const { token: userToken } = await createUserToken(config, name);
-    context.stdout.write(
-      `\n${pc.green("✓ Token created")}\n\n` +
-        `${pc.bold(userToken)}\n\n` +
-        `${pc.yellow("⚠ This token will only be shown once. Copy it now.\n")}` +
-        `${pc.dim("Press Enter to continue...")}\n`
-    );
-    // Wait for user to acknowledge
-    const rl = createInterface({
-      input: context.stdin as NodeJS.ReadableStream,
-      output: context.stderr as NodeJS.WritableStream,
-    });
-    await rl.question("");
-    rl.close();
-  } catch (err) {
-    context.stderr.write(pc.red(`Failed to create token: ${err}\n`));
-  }
-}
-
-async function runTokenRevoke(context: CliContext): Promise<void> {
-  const config = requireLoggedInConfig(context);
-  const tokenId = requiredToken(context.parsed, 3, "token-id");
-  try {
-    await revokeUserToken(config, tokenId);
-    context.stdout.write(pc.green(`✓ Token ${tokenId} revoked\n`));
-  } catch (err) {
-    if (err instanceof CloudApiError && err.status === 404) {
-      context.stderr.write(pc.red("Token not found.\n"));
-    } else {
-      context.stderr.write(pc.red(`Failed to revoke token: ${err}\n`));
-    }
-  }
-}
-
-async function runTokenRestrict(context: CliContext): Promise<void> {
-  const config = requireLoggedInConfig(context);
-  const tokenId = requiredToken(context.parsed, 3, "token-id");
-  const projectSlug = requiredToken(context.parsed, 4, "project");
-  try {
-    const { userToken } = await updateUserToken(config, tokenId, {
-      projectAccess: projectSlug,
-    });
-    context.stdout.write(pc.green(`✓ Token "${userToken.name}" restricted to: ${projectSlug}\n`));
-  } catch (err) {
-    if (err instanceof CloudApiError && err.status === 404) {
-      context.stderr.write(pc.red("Token not found.\n"));
-    } else {
-      context.stderr.write(pc.red(`Failed to update token: ${err}\n`));
-    }
-  }
-}
-
-async function runTokenUnrestricted(context: CliContext): Promise<void> {
-  const config = requireLoggedInConfig(context);
-  const tokenId = requiredToken(context.parsed, 3, "token-id");
-  try {
-    const { userToken } = await updateUserToken(config, tokenId, {
-      projectAccess: "all",
-    });
-    context.stdout.write(pc.green(`✓ Token "${userToken.name}" now has access to all projects\n`));
-  } catch (err) {
-    if (err instanceof CloudApiError && err.status === 404) {
-      context.stderr.write(pc.red("Token not found.\n"));
-    } else {
-      context.stderr.write(pc.red(`Failed to update token: ${err}\n`));
-    }
-  }
+  const { removed } = await cleanupSessions(session);
+  context.stdout.write(`Cleaned up ${removed} expired sessions\n`);
 }
 
 // ── Org helpers ──────────────────────────────────────────────────────
@@ -578,7 +567,8 @@ async function resolveOrg(
 }
 
 async function runOrg(context: CliContext): Promise<void> {
-  const config = await requireConfig(context);
+  const saved = await requireConfig(context);
+  const config = await managementSession(context);
   const action = context.parsed.tokens[2];
 
   if (!action || action === "list") {
@@ -588,7 +578,7 @@ async function runOrg(context: CliContext): Promise<void> {
       return;
     }
     for (const org of organizations) {
-      const active = org.id === config.organizationId ? pc.green(" ●") : "";
+      const active = org.id === saved.organizationId ? pc.green(" ●") : "";
       context.stdout.write(`${pc.cyan(org.slug)}  ${org.name}${active}\n`);
     }
     return;
@@ -604,8 +594,8 @@ async function runOrg(context: CliContext): Promise<void> {
   if (action === "use") {
     const slugOrId = requiredToken(context.parsed, 3, "organization");
     const org = await resolveOrg(config, slugOrId);
-    config.organizationId = org.id;
-    writeCloudConfig(config);
+    saved.organizationId = org.id;
+    writeCloudConfig(saved);
     context.stdout.write(pc.green(`✓ Active organization: ${org.slug}\n`));
     return;
   }
@@ -684,16 +674,17 @@ async function runProject(context: CliContext): Promise<void> {
 
   if (action === "create") {
     const name = requiredToken(context.parsed, 3, "name");
+    const session = await managementSession(context);
 
     // Optional --org flag for team projects
     let organizationId: string | undefined;
     const orgSlug = stringFlag(context.parsed, "org");
     if (orgSlug) {
-      const org = await resolveOrg(config, orgSlug);
+      const org = await resolveOrg(session, orgSlug);
       organizationId = org.id;
     }
 
-    const { project } = await createProject(config, name, organizationId);
+    const { project } = await createProject(session, name, organizationId);
     const ctxNote = organizationId ? ` (under org ${orgSlug})` : "";
     context.stdout.write(pc.green(`✓ Created project: ${project.slug}${ctxNote}\n`));
     return;
@@ -778,10 +769,11 @@ async function runInstance(context: CliContext): Promise<void> {
 }
 
 async function runApiKey(context: CliContext): Promise<void> {
-  const config = await requireConfig(context);
+  await requireConfig(context);
   const action = requiredToken(context.parsed, 2, "action");
 
   if (action === "create") {
+    const config = await managementSession(context);
     const projectSlug = requiredToken(context.parsed, 3, "project");
     const name = context.parsed.tokens[4];
     const { projects } = await listProjects(config);

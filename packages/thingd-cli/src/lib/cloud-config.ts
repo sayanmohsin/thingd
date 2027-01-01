@@ -8,6 +8,8 @@ const CONFIG_FILE = "cloud-config.json";
 export type CloudConfig = {
   /** Primary credential — user token (md_user_*) created on login. */
   userToken?: string;
+  /** Server-assigned token record ID, when created by this CLI. */
+  tokenId?: string;
   /** Email of the logged-in user. */
   email?: string;
   /** API base URL (defaults to https://api.thingd.cloud). */

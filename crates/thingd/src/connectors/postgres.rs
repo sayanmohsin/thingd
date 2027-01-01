@@ -3,6 +3,7 @@
 //! Uses an internal `tokio::runtime::Runtime` to run async `sqlx` queries
 //! synchronously, matching the `Connector` trait's sync `PullStream` interface.
 
+use super::SqlConnectionSecurity;
 use crate::connector::{
     Column as ConnColumn, ColumnType, Connector, ConnectorConfig, PullStream, Schema,
 };
@@ -14,11 +15,13 @@ use tokio::sync::mpsc;
 /// Connector that pulls data from a `PostgreSQL` database.
 pub struct PostgresConnector {
     runtime: Option<tokio::runtime::Runtime>,
+    security: SqlConnectionSecurity,
 }
 
 impl Default for PostgresConnector {
     fn default() -> Self {
         Self {
+            security: SqlConnectionSecurity::default(),
             runtime: Some(
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -47,16 +50,23 @@ impl PostgresConnector {
         Self::default()
     }
 
+    /// Create a connector with trusted TLS and optional address settings.
+    pub fn with_security(security: SqlConnectionSecurity) -> Self {
+        let mut connector = Self::default();
+        connector.security = security;
+        connector
+    }
+
     fn pool(&self, config: &ConnectorConfig) -> ThingdResult<sqlx::PgPool> {
         let auth = config.auth.as_ref().ok_or_else(|| {
             ThingdError::Storage("Postgres connector requires auth config".into())
         })?;
 
-        let uri = auth.postgres_uri();
+        let options = self.security.postgres(auth)?;
         self.runtime
             .as_ref()
             .expect("PostgresConnector runtime already shut down")
-            .block_on(sqlx::PgPool::connect(&uri))
+            .block_on(sqlx::PgPool::connect_with(options))
             .map_err(|e| ThingdError::Storage(format!("failed to connect to Postgres: {e}")))
     }
 }
@@ -132,7 +142,7 @@ impl Connector for PostgresConnector {
         let auth = config.auth.as_ref().ok_or_else(|| {
             ThingdError::Storage("Postgres connector requires auth config".into())
         })?;
-        let uri = auth.postgres_uri();
+        let options = self.security.postgres(auth)?;
         let query = config
             .query
             .as_deref()
@@ -157,7 +167,7 @@ impl Connector for PostgresConnector {
                     },
                 };
                 let result = runtime.block_on(async move {
-                    let pool = sqlx::PgPool::connect(&uri).await.map_err(|error| {
+                    let pool = sqlx::PgPool::connect_with(options).await.map_err(|error| {
                         ThingdError::Storage(format!("Postgres query failed: {error}"))
                     })?;
                     let mut rows = sqlx::query(sqlx::AssertSqlSafe(query)).fetch(&pool);

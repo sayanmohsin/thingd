@@ -157,8 +157,16 @@ hardening:
   max_connector_file_bytes: 67108864
   connector_file_root: "/srv/thingd/imports"
   connector_allowed_hosts: ["db.internal.example"]
+  connector_private_cidrs: ["10.20.30.40/32"]
+  connector_ca_file: "/etc/thingd/database-ca.pem"
   connector_require_tls: true
 ```
+
+The SQL settings can also be configured with
+`THINGD_CONNECTOR_ALLOWED_HOSTS` and `THINGD_CONNECTOR_PRIVATE_CIDRS`
+as comma-separated lists, and `THINGD_CONNECTOR_CA_FILE` as a PEM file path.
+Private ranges are empty by default. `THINGD_CONNECTOR_REQUIRE_TLS` must
+remain true. SQL connections always verify certificates and hostnames.
 
 ## MCP Audit
 

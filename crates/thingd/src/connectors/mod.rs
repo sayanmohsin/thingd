@@ -8,8 +8,12 @@
 mod mysql;
 #[cfg(feature = "connectors")]
 mod postgres;
+#[cfg(feature = "connectors")]
+mod sql;
 
 #[cfg(feature = "connectors")]
 pub use mysql::MysqlConnector;
 #[cfg(feature = "connectors")]
 pub use postgres::PostgresConnector;
+#[cfg(feature = "connectors")]
+pub use sql::SqlConnectionSecurity;
